@@ -1243,9 +1243,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e37f27df77c7887edbc5f5a59ecd8e5ec4a669319266ec1b61068667a603183"
+checksum = "b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae"
 dependencies = [
  "ahash",
  "bytecount",
@@ -1271,18 +1271,18 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e41151614b6c927e21982be8bef5a26741ae5a0ae6a781eedee2aa930a980e6"
+checksum = "ba1527289dfcb1400df61b5c591218e8e30031376671f611faecb5b9a1ff4987"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1515b9a91134ef67d7bac95c2d76fbc7e383c4c55ee544204ceec8088f881fef"
+checksum = "a95285ab129d630f01cf2f1345c28662116340fac1a35eb0795e5dbbf0ef990d"
 dependencies = [
  "ahash",
  "bytecount",
@@ -1440,9 +1440,9 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "novafile-binary"
-version = "0.3.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4732fbd3aaae20132f7cc2fe949dbd788c9e636c668434b5a05005ced2429ddb"
+checksum = "aca243655f6fac43e2516d7cbf8083ee0ba0be3e453c10f10fe05145becfbe8e"
 dependencies = [
  "novafile-text",
  "novafile-value",
@@ -1450,21 +1450,23 @@ dependencies = [
 
 [[package]]
 name = "novafile-schema"
-version = "0.3.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47748103b2d8832d78ae47b3ba4d4980fee1424eb193c49c0f8c756337551611"
+checksum = "b3d4931b051d2c8f35b0faa96ac6113899bec4e681a489f1932e10342dfa1988"
 dependencies = [
  "base64",
  "novafile-text",
  "novafile-value",
+ "regex-automata",
+ "sha2",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "novafile-serde"
-version = "0.3.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e3efd32e64914f71ace985d39634f765c5e02a8eb16ea4083584d9c5b9efbbf"
+checksum = "30420660fbda9a40770dabe2df9d2ccfd15bde1960e7223617f95ae5a53141d1"
 dependencies = [
  "novafile-binary",
  "novafile-schema",
@@ -1475,9 +1477,9 @@ dependencies = [
 
 [[package]]
 name = "novafile-text"
-version = "0.3.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f1833952c049c6b6298362d2a60be6f83073ae117094674c2721b7645d708b6"
+checksum = "15c38e8245753fbf199a3169df32fcf331ac2a9db486e271311a253594476034"
 dependencies = [
  "base64",
  "novafile-value",
@@ -1485,9 +1487,9 @@ dependencies = [
 
 [[package]]
 name = "novafile-value"
-version = "0.3.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6daf6d9c87ea9c50f795a4f61d95f849cc379df2f63887a3ba9fb01cf0caf755"
+checksum = "87990100c878c10f191910f1b67e251475a508877551aa0c8db42cacd8b4ff73"
 dependencies = [
  "num-bigint 0.5.1",
  "serde",
@@ -1918,9 +1920,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.61.2"
+version = "0.63.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a028057ef852c58a42d75e09da87b5e733f4030f4c7411728955e4f87203a577"
+checksum = "858eb92e3a3c1d120695a04d5c6e8861915ee4394b8f77c90adbf686d6ddbf6e"
 dependencies = [
  "ahash",
  "fluent-uri",
