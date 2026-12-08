@@ -223,7 +223,8 @@ enum ContractCmd {
 fn parse_kv(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .ok_or_else(|| format!("expected KEY=VALUE, got '{s}'"))
+        // The argument is not quoted: it may be the value half of a secret.
+        .ok_or_else(|| "expected KEY=VALUE".to_string())
 }
 
 /// Parses the command line, runs it on a multi-threaded runtime and maps the
