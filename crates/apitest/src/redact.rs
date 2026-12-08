@@ -22,10 +22,12 @@
 //!     text --> ranges[secret and pattern match ranges]
 //!     ranges --> merge[merge overlapping or touching ranges]
 //!     merge --> mask[replace each range with ***]
-//!     mask -->|a secret formed across a mask| ranges2[secret ranges only]
-//!     ranges2 --> merge
-//!     mask --> out[masked text]
+//!     mask -->|the text changed| ranges
+//!     mask -->|nothing changed| out[masked text]
 //! ```
+//!
+//! Secrets are looked for in every round, patterns in the first few only (a
+//! pattern that matches part of a mask would never settle).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -40,6 +42,9 @@ pub const MASK: &str = "***";
 
 /// Secret values shorter than this many characters are not registered.
 pub const MIN_SECRET_LEN: usize = 4;
+
+/// How many rounds of [`Redactor::redact`] apply the patterns again.
+const PATTERN_ROUNDS: usize = 4;
 
 /// A shared set of secret values and patterns.
 ///
@@ -112,7 +117,8 @@ impl Redactor {
     ///
     /// Overlapping and adjacent matches become a single mask. The result never
     /// contains a registered secret, even where masking joins the text around
-    /// a match into one.
+    /// a match into one. Patterns get the same treatment for a few rounds: a
+    /// pattern match that only forms after four rounds of masking stays.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         let secrets = read(&self.0.secrets);
@@ -121,20 +127,26 @@ impl Redactor {
             return text.to_string();
         }
 
-        let mut ranges = secret_ranges(text, &secrets);
-        ranges.extend(pattern_ranges(text, &patterns));
-        let mut out = mask(text, ranges);
-
-        // Each round replaces at least MIN_SECRET_LEN bytes with a shorter mask,
-        // so it ends.
-        loop {
-            let ranges = secret_ranges(&out, &secrets);
-            if ranges.is_empty() {
-                return out;
+        // Masking can join the text around a match into a new match, so this
+        // repeats until nothing changes. A secret round replaces at least
+        // MIN_SECRET_LEN bytes with a shorter mask, so those end. Patterns join
+        // in for a few rounds only: one that matches part of a mask never would.
+        let mut out = text.to_string();
+        for round in 0.. {
+            let mut ranges = secret_ranges(&out, &secrets);
+            if round < PATTERN_ROUNDS {
+                ranges.extend(pattern_ranges(&out, &patterns));
             }
 
-            out = mask(&out, ranges);
+            let next = mask(&out, ranges);
+            if next == out {
+                break;
+            }
+
+            out = next;
         }
+
+        out
     }
 
     /// Redacts `text` in place (see [`Redactor::redact`]).
@@ -180,7 +192,19 @@ pub fn console(text: &str) -> String {
         .filter_map(|w| w.upgrade().map(Redactor))
         .collect();
 
-    live.iter().fold(text.to_string(), |t, r| r.redact(&t))
+    // One redactor's mask can complete another one's secret, so the fold is
+    // repeated until it changes nothing (or, with patterns, a few times).
+    let mut out = text.to_string();
+    for _ in 0..=PATTERN_ROUNDS {
+        let next = live.iter().fold(out.clone(), |t, r| r.redact(&t));
+        if next == out {
+            break;
+        }
+
+        out = next;
+    }
+
+    out
 }
 
 /// The process-wide list of activated redactors.
@@ -389,6 +413,18 @@ mod tests {
             r.redact("a hunter2-extended b hunter2 c pw"),
             "a *** b *** c pw"
         );
+    }
+
+    #[test]
+    fn patterns_see_the_text_that_masking_leaves() {
+        let r = Redactor::default();
+        r.secret("s3cret");
+        r.pattern(r"cust-\*+\d+").unwrap();
+        r.pattern(r"\*\*").unwrap();
+        // The pattern only matches once the secret inside it is masked, and a
+        // pattern that matches the mask itself still ends.
+        let once = r.redact("id cust-s3cret1234 end");
+        assert!(!once.contains("1234") && !once.contains("s3cret"), "{once}");
     }
 
     #[test]

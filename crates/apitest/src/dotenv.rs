@@ -53,7 +53,7 @@ pub struct EnvFile {
 pub fn parse(text: &str) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
     for item in dotenvy::from_read_iter(text.as_bytes()) {
-        let (k, v) = item.map_err(|e| anyhow!(describe(&e)))?;
+        let (k, v) = item.map_err(|e| anyhow!(describe(&e, text)))?;
         vars.insert(k, v);
     }
 
@@ -91,13 +91,18 @@ pub fn read_if_exists(path: &Path) -> Result<Option<BTreeMap<String, String>>> {
         .map_err(|e| anyhow!("parsing {}: {e}", path.display()))
 }
 
-/// What went wrong, without quoting any file content.
+/// What went wrong in `text`, without quoting any file content.
 ///
 /// dotenvy's own `Display` includes the offending line or value, which may
 /// hold a secret.
-fn describe(e: &dotenvy::Error) -> String {
+fn describe(e: &dotenvy::Error, text: &str) -> String {
     match e {
-        dotenvy::Error::LineParse(_, index) => format!("syntax error at byte {index} of a line"),
+        dotenvy::Error::LineParse(line, index) => {
+            match text.lines().position(|l| l == line.as_str()) {
+                Some(n) => format!("syntax error on line {}, at byte {index} of it", n + 1),
+                None => format!("syntax error at byte {index} of a line"),
+            }
+        }
         dotenvy::Error::Io(io) => format!("I/O error ({})", io.kind()),
         dotenvy::Error::EnvVar(std::env::VarError::NotPresent) => {
             "a referenced variable is not set".into()
@@ -148,6 +153,12 @@ mod tests {
         }
 
         assert!(parse("BAD KEY=hunter2-secret\n").is_err());
+    }
+
+    #[test]
+    fn syntax_errors_name_the_line() {
+        let e = parse("OK=1\n# note\nBAD KEY=x\n").unwrap_err().to_string();
+        assert!(e.contains("line 3"), "{e}");
     }
 
     #[test]

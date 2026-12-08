@@ -53,7 +53,7 @@ fn assert_plain(what: &str, text: &str) {
 }
 
 /// The terminal rendering shows the whole cause chain, coloured only on request.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_output_is_a_miette_diagnostic() {
     let report = failed_login().await;
     let out = report.render_terminal(false);
@@ -69,7 +69,7 @@ async fn terminal_output_is_a_miette_diagnostic() {
 }
 
 /// `render`, `JUnit` and JSON carry the joined message, and the chain is not serialized.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn reports_stay_plain_text() {
     let report = failed_login().await;
     let Outcome::Failed { message, chain } = &report.tests[0].outcome else {
@@ -95,7 +95,7 @@ async fn reports_stay_plain_text() {
 }
 
 /// The panic message of `assert_passed` is the plain summary.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn assert_passed_panics_with_plain_text() {
     let report = failed_login().await;
     let panic = std::panic::catch_unwind(|| report.assert_passed()).unwrap_err();
@@ -105,7 +105,7 @@ async fn assert_passed_panics_with_plain_text() {
 }
 
 /// A failing suite fixture keeps its cause chain for the terminal, but not in JSON.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn suite_setup_failures_keep_their_chain() {
     let suite = Suite::new("setup")
         .fixture("db", Scope::Suite, |_| async {
@@ -137,7 +137,7 @@ async fn suite_setup_failures_keep_their_chain() {
 
 /// A hand-built chain that disagrees with the message is ignored, so the terminal
 /// never shows different text than `JUnit`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chain_that_disagrees_with_the_message_is_ignored() {
     let mut report = failed_login().await;
     report.tests[0].outcome = Outcome::Failed {

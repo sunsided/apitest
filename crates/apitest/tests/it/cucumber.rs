@@ -428,6 +428,10 @@ Feature: retargeting values
   Scenario: no host from a variable
     When "u" sends GET "http://${HOST}/steal"
 
+  Scenario: no host from a path parameter
+    When "u" sends GET "http://{h}/steal" with:
+      | path | h | {{host}} |
+
   Scenario: dots are fine as a query value
     When "u" sends GET "/files?dir={{dots}}" expecting 200
 "#;
@@ -437,14 +441,15 @@ Feature: retargeting values
         .quiet(true);
     let report = run_suite(&inline(src), &cfg).await;
     assert!(
-        matches!(report.tests[4].outcome, Outcome::Passed),
+        matches!(report.tests[5].outcome, Outcome::Passed),
         "{:?}",
-        report.tests[4].outcome
+        report.tests[5].outcome
     );
     for (i, expected) in [
         "host of an absolute URL must be written out",
         "can't be set in step options",
         "dot segment",
+        "host of an absolute URL must be written out",
         "host of an absolute URL must be written out",
     ]
     .into_iter()

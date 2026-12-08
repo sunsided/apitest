@@ -25,7 +25,8 @@ jobs:
         with:
           persist-credentials: false
       # install-action no longer ships actionlint; go install checks the module against the Go
-      # checksum database. Bump the actionlint version by hand (Dependabot does not track it).
+      # checksum database. Bump the actionlint version and the Go version below by hand (Dependabot
+      # tracks neither).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.4'

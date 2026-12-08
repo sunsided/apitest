@@ -107,9 +107,11 @@ pub fn check_service_url(service: &str, url: &str, source: &str) -> Result<()> {
             && u.fragment().is_none()
     });
     if !usable {
+        let url = without_credentials(url);
         bail!(
-            "service '{service}' in {source} has the URL '{url}', which is not an absolute \
-             http:// or https:// URL without a query or fragment\n\
+            "service '{service}' in {source} has the URL '{url}' (shown without user info and \
+             query), which is not an absolute http:// or https:// URL without a query or \
+             fragment\n\
              help: e.g.\n  services:\n    {service}: http://127.0.0.1:8080"
         );
     }
@@ -117,11 +119,37 @@ pub fn check_service_url(service: &str, url: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
+/// `url` without its `user:password@`, query and fragment, which is where a
+/// URL carries credentials. Works on text that is not a valid URL too.
+fn without_credentials(url: &str) -> String {
+    let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let rest = authority.rfind('@').map_or(rest, |at| &rest[at + 1..]);
+    if scheme.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{scheme}://{rest}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use apitest::runner::RunConfig;
 
-    use super::{check_request, check_service};
+    use super::{check_request, check_service, check_service_url};
+
+    #[test]
+    fn a_rejected_service_url_is_shown_without_credentials() {
+        for url in [
+            "http://user:hunter2-pw@host/api?api_key=hunter2-key",
+            "user:hunter2-pw@host/api#hunter2-key",
+        ] {
+            let e = check_service_url("svc", url, "apitest.nova").unwrap_err();
+            let e = e.to_string();
+            assert!(!e.contains("hunter2") && e.contains("host/api"), "{e}");
+        }
+    }
 
     #[test]
     fn services_are_never_inferred() {
@@ -178,8 +206,9 @@ mod tests {
             let e = check_service(&cfg, "hub", "x.nova")
                 .unwrap_err()
                 .to_string();
+            let shown = bad.split(['?', '#']).next().unwrap_or(bad);
             assert!(
-                e.contains(&format!("service 'hub' in x.nova has the URL '{bad}'")),
+                e.contains(&format!("service 'hub' in x.nova has the URL '{shown}'")),
                 "{e}"
             );
         }

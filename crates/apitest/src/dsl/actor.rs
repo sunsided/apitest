@@ -157,7 +157,7 @@ impl Actor {
         for (k, v) in &c.headers {
             // Configured header values usually carry keys or tokens.
             let value = crate::auth::interpolate(v, cx)?;
-            cx.config().redactor.secret(&value);
+            cx.config().redactor.header_value(&value);
             a = a.with_header(k.clone(), value);
         }
 

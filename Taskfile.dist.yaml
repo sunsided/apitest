@@ -80,9 +80,9 @@ tasks:
       - '{{.TSC}} -p demo/suites/jsconfig.json'
       # The check above passes vacuously if `include` stops matching: every suite must be in it.
       - |
-        files=$({{.TSC}} -p demo/suites/jsconfig.json --listFilesOnly)
+        files=$({{.TSC}} -p demo/suites/jsconfig.json --listFilesOnly 2>&1) || { echo "$files"; exit 1; }
         for suite in demo/suites/*.js; do
-          if ! echo "$files" | grep -q "/$suite\$"; then
+          if ! printf '%s\n' "$files" | grep -qF -- "/$suite"; then
             echo "$suite is not part of the type-checked program (demo/suites/jsconfig.json)"
             exit 1
           fi

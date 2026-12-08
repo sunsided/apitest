@@ -5,9 +5,11 @@ version: '3'
 vars:
   MAX_TIME: '{{.MAX_TIME | default "10"}}'
   # cargo-fuzz defaults to the target it was built for, which breaks ASan when that is a musl
-  # build; pin the host triple instead (override with FUZZ_TRIPLE=...). CI passes the same.
+  # build; pin the host triple instead. CI passes the same. A FUZZ_TRIPLE in the environment
+  # wins; it is read in the command because a Taskfile variable would shadow it.
   FUZZ_TRIPLE:
-    sh: "rustc +nightly -vV | sed -n 's/^host: //p'"
+    sh: |
+      echo "${FUZZ_TRIPLE:-$(rustc +nightly -vV | sed -n 's/^host: //p')}"
 
 tasks:
   list:
