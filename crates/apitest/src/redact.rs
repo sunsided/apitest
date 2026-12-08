@@ -340,6 +340,9 @@ mod tests {
             "X-Authentication",
             "X-Sessionid",
             "PHPSESSID",
+            "sessionid",
+            "X-Session-Id",
+            "SessionId",
         ] {
             assert!(is_secret_name(n), "{n}");
         }
