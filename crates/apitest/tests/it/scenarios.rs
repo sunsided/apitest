@@ -630,6 +630,42 @@ async fn js_load_with_one_runtime_per_vu_and_vu_scoped_login() {
     assert_eq!(stats(&srv).await, json!({ "tokens": 0, "invoices": 0 }));
 }
 
+/// A suite in which the filter selects no test runs nothing of its own: no
+/// hooks, no drift check against its (unreachable) live spec.
+#[tokio::test]
+async fn a_suite_without_selected_tests_does_not_run() {
+    let hooks = Arc::new(AtomicUsize::new(0));
+    let (before, after) = (hooks.clone(), hooks.clone());
+    let suite = Suite::new("idle")
+        .before_all(move |_cx| {
+            before.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .after_all(move |_cx| {
+            after.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .test("works", |_cx| async { Ok(()) });
+    let mut c = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    c.only = vec!["something else".into()];
+
+    let report = run_suite(&suite, &c).await;
+
+    assert_eq!(hooks.load(Ordering::SeqCst), 0);
+    assert!(report.passed() && report.tests.is_empty());
+    assert!(
+        report.render().contains("no test selected"),
+        "{}",
+        report.render()
+    );
+    assert!(!report.render().contains("PASSED"), "{}", report.render());
+
+    c.only = vec![];
+    let report = run_suite(&suite, &c).await;
+    assert_eq!(hooks.load(Ordering::SeqCst), 2);
+    assert!(report.render().contains("PASSED"), "{}", report.render());
+}
+
 /// A script that loops past its timeout is stopped: the test fails as timed
 /// out and the next one still gets the (single) JS worker.
 #[tokio::test(flavor = "multi_thread")]

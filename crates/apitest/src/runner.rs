@@ -526,6 +526,12 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         duration_ms: 0.0,
     };
 
+    // Nothing to run: no drift check, no fixtures or hooks and their side
+    // effects, no lockfile update.
+    if selected.is_empty() {
+        return report;
+    }
+
     let shared = match make_shared(&suite, cfg) {
         Ok(s) => s,
         Err(e) => {

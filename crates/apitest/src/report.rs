@@ -279,6 +279,13 @@ impl SuiteReport {
             let _ = writeln!(s, "  {bad} teardown: {e}");
         }
 
+        // A suite the filter left empty did not run at all (see `run_suite`).
+        if self.tests.is_empty() && self.passed() {
+            let mark = paint(color, Tone::Note, "-");
+            let _ = writeln!(s, "  {mark} no test selected, suite not run");
+            return s;
+        }
+
         let (p, f, sk) = self.counts();
         let verdict = if self.passed() {
             paint(color, Tone::Good, "PASSED")
