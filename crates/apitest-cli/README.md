@@ -39,6 +39,11 @@ apitest call hub GET /users/me --as hub_admin              # one request, no sui
 apitest run --env-file .env.ci --redact 'cust-[0-9]+'      # variables from a .env file, extra masking
 ```
 
+A flag that takes one value may be repeated, and the last one wins, so a task runner can set defaults and pass
+the caller's flags after them (`apitest load --duration 30s {{.CLI_ARGS}}`). Repeatable flags such as `--var`,
+`--only` and `--threshold` collect every value. `apitest load` picks its load profile from `--stages`, else
+`--iterations`, else `--duration`, and warns about the flags the chosen one makes it ignore.
+
 ## Suites
 
 Suites are synchronous scripts, like k6, or Gherkin `.feature` files with a generic step library. JavaScript

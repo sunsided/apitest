@@ -90,8 +90,11 @@ declare namespace apitest {
     request: SentRequest;
     /** The span this request was sent as; `null` if tracing was off for it. */
     trace: SpanContext | null;
-    /** Throws unless the status matches; returns the response for chaining. */
-    expect(status: number): Response<T>;
+    /**
+     * Throws unless the status matches; returns the response for chaining.
+     * `message` leads the error: `"<message>: expected status 401, got 200: <body>"`.
+     */
+    expect(status: number, message?: string): Response<T>;
   }
 
   /** The context passed to fixtures, hooks, tests and cleanups. */
