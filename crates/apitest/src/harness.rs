@@ -47,19 +47,26 @@
 //! * drift-check results are cached for the run, so the live spec is fetched and
 //!   diffed once, not once per test;
 //! * suite-level failures (drift, setup, teardown) are reported on the test
-//!   itself, because nextest only runs the tests it listed.
+//!   itself, because nextest only runs the tests it listed;
+//! * the run setup ([`Plan::setup`]) runs in the first test process and the
+//!   others reuse it; the run teardown waits for the next run's start or
+//!   `APITEST_PHASE=teardown`.
+
+mod hooks;
 
 use std::any::Any;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use libtest_mimic::{Arguments, Failed, Trial};
 use tokio::runtime::Runtime;
 
 use crate::contract::DriftReport;
+use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
-use crate::runner::{RunConfig, run_suite};
+use crate::runner::{RunConfig, run_suite, skip_suite};
 use crate::suite::Suite;
 
 /// What to run, plus resources (servers, temp dirs, ...) to keep alive meanwhile.
@@ -72,6 +79,8 @@ pub struct Plan {
     keep: Vec<Box<dyn Any + Send>>,
     /// Named checks run after all suites, in registration order.
     finally: Vec<(String, Finally)>,
+    /// Steps once before and after the whole run.
+    hooks: hooks::Hooks,
 }
 
 /// A deferred async check registered with [`Plan::finally`].
@@ -87,6 +96,7 @@ impl Plan {
             suites: vec![],
             keep: vec![],
             finally: vec![],
+            hooks: hooks::Hooks::default(),
         }
     }
 
@@ -129,6 +139,70 @@ impl Plan {
     {
         self.finally
             .push((name.to_string(), Box::new(move || Box::pin(f()))));
+        self
+    }
+
+    /// A step that runs once before the first suite of the run, e.g. "create
+    /// the users the actors log in as". Steps run in registration order; a
+    /// failing one skips every test (reported as each suite's `[setup]`) and
+    /// runs the teardown steps.
+    ///
+    /// The run is recorded in the state directory (see [`Plan::state_dir`]),
+    /// so a run that is killed is cleaned up by the next start, as
+    /// [`Plan::stale`] says. Steps must therefore be safe to repeat.
+    ///
+    /// Under nextest the first test process of a run sets up and the others
+    /// reuse it. Not run when no test is selected.
+    ///
+    /// `APITEST_PHASE=setup cargo test --test <target>` only sets up and
+    /// leaves the setup in place: later runs reuse it and don't tear it down.
+    #[must_use]
+    pub fn setup<F, Fut>(mut self, name: &str, f: F) -> Self
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.hooks
+            .setup
+            .push((name.to_string(), Box::new(move || Box::pin(f()))));
+        self
+    }
+
+    /// A step that runs once after the last suite and the `finally` checks,
+    /// last registered first. Every step runs even if one fails; failures
+    /// are reported as `apitest::[teardown]`.
+    ///
+    /// It also runs when a start finds a run that was killed, so it must be
+    /// safe to repeat and to run after a setup that got only half-way.
+    ///
+    /// Under nextest no test process knows it is the last one, so teardown
+    /// runs at the start of the next run instead, or on its own with
+    /// `APITEST_PHASE=teardown cargo test --test <target>`.
+    #[must_use]
+    pub fn teardown<F, Fut>(mut self, name: &str, f: F) -> Self
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.hooks
+            .teardown
+            .push((name.to_string(), Box::new(move || Box::pin(f()))));
+        self
+    }
+
+    /// What a start does about a run that never reached its teardown.
+    /// Default: [`Stale::Teardown`], run the teardown steps first.
+    #[must_use]
+    pub fn stale(mut self, policy: Stale) -> Self {
+        self.hooks.stale = policy;
+        self
+    }
+
+    /// Where the run records its setup. Default: `.apitest` in the package
+    /// directory. The directory ignores itself in git.
+    #[must_use]
+    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.hooks.dir = Some(dir.into());
         self
     }
 
@@ -192,6 +266,11 @@ where
         libtest_mimic::run(&args, listed_trials(&plan.suites)).exit();
     }
 
+    let hooks = std::mem::take(&mut plan.hooks);
+    if let Ok(phase) = std::env::var("APITEST_PHASE") {
+        run_phase(&rt, &hooks, &phase);
+    }
+
     let nextest_run = std::env::var("NEXTEST_RUN_ID").ok();
     let suites = filtered_suites(&plan.suites, &args);
 
@@ -201,11 +280,15 @@ where
         _ => None,
     };
 
-    // Under nextest every process runs only part of the suite, so "after
-    // everything" checks are meaningless there.
-    let run_finally = nextest_run.is_none() && !suites.is_empty();
     let finally = std::mem::take(&mut plan.finally);
-    let (reports, finally_results) = execute(&rt, &suites, &plan.config, finally, run_finally);
+    let (reports, checks) = execute(
+        &rt,
+        &suites,
+        &plan.config,
+        &hooks,
+        finally,
+        nextest_run.as_deref(),
+    );
     drop(plan.keep);
     rt.shutdown_background();
 
@@ -213,7 +296,7 @@ where
     let trials = if nextest_run.is_some() {
         folded_trials(reports)
     } else {
-        standard_trials(reports, finally_results)
+        standard_trials(reports, checks)
     };
 
     libtest_mimic::run(&args, trials).exit()
@@ -278,28 +361,67 @@ fn nextest_locks(run_id: &str, suites: &[Suite], config: &mut RunConfig) -> Opti
         .ok()
 }
 
-/// Runs the suites in order, then (if `run_finally`) the `finally` checks.
+/// `APITEST_PHASE`: runs only the run setup or the run teardown and exits, 0
+/// when it worked.
+fn run_phase(rt: &Runtime, hooks: &hooks::Hooks, phase: &str) -> ! {
+    match rt.block_on(hooks.phase(phase)) {
+        Ok(()) => {
+            eprintln!("apitest: run {phase} done");
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("apitest: run {phase} failed: {e:#}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// Runs the run setup, the suites in order, the `finally` checks and the run
+/// teardown. Returns the suite reports and the named results of the checks
+/// and the teardown.
+///
+/// A failed run setup skips every suite. Under nextest (`nextest_run`) every
+/// process runs only part of the suites, so "after everything" has no meaning
+/// there: no `finally` checks and no teardown.
 fn execute(
     rt: &Runtime,
     suites: &[Suite],
     config: &RunConfig,
+    hooks: &hooks::Hooks,
     finally: Vec<(String, Finally)>,
-    run_finally: bool,
+    nextest_run: Option<&str>,
 ) -> (Vec<SuiteReport>, Vec<(String, Result<()>)>) {
     rt.block_on(async {
+        let begun = if suites.is_empty() {
+            Ok(None)
+        } else {
+            hooks.begin(nextest_run).await
+        };
+        let (held, setup_error) = match begun {
+            Ok(held) => (held, None),
+            Err(e) => (None, Some(e)),
+        };
+
         let mut reports = vec![];
         for s in suites {
-            reports.push(run_suite(s, config).await);
+            reports.push(match &setup_error {
+                None => run_suite(s, config).await,
+                Some(e) => skip_suite(s, config, e),
+            });
         }
 
-        let mut finally_results = vec![];
-        if run_finally {
+        let mut checks = vec![];
+        if nextest_run.is_none() && !suites.is_empty() && setup_error.is_none() {
             for (name, f) in finally {
-                finally_results.push((name, f().await));
+                checks.push((format!("apitest::[finally] {name}"), f().await));
             }
         }
 
-        (reports, finally_results)
+        if let Some(held) = held {
+            checks.push(("apitest::[teardown]".to_string(), hooks.end(held).await));
+        }
+
+        (reports, checks)
     })
 }
 
@@ -329,11 +451,8 @@ fn write_junit_if_requested(reports: &[SuiteReport], nextest: bool) {
 }
 
 /// Trials for a regular `cargo test` run: suite-level pseudo-tests, one trial per
-/// test, then the `finally` checks.
-fn standard_trials(
-    reports: Vec<SuiteReport>,
-    finally_results: Vec<(String, Result<()>)>,
-) -> Vec<Trial> {
+/// test, then the `finally` checks and the run teardown.
+fn standard_trials(reports: Vec<SuiteReport>, checks: Vec<(String, Result<()>)>) -> Vec<Trial> {
     let mut trials = vec![];
     for r in reports {
         trials.extend(r.drift.iter().map(|d| contract_trial(&r.suite, d)));
@@ -353,9 +472,9 @@ fn standard_trials(
         trials.extend(r.tests.into_iter().map(test_trial));
     }
 
-    trials.extend(finally_results.into_iter().map(|(name, r)| {
+    trials.extend(checks.into_iter().map(|(name, r)| {
         let r = r.map_err(|e| Failed::from(format!("{e:#}")));
-        Trial::test(format!("apitest::[finally] {name}"), move || r)
+        Trial::test(name, move || r)
     }));
     trials
 }
