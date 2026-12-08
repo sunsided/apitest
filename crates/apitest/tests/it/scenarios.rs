@@ -652,7 +652,8 @@ async fn a_suite_without_selected_tests_does_not_run() {
     let report = run_suite(&suite, &c).await;
 
     assert_eq!(hooks.load(Ordering::SeqCst), 0);
-    assert!(report.passed() && report.tests.is_empty());
+    assert!(report.not_run && report.passed() && report.tests.is_empty());
+    assert_eq!(serde_json::to_value(&report).unwrap()["not_run"], true);
     assert!(
         report.render().contains("no test selected"),
         "{}",
@@ -663,6 +664,13 @@ async fn a_suite_without_selected_tests_does_not_run() {
     c.only = vec![];
     let report = run_suite(&suite, &c).await;
     assert_eq!(hooks.load(Ordering::SeqCst), 2);
+    assert!(!report.not_run);
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("not_run")
+            .is_none()
+    );
     assert!(report.render().contains("PASSED"), "{}", report.render());
 }
 

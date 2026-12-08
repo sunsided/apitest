@@ -156,6 +156,11 @@ pub struct SuiteReport {
     pub drift: Vec<DriftReport>,
     /// Wall-clock duration of the whole suite in milliseconds.
     pub duration_ms: f64,
+    /// `true` if no test was selected, so nothing of the suite ran: no drift
+    /// check, no fixtures, no hooks. Such a suite counts as passed, since a
+    /// filter that leaves it out is not a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_run: bool,
 }
 
 impl SuiteReport {
@@ -279,8 +284,7 @@ impl SuiteReport {
             let _ = writeln!(s, "  {bad} teardown: {e}");
         }
 
-        // A suite the filter left empty did not run at all (see `run_suite`).
-        if self.tests.is_empty() && self.passed() {
+        if self.not_run {
             let mark = paint(color, Tone::Note, "-");
             let _ = writeln!(s, "  {mark} no test selected, suite not run");
             return s;
