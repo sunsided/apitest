@@ -711,7 +711,8 @@ async fn login(
     let token: String = resp
         .get(&flow.token)
         .or_else(|_| resp.get("/access_token"))
-        .with_context(|| format!("no token at '{}' in the login response", flow.token))?;
+        // Not the cause: it quotes the body, which holds the token under another name.
+        .map_err(|_| anyhow!("no string token at '{}' in the login response", flow.token))?;
     let lifetime = flow
         .expires_in
         .as_deref()
@@ -798,7 +799,10 @@ async fn client_credentials(cx: &Ctx, c: &ClientCredentials) -> Result<Cached> {
     }
 
     let resp = ensure_success(req.await?)?;
-    let token: String = resp.get("/access_token")?;
+    // Not `get`'s own error: it quotes the body, which may hold the token.
+    let token: String = resp
+        .get("/access_token")
+        .map_err(|_| anyhow!("no string '/access_token' in the token response"))?;
     let kind = resp
         .get::<String>("/token_type")
         .unwrap_or_else(|_| "Bearer".into());
