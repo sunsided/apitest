@@ -371,9 +371,10 @@ impl Request<'static> {
 }
 
 impl<'a> Request<'a> {
-    /// Fills `{name}` in the path template.
-    pub fn path(self, name: &str, value: impl Serialize) -> Self {
-        self.path_param(name, value)
+    /// Fills `{name}` in the path template; the value is percent-encoded as one segment.
+    pub fn path(mut self, name: &str, value: impl Serialize) -> Self {
+        self.opts.path.insert(name.into(), to_value(value));
+        self
     }
 
     /// Fails the request (when awaited) unless the status matches.
@@ -485,10 +486,10 @@ impl<'a> Request<'a> {
         format!("{target} {{{}}}", p.join(", "))
     }
 
-    /// Fills `{name}` in the path template; the value is percent-encoded as one segment.
-    pub fn path_param(mut self, name: &str, value: impl Serialize) -> Self {
-        self.opts.path.insert(name.into(), to_value(value));
-        self
+    /// Same as [`Request::path`].
+    #[deprecated(note = "use `path`")]
+    pub fn path_param(self, name: &str, value: impl Serialize) -> Self {
+        self.path(name, value)
     }
 
     /// Adds a query string parameter (replaces an earlier one of the same name).
@@ -646,13 +647,13 @@ async fn send_authenticated(
     mut opts: RequestOpts,
     auth: Option<&Auth>,
 ) -> Result<Response> {
-    let mut retry_opts = None;
+    let mut retry = None;
     if let Some(a) = auth
-        && let Some((name, value)) = crate::auth::resolve(cx, a, false).await?
+        && let Some((name, value)) = crate::auth::resolve(cx, a, None).await?
     {
-        opts.headers.insert(name, Value::String(value));
+        opts.headers.insert(name, Value::String(value.clone()));
         if a.is_dynamic() {
-            retry_opts = Some(opts.clone());
+            retry = Some((opts.clone(), value));
         }
     }
 
@@ -660,8 +661,8 @@ async fn send_authenticated(
         .send(&ep.method, &ep.path, ep.op.clone(), opts, &ep.base)
         .await?;
     if resp.status == 401
-        && let (Some(a), Some(mut again)) = (auth, retry_opts)
-        && let Some((name, value)) = crate::auth::resolve(cx, a, true).await?
+        && let (Some(a), Some((mut again, stale))) = (auth, retry)
+        && let Some((name, value)) = crate::auth::resolve(cx, a, Some(&stale)).await?
     {
         again.headers.insert(name, Value::String(value));
         return cx

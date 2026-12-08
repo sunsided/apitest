@@ -245,7 +245,10 @@ fn main() -> ExitCode {
     // Shared with every run config, so the final error is masked with all the
     // secrets and patterns the run learned.
     let redactor = Redactor::default();
-    match rt.block_on(run(cli, &redactor)) {
+    let outcome = rt.block_on(run(cli, &redactor));
+    // A script callback stuck on a blocking thread must not keep the process alive.
+    rt.shutdown_background();
+    match outcome {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {

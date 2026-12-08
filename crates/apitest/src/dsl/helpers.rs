@@ -212,14 +212,61 @@ macro_rules! eventually {
     };
 }
 
-/// `GET` an absolute URL, e.g. a link from an e-mail, following redirects.
+/// Where a redirect response points, as an absolute URL. `None` for any other
+/// response, and for a `Location` that is missing or not a URL.
 ///
 /// # Errors
 ///
-/// Fails outside a running context, when the request cannot be sent, or when the
-/// response status is 4xx/5xx (the error shows the first 300 characters of the body).
+/// Fails when the redirect leaves `http(s)`, or goes from `https` to `http`:
+/// following those would fetch something other than a web page, or send the
+/// visit in the clear.
+fn redirect_target(resp: &Response) -> Result<Option<String>> {
+    if !matches!(resp.status, 301..=303 | 307 | 308) {
+        return Ok(None);
+    }
+
+    let (Ok(from), Some(location)) = (
+        reqwest::Url::parse(&resp.request.url),
+        resp.header("location"),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(to) = from.join(location) else {
+        return Ok(None);
+    };
+
+    match (from.scheme(), to.scheme()) {
+        ("https", "http") => bail!("redirect from https to http is not followed"),
+        (_, "http" | "https") => Ok(Some(to.to_string())),
+        (_, other) => bail!("redirect to a '{other}:' URL is not followed"),
+    }
+}
+
+/// `GET` an absolute URL, e.g. a link from an e-mail, following redirects.
+///
+/// Unlike other requests this also follows redirects to another origin (a mail
+/// link that sends the browser on to the app), at most 10 of them. Those hops
+/// carry nothing of the scope: neither its credentials (`cx.bearer(..)`,
+/// `cx.auth(..)`) nor its default headers, which may hold a key. A redirect
+/// from `https` to `http`, or to a URL that is not `http(s)`, is an error.
+///
+/// # Errors
+///
+/// Fails outside a running context, when the request cannot be sent, on a
+/// redirect it does not follow (see above), or when the response status is
+/// 4xx/5xx (the error shows the first 300 characters of the body).
 pub async fn visit(url: &str) -> Result<Response> {
-    let resp = Actor::anywhere().get(url).await?;
+    let mut resp = Actor::anywhere().get(url).await?;
+    // A context of the same run without any scope: no auth, no default headers.
+    let bare = Ctx::root(current()?.shared.clone());
+    for _ in 0..10 {
+        let Some(next) = redirect_target(&resp)? else {
+            break;
+        };
+
+        resp = bare.request("GET", &next).await?;
+    }
+
     if resp.status >= 400 {
         bail!(
             "visiting {url} returned {}: {}",
@@ -229,4 +276,46 @@ pub async fn visit(url: &str) -> Result<Response> {
     }
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A response to a request for `url` with `status` and a `Location` header.
+    fn redirect(url: &str, status: u16, location: &str) -> Response {
+        Response {
+            status,
+            headers: [("location".to_string(), location.to_string())].into(),
+            body: serde_json::Value::Null,
+            text: String::new(),
+            bytes: bytes::Bytes::new(),
+            elapsed_ms: 0.0,
+            operation: None,
+            request: crate::http::SentRequest {
+                url: url.into(),
+                ..Default::default()
+            },
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn redirect_targets_are_absolute_http_urls() {
+        let target = |url, status, location| redirect_target(&redirect(url, status, location));
+
+        assert_eq!(
+            target("http://a.test/x/y", 302, "/z").unwrap().as_deref(),
+            Some("http://a.test/z")
+        );
+        assert_eq!(
+            target("http://a.test/x", 307, "https://b.test/")
+                .unwrap()
+                .as_deref(),
+            Some("https://b.test/")
+        );
+        assert_eq!(target("http://a.test/x", 200, "/z").unwrap(), None);
+        assert!(target("https://a.test/x", 302, "http://a.test/x").is_err());
+        assert!(target("https://a.test/x", 302, "file:///etc/passwd").is_err());
+    }
 }

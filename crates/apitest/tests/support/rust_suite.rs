@@ -101,7 +101,7 @@ async fn revoke_token(cx: Ctx) -> Result<()> {
 fn delete_later(cx: &Ctx, id: Value) {
     cx.defer("delete invoice", move |cx| async move {
         cx.call("billing", "deleteInvoice")?
-            .path_param("id", id)
+            .path("id", id)
             .send()
             .await?
             .expect(204)?;
@@ -123,7 +123,7 @@ async fn create_and_fetch_invoice(cx: Ctx) -> Result<()> {
 
     let got = cx
         .call("billing", "getInvoice")?
-        .path_param("id", id)
+        .path("id", id)
         .send()
         .await?
         .expect(200)?;
@@ -138,7 +138,7 @@ async fn create_and_fetch_invoice(cx: Ctx) -> Result<()> {
 /// Reading an id that was never issued is a `404`.
 async fn unknown_invoice_is_404(cx: Ctx) -> Result<()> {
     cx.call("billing", "getInvoice")?
-        .path_param("id", 999_999)
+        .path("id", 999_999)
         .send()
         .await?
         .expect(404)?;
@@ -172,7 +172,7 @@ async fn create_usd_invoice(cx: Ctx) -> Result<()> {
 async fn delete_usd_invoice(cx: Ctx) -> Result<()> {
     let id: u64 = cx.get_as("invoice_id")?;
     cx.call("billing", "deleteInvoice")?
-        .path_param("id", id)
+        .path("id", id)
         .send()
         .await?
         .expect(204)?;
@@ -184,7 +184,7 @@ async fn usd_invoice_is_visible(cx: Ctx) -> Result<()> {
     let id: u64 = cx.get_as("invoice_id")?;
     let got = cx
         .call("billing", "getInvoice")?
-        .path_param("id", id)
+        .path("id", id)
         .send()
         .await?
         .expect(200)?;

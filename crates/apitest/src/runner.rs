@@ -261,23 +261,26 @@ impl RunConfig {
 ///
 /// # Errors
 ///
-/// Fails if the HTTP client cannot be built or the trace parent is malformed.
-pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>> {
-    // The User-Agent is set per request (it is overridable at several levels).
-    let http = reqwest::Client::builder()
-        .build()
-        .context("building HTTP client")?;
-
-    make_shared_with(suite, cfg, http)
-}
-
-/// [`make_shared`] with a ready-made HTTP client.
+/// Redirects are followed only within the origin (scheme, host and port) of
+/// the request, at most 10 times. A redirect to another origin is returned as
+/// the response instead: following it would send an actor's API-key or
+/// configured headers, which the HTTP client only strips for `Authorization`
+/// and cookies, to that host. That includes an `http` to `https` upgrade of
+/// the same host; configure the `https` URL instead. [`crate::dsl::visit`]
+/// follows links across origins.
 ///
 /// # Errors
 ///
-/// Fails if a variable the configured actors use does not resolve (see
-/// [`RunConfig::check_variables`]) or the trace parent is malformed.
-fn make_shared_with(suite: &Suite, cfg: &RunConfig, http: reqwest::Client) -> Result<Arc<Shared>> {
+/// Fails if the HTTP client cannot be built, a variable the configured actors
+/// use does not resolve (see [`RunConfig::check_variables`]) or the trace
+/// parent is malformed.
+pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>> {
+    // The User-Agent is set per request (it is overridable at several levels).
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
+        .build()
+        .context("building HTTP client")?;
+
     cfg.redactor.activate();
     cfg.check_variables()?;
     let mut config = cfg.clone();
@@ -309,32 +312,20 @@ impl Ctx {
     /// through it still get the run's User-Agent, tracing, services, vars and
     /// named actors from `cfg`.
     ///
-    /// Redirects are followed only within the origin (scheme, host and port) of
-    /// the request, at most 10 times. A redirect to another origin is returned as
-    /// the response instead: following it would send an actor's API-key or
-    /// configured headers, which the HTTP client only strips for `Authorization`
-    /// and cookies, to that host. That includes an `http` to `https` upgrade of
-    /// the same host; configure the `https` URL instead.
+    /// Like in a suite, redirects are followed only within the origin (scheme,
+    /// host and port) of the request, at most 10 times; a redirect to another
+    /// origin is returned as the response.
     ///
     /// # Errors
     ///
     /// Fails if the HTTP client cannot be built or the configured trace parent is
     /// malformed.
     pub fn standalone(cfg: &RunConfig) -> Result<Ctx> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
-            .build()
-            .context("building HTTP client")?;
-
-        Ok(Ctx::root(make_shared_with(
-            &Suite::new("standalone"),
-            cfg,
-            http,
-        )?))
+        Ok(Ctx::root(make_shared(&Suite::new("standalone"), cfg)?))
     }
 }
 
-/// Redirect policy of [`Ctx::standalone`]; the decision is [`redirect_decision`].
+/// Redirect policy of every run's HTTP client; the decision is [`redirect_decision`].
 fn same_origin_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
     match redirect_decision(attempt.previous(), attempt.url()) {
         Ok(true) => attempt.follow(),
@@ -402,7 +393,7 @@ pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Res
 ///
 /// Setup hooks (`BeforeAll`, `BeforeEach`) stop at the first failure; teardown
 /// hooks all run.
-async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<String> {
+pub(crate) async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<String> {
     let mut errors = vec![];
     for h in suite.hooks(kind) {
         if let Err(e) = guarded(cx, h(cx.clone()), cx.config().hook_timeout).await {
@@ -636,7 +627,7 @@ async fn drift_gate(
 }
 
 /// Runs suite fixtures, then the `before_all` hooks; returns the joined errors on failure.
-async fn suite_setup(suite: &Suite, scx: &Ctx) -> Result<()> {
+pub(crate) async fn suite_setup(suite: &Suite, scx: &Ctx) -> Result<()> {
     setup_fixtures(suite, scx, Scope::Suite).await?;
     let errs = run_hooks(suite, scx, HookKind::BeforeAll).await;
     if !errs.is_empty() {
@@ -672,15 +663,19 @@ async fn run_tests_in_vu(
 /// Spec paths are recorded relative to the lockfile's directory. Does nothing
 /// without contracts.
 ///
+/// Processes that update the same lockfile at once (nextest runs one per test)
+/// take turns, so none overwrites the usage another just recorded.
+///
 /// # Errors
 ///
-/// Fails if the existing lockfile cannot be read or parsed, or the result cannot
-/// be written.
+/// Fails if the update cannot be locked, the existing lockfile cannot be read or
+/// parsed, or the result cannot be written.
 pub(crate) fn update_lockfile(path: &Path, contracts: &[Arc<Contract>]) -> Result<()> {
     if contracts.is_empty() {
         return Ok(());
     }
 
+    let _turn = lockfile_turn(path).context("locking the lockfile update")?;
     let mut lock = Lockfile::load(path)?.unwrap_or_default();
     let dir = path
         .parent()
@@ -691,6 +686,24 @@ pub(crate) fn update_lockfile(path: &Path, contracts: &[Arc<Contract>]) -> Resul
     }
 
     lock.save(path)
+}
+
+/// An exclusive cross-process lock for updating the lockfile at `path`, held
+/// until the returned file is dropped.
+///
+/// The lock sits on a file in the temp directory named after the lockfile's
+/// absolute path: the lockfile itself is replaced by a rename on every update,
+/// which a lock on it would not survive.
+fn lockfile_turn(path: &Path) -> std::io::Result<std::fs::File> {
+    let key = crate::auth::digest(&std::path::absolute(path)?.display().to_string());
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(std::env::temp_dir().join(format!("apitest-lockfile-{key}.lock")))?;
+    file.lock()?;
+
+    Ok(file)
 }
 
 /// Waits for all running parallel tests and stores their reports by test index.

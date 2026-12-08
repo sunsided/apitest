@@ -19,7 +19,7 @@
 //! ```
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 
@@ -127,6 +127,8 @@ struct Job {
     sync: SyncCtx,
     /// Receives the callback's JSON result, or the error it threw.
     reply: oneshot::Sender<Result<Value>>,
+    /// Set when the runner gave up on the callback (timeout).
+    stop: Arc<AtomicBool>,
 }
 
 /// A pool of `QuickJS` runtimes that all evaluated the same script.
@@ -149,6 +151,24 @@ impl Pool {
     }
 }
 
+/// Counts a job on its worker until dropped, also when the job's future is
+/// dropped on a timeout.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    /// Counts one more job on `counter`.
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        InFlight(counter)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Async dispatch of function `id` to a worker (fixed, or picked per call).
 fn dispatch(pool: &Arc<Pool>, id: u64, fixed: Option<usize>) -> CtxFn<Value> {
     let pool = pool.clone();
@@ -157,22 +177,22 @@ fn dispatch(pool: &Arc<Pool>, id: u64, fixed: Option<usize>) -> CtxFn<Value> {
         Box::pin(async move {
             let w = fixed.unwrap_or_else(|| pool.pick(cx.vu()));
             let (tx, rx) = oneshot::channel();
-            pool.in_flight[w].fetch_add(1, Ordering::Relaxed);
+            let _in_flight = InFlight::enter(&pool.in_flight[w]);
+            let stop = Arc::new(AtomicBool::new(false));
+            let _stop_on_drop = super::CancelOnDrop(stop.clone());
             let sent = pool.senders[w].send(Job {
                 id,
                 sync: SyncCtx::new(cx),
                 reply: tx,
+                stop,
             });
-            let result = match sent {
+            match sent {
                 Ok(()) => rx
                     .await
                     .map_err(|_| anyhow!("JS worker {w} stopped"))
                     .and_then(|r| r),
                 Err(_) => Err(anyhow!("JS worker {w} is gone")),
-            };
-
-            pool.in_flight[w].fetch_sub(1, Ordering::Relaxed);
-            result
+            }
         })
     })
 }
@@ -437,7 +457,7 @@ fn worker_main(
         let ctx = Context::full(&rt)?;
         Ok((rt, ctx))
     };
-    let (_rt, context) = match setup() {
+    let (rt, context) = match setup() {
         Ok(v) => v,
         Err(e) => {
             let _ = init.send(Err(e));
@@ -452,8 +472,15 @@ fn worker_main(
         return;
     }
 
+    // A callback the runner gave up on (timeout) is interrupted, loops included.
+    rt.set_interrupt_handler(Some(Box::new(super::cancelled)));
     while let Ok(job) = rx.recv() {
-        let result = run_job(&context, &job, pool, idx);
+        // Given up on while it waited in the queue: nobody reads the reply.
+        if job.stop.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        let result = super::with_cancel(job.stop.clone(), || run_job(&context, &job, pool, idx));
         let _ = job.reply.send(result);
     }
 }

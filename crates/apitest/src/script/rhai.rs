@@ -121,6 +121,8 @@ fn from_dyn(d: &Dynamic) -> RResult<Value> {
 fn build_engine() -> Engine {
     let mut engine = Engine::new();
     engine.set_max_expr_depths(128, 64);
+    // A callback the runner gave up on (timeout) is terminated, loops included.
+    engine.on_progress(|_| super::cancelled().then(|| "timed out".into()));
     engine.on_print(|s| eprintln!("{}", crate::redact::console(&format!("  [rhai] {s}"))));
     engine.on_debug(|s, _source, pos| {
         eprintln!(
