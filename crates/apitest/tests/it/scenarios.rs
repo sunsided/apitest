@@ -834,6 +834,61 @@ async fn script_assertions_take_a_message() {
     }
 }
 
+/// The test-data helpers of the script frontends: unique values everywhere,
+/// and in Rhai also the regex capture and the dates it has no means for.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_have_test_data_helpers() {
+    let js = r#"
+        const s = suite("js");
+        s.test("unique", () => {
+            const [a, b] = [unique("user"), unique("user")];
+            assert(a !== b && a.startsWith("user-"), a);
+            assert(uniqueEmail("u").endsWith("@example.test"));
+        });
+    "#;
+    let rhai = r#"
+        let s = suite("rhai");
+        s.test("unique", |cx| {
+            let a = unique("user");
+            assert(a != unique("user") && a.starts_with("user-"), a);
+            assert(unique_email("u").ends_with("@example.test"));
+        });
+        s.test("capture", |cx| {
+            let mail = "Open https://app.test/confirm?token=aB3-x_9&lang=en now";
+            assert_eq(re_capture(mail, "token=([\\w-]+)"), "aB3-x_9");
+            assert_eq(re_capture(mail, "https://\\S+"), "https://app.test/confirm?token=aB3-x_9&lang=en");
+            assert(re_capture(mail, "code=(\\d+)") == ());
+        });
+        s.test("dates", |cx| {
+            assert(now().starts_with(today()) || now().starts_with(today()));
+            assert_eq(date_add("2024-02-28", #{ days: 2 }), "2024-03-01");
+            assert_eq(date_add("2026-12-31T23:00:00Z", #{ hours: 1, minutes: 30 }), "2027-01-01T00:30:00Z");
+        });
+        s.test("bad unit", |cx| { date_add(today(), #{ weeks: 1 }); });
+        s.test("bad pattern", |cx| { re_capture("x", "("); });
+        s
+    "#;
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(js, here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(rhai, here).unwrap());
+
+    let c = RunConfig::default().quiet(true);
+    let js = run_suite(&suites[0], &c).await;
+    js.assert_passed();
+    let rhai = run_suite(&suites[1], &c).await;
+    assert_eq!(rhai.counts(), (3, 2, 0), "{}", rhai.render());
+    assert!(
+        rhai.render().contains("unknown unit 'weeks'"),
+        "{}",
+        rhai.render()
+    );
+    assert!(
+        rhai.render().contains("invalid pattern"),
+        "{}",
+        rhai.render()
+    );
+}
+
 /// A script that loops past its timeout is stopped: the test fails as timed
 /// out and the next one still gets the (single) JS worker.
 #[tokio::test(flavor = "multi_thread")]

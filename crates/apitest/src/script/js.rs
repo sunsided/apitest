@@ -116,6 +116,8 @@ globalThis.assertEq = (a, b, m) => {
   const x = JSON.stringify(a), y = JSON.stringify(b);
   if (x !== y) throw new Error(`${m ?? "assertEq failed"}: ${x} !== ${y}`);
 };
+globalThis.unique = (prefix) => __unique(String(prefix));
+globalThis.uniqueEmail = (prefix) => `${__unique(String(prefix))}@example.test`;
 globalThis.console = { log: (...a) => __print(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")) };
 "#;
 
@@ -495,6 +497,12 @@ fn evaluate_script(context: &Context, src: &str) -> Result<String> {
                 Function::new(ctx.clone(), |m: String| {
                     eprintln!("{}", crate::redact::console(&format!("  [js] {m}")));
                 })?,
+            )
+            .map_err(|e| js_error(&ctx, &e))?;
+        ctx.globals()
+            .set(
+                "__unique",
+                Function::new(ctx.clone(), |prefix: String| crate::dsl::unique(&prefix))?,
             )
             .map_err(|e| js_error(&ctx, &e))?;
         ctx.eval::<(), _>(PRELUDE)

@@ -32,10 +32,10 @@ import functools
 import inspect
 from typing import Any, Callable, Iterable, Optional
 
-from ._native import Ctx, Response
+from ._native import Ctx, Response, unique, unique_email
 from ._native import Suite as _NativeSuite
 
-__all__ = ["Suite", "Ctx", "Response", "SuiteFailed"]
+__all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "unique", "unique_email"]
 
 
 class SuiteFailed(AssertionError):

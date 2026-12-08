@@ -136,6 +136,7 @@ fn build_engine() -> Engine {
     register_ctx_state_api(&mut engine);
     register_ctx_request_api(&mut engine);
     register_assertion_api(&mut engine);
+    register_data_api(&mut engine);
     engine
 }
 
@@ -350,6 +351,46 @@ fn register_assertion_api(engine: &mut Engine) {
         )
         .register_fn("fail", |msg: &str| -> RResult<()> {
             Err(msg.to_string().into())
+        });
+}
+
+/// Registers the test-data helpers Rhai has no means for itself: `unique`,
+/// `unique_email`, `re_capture`, `now`, `today` and `date_add`.
+fn register_data_api(engine: &mut Engine) {
+    engine
+        .register_fn("unique", crate::dsl::unique)
+        .register_fn("unique_email", crate::dsl::unique_email)
+        .register_fn("now", crate::dsl::now)
+        .register_fn("today", crate::dsl::today)
+        .register_fn(
+            "re_capture",
+            |text: &str, pattern: &str| -> RResult<Dynamic> {
+                let found = crate::dsl::capture(text, pattern).map_err(|e| e.to_string())?;
+                Ok(found.map_or(Dynamic::UNIT, Dynamic::from))
+            },
+        )
+        .register_fn("date_add", |when: &str, by: Map| -> RResult<String> {
+            let mut seconds = 0;
+            for (unit, amount) in &by {
+                let each = match unit.as_str() {
+                    "days" => 86_400,
+                    "hours" => 3600,
+                    "minutes" => 60,
+                    "seconds" => 1,
+                    other => {
+                        return Err(format!(
+                            "date_add: unknown unit '{other}' (days, hours, minutes, seconds)"
+                        )
+                        .into());
+                    }
+                };
+                let amount = amount
+                    .as_int()
+                    .map_err(|t| format!("date_add: {unit} must be a whole number, not {t}"))?;
+                seconds += amount * each;
+            }
+
+            crate::dsl::date_add(when, seconds).map_err(|e| format!("date_add: {e:#}").into())
         });
 }
 

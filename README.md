@@ -37,6 +37,7 @@ API testing and load testing in Rust, with:
   - [JavaScript suite](#javascript-suite)
   - [Python suite](#python-suite)
   - [Assertion messages](#assertion-messages)
+  - [Test data helpers](#test-data-helpers)
   - [Per-test setup and teardown](#per-test-setup-and-teardown)
 - [Gherkin (Cucumber)](#gherkin-cucumber)
 - [Contract pinning](#contract-pinning)
@@ -590,6 +591,21 @@ A failed status check reads `expected status 401, got 200: <body>`. Every fronte
 | Python | `resp.expect(401, "unconfirmed sign-in must be refused")` | `assert a == b, "ids differ"` |
 
 The failure then reads `unconfirmed sign-in must be refused: expected status 401, got 200: <body>`.
+
+### Test data helpers
+
+| | Rust (`apitest::dsl`) | Rhai | JavaScript | Python |
+|---|---|---|---|---|
+| Unique value | `unique("user")` | `unique("user")` | `unique("user")` | `apitest.unique("user")` |
+| Unique e-mail | `unique_email("user")` | `unique_email("user")` | `uniqueEmail("user")` | `apitest.unique_email("user")` |
+| Regex capture | `capture(text, r"token=([\w-]+)")?` | `re_capture(text, "token=([\\w-]+)")` | `text.match(/token=([\w-]+)/)?.[1]` | `re.search(...)` |
+| Now, today (UTC) | `now()`, `today()` | `now()`, `today()` | `new Date().toISOString()` | `datetime.now(timezone.utc)` |
+| Date arithmetic | `date_add("2026-12-08", 86_400)?` | `date_add(today(), #{ days: 1 })` | `Date` | `timedelta` |
+
+- `unique` gives `user-<run>-<n>`, different across runs, parallel tests and processes; `unique_email` puts it on the reserved `example.test` domain.
+- The capture helpers return the first capture group of the first match (the whole match if the pattern has no group), and nothing (`None`, `()`) without a match.
+- Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
+- JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
 
 ### Per-test setup and teardown
 

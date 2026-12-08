@@ -172,6 +172,10 @@ declare namespace apitest {
 /** Declares a suite. A file may declare several. */
 declare function suite(name: string): apitest.SuiteBuilder;
 declare function assert(condition: unknown, message?: string): asserts condition;
+/** A value unique across this run and concurrent runs: `"<prefix>-<run>-<n>"`. */
+declare function unique(prefix: string): string;
+/** A unique e-mail address on the reserved `.test` TLD: `"<prefix>-<run>-<n>@example.test"`. */
+declare function uniqueEmail(prefix: string): string;
 /** Deep equality via JSON comparison. */
 declare function assertEq(actual: unknown, expected: unknown, message?: string): void;
 
