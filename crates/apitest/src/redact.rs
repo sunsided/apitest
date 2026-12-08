@@ -22,10 +22,12 @@
 //!     text --> ranges[secret and pattern match ranges]
 //!     ranges --> merge[merge overlapping or touching ranges]
 //!     merge --> mask[replace each range with ***]
-//!     mask -->|a secret formed across a mask| ranges2[secret ranges only]
-//!     ranges2 --> merge
-//!     mask --> out[masked text]
+//!     mask -->|the text changed| ranges
+//!     mask -->|nothing changed| out[masked text]
 //! ```
+//!
+//! Secrets are looked for in every round, patterns in the first few only (a
+//! pattern that matches part of a mask would never settle).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -115,7 +117,8 @@ impl Redactor {
     ///
     /// Overlapping and adjacent matches become a single mask. The result never
     /// contains a registered secret, even where masking joins the text around
-    /// a match into one.
+    /// a match into one. Patterns get the same treatment for a few rounds: a
+    /// pattern match that only forms after four rounds of masking stays.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
         let secrets = read(&self.0.secrets);
