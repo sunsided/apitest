@@ -624,3 +624,89 @@ async fn js_load_with_one_runtime_per_vu_and_vu_scoped_login() {
     assert!(report.passed(), "{}", report.render());
     assert_eq!(stats(&srv).await, json!({ "tokens": 0, "invoices": 0 }));
 }
+
+/// A script that loops past its timeout is stopped: the test fails as timed
+/// out and the next one still gets the (single) JS worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_times_out_is_stopped() {
+    let js = r#"
+        const s = suite("js");
+        s.test("spins", { timeout_ms: 200 }, () => { while (true) {} });
+        s.test("after", () => {});
+    "#;
+    let rhai = r#"
+        let s = suite("rhai");
+        s.test("spins", #{ timeout_ms: 200 }, |cx| { loop {} });
+        s.test("after", |cx| {});
+        s
+    "#;
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(js, here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(rhai, here).unwrap());
+
+    let c = RunConfig::default().quiet(true);
+    for s in &suites {
+        let started = Instant::now();
+        let report = run_suite(s, &c).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{}", s.name);
+        assert!(
+            matches!(&report.tests[0].outcome, Outcome::Failed { message, .. } if message.contains("timed out")),
+            "{}: {:?}",
+            s.name,
+            report.tests[0].outcome
+        );
+        assert_eq!(report.tests[1].outcome, Outcome::Passed, "{}", s.name);
+    }
+}
+
+/// A redirect to another host is not followed, so an API key stays with the
+/// service it was meant for. `visit` follows it, without the scope's credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_to_another_host_carry_no_credentials() {
+    use axum::http::{HeaderMap, StatusCode, header::LOCATION};
+    use axum::routing::get;
+
+    let other = TestServer::axum(axum::Router::new().route(
+        "/landed",
+        get(|h: HeaderMap| async move {
+            axum::Json(json!({
+                "key": h.contains_key("x-api-key"),
+                "auth": h.contains_key("authorization"),
+            }))
+        }),
+    ))
+    .await
+    .unwrap();
+    let target = format!("{}/landed", other.base_url());
+    let srv = TestServer::axum(axum::Router::new().route(
+        "/go",
+        get(move || {
+            let target = target.clone();
+            async move { (StatusCode::FOUND, [(LOCATION, target)]) }
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let go = format!("{}/go", srv.base_url());
+    let suite = Suite::new("redirects").test("stay home", move |cx| {
+        let go = go.clone();
+        async move {
+            cx.request("GET", "/go")
+                .header("X-Api-Key", "k-123456")
+                .await?
+                .expect(302)?;
+
+            cx.bearer("scope-token");
+            visit(&go)
+                .await?
+                .expect(200)?
+                .expect_json(&json!({ "key": false, "auth": false }))?;
+            Ok(())
+        }
+    });
+
+    run_suite(&suite, &RunConfig::new(srv.base_url()).quiet(true))
+        .await
+        .assert_passed();
+}
