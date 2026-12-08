@@ -101,3 +101,29 @@ fn drift_output_is_masked() {
     assert!(out.contains("pinned v1.0.0 vs qa v***"), "{out}");
     assert!(!out.contains("1.1.0"), "{out}");
 }
+
+/// `--against` next to `--against-spec` adds to the one-off target, so its
+/// spec is still checked and a typo in its contract name still caught.
+#[test]
+fn one_off_spec_survives_a_target_selection() {
+    let o = contract_check(&[
+        "--against-spec",
+        "billing=specs/billing-1.1.yaml",
+        "--against",
+        "qa",
+    ]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}\n{err}");
+    assert!(
+        out.contains("vs qa v1.1.0") && out.contains("vs cli v1.1.0"),
+        "{out}"
+    );
+
+    let typo = contract_check(&[
+        "--against-spec",
+        "biling=specs/billing-1.1.yaml",
+        "--against",
+        "qa",
+    ]);
+    assert_eq!(typo.status.code(), Some(2), "{}", text(&typo).1);
+}

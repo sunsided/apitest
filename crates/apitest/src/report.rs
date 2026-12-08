@@ -42,9 +42,11 @@ impl Outcome {
     /// A failure from an error, keeping its cause chain for terminal rendering.
     #[must_use]
     pub fn failed(e: &anyhow::Error) -> Self {
+        // The message is built from the chain, so the two can't disagree.
+        let chain = error_chain(e);
         Outcome::Failed {
-            message: format!("{e:#}"),
-            chain: error_chain(e),
+            message: chain.join(": "),
+            chain,
         }
     }
 }
@@ -175,8 +177,8 @@ impl SuiteReport {
 
     /// Records a suite-level setup failure together with its cause chain.
     pub fn set_setup_error(&mut self, e: &anyhow::Error) {
-        self.setup_error = Some(format!("{e:#}"));
         self.setup_chain = error_chain(e);
+        self.setup_error = Some(self.setup_chain.join(": "));
     }
 
     /// `true` if suite setup and teardown succeeded and every test passed.

@@ -252,7 +252,7 @@ let id = inv.pointer("/id").cloned().context("no id")?;
 
 cx.defer("delete invoice", move |cx| async move {
     cx.call("billing", "deleteInvoice")?
-        .path_param("id", id)
+        .path("id", id)
         .send()
         .await?
         .expect(204)?;
@@ -301,7 +301,7 @@ Actor::on("hub").login("admin@hub.test", "secret")     // via the service's logi
 let creds = ClientCredentials::new(token_url, id, secret).scope("reports.read");
 Actor::on("reports").client_credentials(creds)         // OAuth2 client credentials grant
 actor("hub_admin")?                                    // named actor from apitest.nova / RunConfig
-cx.bearer(token);                                      // requests in this scope without own auth
+cx.bearer(token);                                      // default auth for requests without one
 ```
 
 - **Logins are lazy and cached.** `.login(..)` makes no request. The first request logs in, and concurrent first requests share that single login. The token is cached per service and identity for the run, refreshed before `expires_in`, and re-acquired once if the service answers `401` (for example after a test revoked it). Failures say who and where: `login as 'mallory' on 'svc' failed: status 401: {"error":"bad credentials"}`.
@@ -659,7 +659,7 @@ suite billing-rust
         billing: ../billing-service/openapi.yaml
   ```
 
-  `--against dev,prod` (or `RunConfig::drift_against`) picks targets for one run and replaces `drift.against`. `all` means `live` plus every named target. A selection without `live` fetches nothing from the service, so `apitest contract check --against prod` works offline. `--against-spec billing=path/or/url` checks a one-off spec (target `cli`) without touching the config.
+  `--against dev,prod` (or `RunConfig::drift_against`) picks targets for one run and replaces `drift.against`. `all` means `live` plus every named target. A selection without `live` fetches nothing from the service, so `apitest contract check --against prod` works offline. `--against-spec billing=path/or/url` checks a one-off spec (target `cli`) without touching the config: alone by default, and in addition to the targets of `--against` when both are given.
 
   Each contract is diffed against each selected target with the same lockfile-limited diff. Each pair gets its own report line, JSON entry and `[contract] billing @ prod` case in JUnit and the harness (`live` keeps the plain `[contract] billing` name). A breaking result from any selected target fails the suite. Targets without a spec for a contract skip it. A selected target naming a contract that no project suite has is an error in the CLI, since it is almost always a typo. In Rust:
 
@@ -702,7 +702,7 @@ test billing-js::per-test setup and teardown                   ... ok
 test result: ok. 17 passed; 0 failed
 ```
 
-Filters (`cargo test -- create`) are applied before the run, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path.xml` to also get a JUnit report. Inside `#[tokio::test]`, `run_suite(&suite, &cfg).await.assert_passed()` works too. For frameworks other than axum, use `TestServer::spawn(|listener, shutdown| async move { … })`.
+Filters (`cargo test -- create`) are applied before the run, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path.xml` to also get a JUnit report (ignored under nextest, which writes its own). Inside `#[tokio::test]`, `run_suite(&suite, &cfg).await.assert_passed()` works too. For frameworks other than axum, use `TestServer::spawn(|listener, shutdown| async move { … })`.
 
 ### Native-feeling Rust tests: attribute macros
 
@@ -832,7 +832,7 @@ With the `diagnostics` feature (part of `full`, and always on in the CLI), `Suit
         ╰─▶ status 401: {"error":"bad credentials"}
 ```
 
-The CLI uses it for suite output and for its own errors. `--color auto|always|never` decides about colour, in the diagnostics and in the pass, fail and skip marks of the results; `auto` is the default. Colour is only used on a terminal, and `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM=dumb` are respected (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
+The CLI uses it for suite output and for its own errors. `--color auto|always|never` decides about colour, in the diagnostics and in the pass, fail and skip marks of the results; `auto` is the default. With `auto`, colour is off unless the stream is a terminal, `CLICOLOR_FORCE` turns it on anyway, and `NO_COLOR`, `CLICOLOR` and `TERM=dumb` turn it off (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
 
 ### One-off requests: `apitest call`
 
@@ -849,7 +849,7 @@ apitest call hub DELETE /users/7 --as hub_admin --expect 204 -v             # -v
 
 - **Bodies** are UTF-8 text of at most 16 MiB: `--json`, `--data` (inline, `@file`, `@-` for stdin; `@@` starts a literal `@`) or `--form k=v`.
 - **Variables and redaction** work as in `run` (see [Variables, `.env` files and redaction](#variables-env-files-and-redaction)): `.env` / `.env.local` next to `apitest.nova` (or `--env-file`, `--no-env-file`), `--var`, and `redact:` / `--redact`. Only the actor in `--as` must have all its variables; another actor's missing secret doesn't block a one-off call.
-- **Output.** The response body goes to stdout as received, byte for byte, so it pipes into `jq` and binary downloads work. Known secrets and redaction patterns are masked as `***` there too (in the body and, with `-i`, the headers), so a token endpoint's answer doesn't end up in a terminal or CI log; that is the one case a body is changed. `-i` puts `HTTP <status>` and the response headers before it (a repeated header shows its last value). `-v` writes the request as sent (including the query) and the response to stderr. Besides known secrets and patterns, it redacts any header or query parameter whose name contains `auth`, `cookie`, `token`, `key`, `secret`, `session`, `password` or `credential` (a `-H` or query value — from `--query` or written inline in the path — is masked everywhere else too when its name is a credential's: the name, split into words at `-`, `_`, `.` and camelCase, contains `token`, `secret`, `password`, `credential`, `signature`, `sig`, `session`, `cookie`, `auth`, `authorization` or `apikey`, or ends in the word `key` and isn't an idempotency key; so `accessToken`, `oauth_signature` and `X-Api-Key` count, and so do run-together names ending in `token`, `secret`, `password`, `signature` or `apikey` such as `accesstoken`; `keyword` and `Idempotency-Key` don't), plus the header a login flow or API key uses and the actor's configured `headers:`, and drops `user:password@` from the URL (error messages drop it too, along with the query). Errors go to stderr as [terminal diagnostics](#terminal-diagnostics). `--timeout` (default 30s, including a login) stops a hanging call; it starts once the body is read, so it does not cover waiting for `@-` on stdin.
+- **Output.** The response body goes to stdout as received, byte for byte, so it pipes into `jq` and binary downloads work. Known secrets and redaction patterns are masked as `***` there too (in the body and, with `-i`, the headers), so a token endpoint's answer doesn't end up in a terminal or CI log; that is the one case a body is changed. `-i` puts `HTTP <status>` and the response headers before it (a repeated header shows its last value). `-v` writes the request as sent (including the query) and the response to stderr. Besides known secrets and patterns, it redacts any header or query parameter whose name contains `auth`, `cookie`, `token`, `key`, `secret`, `session`, `password` or `credential` (a `-H` or query value — from `--query` or written inline in the path — is masked everywhere else too when its name is a credential's: the name, split into words at `-`, `_`, `.` and camelCase, contains `token`, `secret`, `password`, `passwd`, `credential`, `credentials`, `signature`, `sig`, `session`, `cookie`, `auth`, `authorization` or `apikey`, or ends in the word `key` and isn't an idempotency key; so `accessToken`, `oauth_signature` and `X-Api-Key` count, and so do run-together names ending in `token`, `secret`, `password`, `passwd`, `signature` or `apikey` such as `accesstoken`; a value that is `true`, `false` or `null` is a flag and is left alone; `keyword` and `Idempotency-Key` don't), plus the header a login flow or API key uses and the actor's configured `headers:`, and drops `user:password@` from the URL (error messages drop it too, along with the query). Errors go to stderr as [terminal diagnostics](#terminal-diagnostics). `--timeout` (default 30s, including a login) stops a hanging call; it starts once the body is read, so it does not cover waiting for `@-` on stdin.
 - **Exit codes.** 0 for a 2xx status (or the `--expect` status), 1 for any other status, 2 for usage, config, login, connection or redirect-limit errors and for `--timeout`.
 - **Nothing is guessed, especially not auth.** The service must be listed under `services:` (`base_url` is not a fallback), and the path, like a login flow's `path`, must start with `/`, so credentials can't be sent to another host. Without `--as`, no credentials are taken from the config: the request carries only what you pass with `-H`. An actor that logs in needs a service to log in on (its `service:` or `auth.service`) and a login flow with a `path` under `auth:`, because there is no spec to find a `login` operation in. If it's missing, the call fails before sending anything:
 

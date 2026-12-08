@@ -160,6 +160,13 @@ mod tests {
     }
 
     #[test]
+    fn a_single_error_has_no_cause_arrow() {
+        let out = render_chain("solo", &["solo".to_owned()], false);
+        assert_eq!(out.matches("solo").count(), 1, "{out}");
+        assert!(out.contains("× solo") && !out.contains("╰─▶"), "{out}");
+    }
+
+    #[test]
     fn without_a_chain_the_message_is_the_error() {
         let out = render_chain("suite setup: boom", &[], false);
         assert!(out.contains("× suite setup: boom"), "{out}");

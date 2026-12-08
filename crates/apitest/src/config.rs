@@ -68,6 +68,23 @@ pub(crate) fn from_nova<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// `text` with a `@schema apitest-config@0.1.x` line replaced by the current
+/// schema's, so configs written for 0.1 still load.
+///
+/// NOVA lets a 0.y schema read documents of the same minor only. The config
+/// schema has only gained optional fields since 0.1, so every 0.1 document is
+/// a valid current one.
+fn as_current_schema(text: &str) -> std::borrow::Cow<'_, str> {
+    let reference = |t: &'static str| t.lines().find(|l| l.starts_with("@schema "));
+    let older = text
+        .lines()
+        .find(|l| l.trim().starts_with("@schema apitest-config@0.1."));
+    match (older, reference(CONFIG_SCHEMA)) {
+        (Some(line), Some(current)) => text.replacen(line, current, 1).into(),
+        _ => text.into(),
+    }
+}
+
 /// A `Duration` stored as a native NOVA duration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -170,7 +187,7 @@ impl ProjectConfig {
     /// message lists every issue with its path. Also fails when a drift target
     /// uses a reserved name (`live`, `all`).
     pub fn parse(text: &str, what: &str) -> Result<ProjectConfig> {
-        let cfg: ProjectConfig = from_nova(text, CONFIG_SCHEMA, what)?;
+        let cfg: ProjectConfig = from_nova(&as_current_schema(text), CONFIG_SCHEMA, what)?;
         if let Some(name) = cfg
             .drift
             .targets

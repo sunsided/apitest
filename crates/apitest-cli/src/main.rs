@@ -240,7 +240,8 @@ enum ContractCmd {
 fn parse_kv(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .ok_or_else(|| format!("expected KEY=VALUE, got '{s}'"))
+        // The argument is not quoted: it may be the value half of a secret.
+        .ok_or_else(|| "expected KEY=VALUE".to_string())
 }
 
 /// Parses the command line, runs it on a multi-threaded runtime and maps the
@@ -258,13 +259,19 @@ fn main() -> ExitCode {
     // Shared with every run config, so the final error is masked with all the
     // secrets and patterns the run learned.
     let redactor = Redactor::default();
+    // Before any suite file is loaded: its top-level `print` is output too.
+    redactor.activate();
     let choice = cli.color;
-    match rt.block_on(run(cli, &redactor)) {
+    let outcome = rt.block_on(run(cli, &redactor));
+    // A script callback stuck on a blocking thread must not keep the process alive.
+    rt.shutdown_background();
+    match outcome {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
             let color = use_color(choice, &std::io::stderr());
-            eprint!("{}", render_error(&e, &redactor, color));
+            // The plain-text fallback of the renderer has no trailing newline.
+            eprintln!("{}", render_error(&e, &redactor, color).trim_end());
             ExitCode::from(2)
         }
     }

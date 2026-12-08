@@ -82,7 +82,7 @@ mod billing {
             .context("no id")?;
         cx.defer("delete usd invoice", move |cx| async move {
             cx.call("billing", "deleteInvoice")?
-                .path_param("id", id)
+                .path("id", id)
                 .send()
                 .await?
                 .expect(204)?;
@@ -104,7 +104,7 @@ mod billing {
         let del = id.clone();
         cx.defer("delete invoice", move |cx| async move {
             cx.call("billing", "deleteInvoice")?
-                .path_param("id", del)
+                .path("id", del)
                 .send()
                 .await?
                 .expect(204)?;
@@ -112,7 +112,7 @@ mod billing {
         });
         let got = cx
             .call("billing", "getInvoice")?
-            .path_param("id", id)
+            .path("id", id)
             .send()
             .await?
             .expect(200)?;
@@ -125,7 +125,7 @@ mod billing {
     async fn fixture_injection(cx: Ctx, usd_invoice: u64) -> Result<()> {
         let got = cx
             .call("billing", "getInvoice")?
-            .path_param("id", usd_invoice)
+            .path("id", usd_invoice)
             .send()
             .await?
             .expect(200)?;
@@ -137,7 +137,7 @@ mod billing {
     #[apitest::test(parallel, name = "unknown invoice is 404")]
     async fn unknown_invoice(cx: Ctx) -> Result<()> {
         cx.call("billing", "getInvoice")?
-            .path_param("id", 999_999)
+            .path("id", 999_999)
             .send()
             .await?
             .expect(404)?;
@@ -157,7 +157,7 @@ mod billing {
             let id = inv.pointer("/id").cloned().unwrap_or_default();
             cx.defer("delete invoice", move |cx| async move {
                 cx.call("billing", "deleteInvoice")?
-                    .path_param("id", id)
+                    .path("id", id)
                     .send()
                     .await?
                     .expect(204)?;

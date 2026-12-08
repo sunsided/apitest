@@ -97,10 +97,11 @@ fn parse_timeout(s: &str) -> Result<Duration, String> {
 fn parse_header(s: &str) -> Result<(String, String), String> {
     let (k, v) = s
         .split_once(':')
-        .ok_or_else(|| format!("expected 'Name: value', got '{s}'"))?;
+        // The argument is not quoted: it may be a credential.
+        .ok_or_else(|| "expected 'Name: value'".to_string())?;
     let (k, v) = (k.trim(), v.trim());
     if k.is_empty() {
-        return Err(format!("empty header name in '{s}'"));
+        return Err("empty header name, expected 'Name: value'".to_string());
     }
 
     if HeaderName::from_bytes(k.as_bytes()).is_err() {

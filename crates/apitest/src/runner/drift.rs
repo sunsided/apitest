@@ -243,7 +243,7 @@ async fn pair_drift(
     let file_bytes = read_spec_file(pair.source).with_context(what)?;
     let (used, notes) = used_surface(c, pair.locked);
     let cache_file = cfg.drift_cache.as_ref().map(|dir| {
-        let key = drift_cache_key(pair, file_bytes.as_deref(), used);
+        let key = drift_cache_key(pair, file_bytes.as_deref(), used, &notes);
         dir.join(format!("drift-{key}.json"))
     });
     if let Some(cached) = cache_file.as_deref().and_then(read_cached_drift) {
@@ -322,14 +322,18 @@ async fn fetch_spec(source: &SpecSource, http: &reqwest::Client) -> Result<(Spec
 /// The used surface to check, from the lockfile if its pin matches the contract's.
 ///
 /// A stale lockfile entry yields `None` (check everything) plus an info finding
-/// explaining why.
+/// explaining why. So does an entry without any recorded usage (written by a
+/// run in which no test called the contract): an empty surface would check
+/// nothing at all.
 fn used_surface<'a>(
     c: &Contract,
     locked: Option<&'a LockedContract>,
 ) -> (Option<&'a [OpUsage]>, Vec<Finding>) {
     match locked {
-        Some(l) if l.sha256 == c.pinned.sha256 => (Some(l.used.as_slice()), vec![]),
-        Some(l) => {
+        Some(l) if l.sha256 == c.pinned.sha256 && !l.used.is_empty() => {
+            (Some(l.used.as_slice()), vec![])
+        }
+        Some(l) if l.sha256 != c.pinned.sha256 => {
             let note = Finding {
                 severity: Severity::Info,
                 operation: "-".into(),
@@ -341,7 +345,7 @@ fn used_surface<'a>(
             };
             (None, vec![note])
         }
-        None => (None, vec![]),
+        _ => (None, vec![]),
     }
 }
 
@@ -385,10 +389,17 @@ fn live_url(u: &str, base: &str) -> String {
 }
 
 /// Everything that influences a drift result: contract, pin, mode, target,
-/// compared spec (a file by its path and content), used surface.
+/// compared spec (a file by its path and content), used surface, and the
+/// lockfile `notes` that go into the report (a stale lock entry and a missing
+/// one both check everything, but only the first is reported).
 ///
 /// Returns the first 12 bytes of a SHA-256 over those inputs as 24 hex characters.
-fn drift_cache_key(pair: &Pair<'_>, file_bytes: Option<&[u8]>, used: Option<&[OpUsage]>) -> String {
+fn drift_cache_key(
+    pair: &Pair<'_>,
+    file_bytes: Option<&[u8]>,
+    used: Option<&[OpUsage]>,
+    notes: &[Finding],
+) -> String {
     use sha2::{Digest, Sha256};
 
     let c = pair.contract;
@@ -407,6 +418,7 @@ fn drift_cache_key(pair: &Pair<'_>, file_bytes: Option<&[u8]>, used: Option<&[Op
     }
 
     h.update(serde_json::to_vec(&used).unwrap_or_default());
+    h.update(serde_json::to_vec(notes).unwrap_or_default());
     h.finalize()
         .iter()
         .take(12)
@@ -481,6 +493,22 @@ mod tests {
             err.contains("drift target 'dev' has a spec for unknown contract 'hub'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_lock_entry_without_usage_checks_everything() {
+        let doc = serde_json::json!({ "info": { "version": "1" }, "paths": {} });
+        let c = Contract::from_spec("t", Spec::from_value(&doc, "abc".into()).unwrap());
+        let mut locked = LockedContract {
+            spec: String::new(),
+            version: "1".into(),
+            sha256: "abc".into(),
+            used: vec![],
+        };
+        assert!(used_surface(&c, Some(&locked)).0.is_none());
+
+        locked.used.push(OpUsage::default());
+        assert_eq!(used_surface(&c, Some(&locked)).0.map(<[_]>::len), Some(1));
     }
 
     #[test]

@@ -116,10 +116,17 @@ pub fn register_secrets(
     for (_, v) in headers
         .iter()
         .chain(query)
-        .filter(|(k, _)| is_secret_name(k))
+        .filter(|(k, v)| is_secret_name(k) && !is_plain_flag(v))
     {
         register_value(redactor, v);
     }
+}
+
+/// Whether `v` is a boolean or `null`: the value of a flag such as
+/// `auth=true`, not a credential. Registering it would mask every `true` in
+/// the body. Numbers are not exempt: a numeric token is still a token.
+fn is_plain_flag(v: &str) -> bool {
+    matches!(v, "true" | "false" | "null")
 }
 
 /// Registers `v` and, when it starts with an alphabetic scheme-like word
@@ -200,7 +207,23 @@ fn redact(name: &str, v: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_sensitive, redact, request_url};
+    use super::{is_sensitive, redact, register_secrets, request_url};
+
+    #[test]
+    fn flag_values_under_credential_names_are_not_registered() {
+        let r = apitest::Redactor::default();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let query = [
+            pair("auth", "true"),
+            pair("session", "12345678"),
+            pair("token", "tok-abcdef"),
+        ];
+        register_secrets(&r, &[], &query);
+        assert_eq!(
+            r.redact(r#"{"enabled":true,"n":12345678,"t":"tok-abcdef"}"#),
+            r#"{"enabled":true,"n":***,"t":"***"}"#
+        );
+    }
 
     #[test]
     fn only_authorization_keeps_its_scheme() {
