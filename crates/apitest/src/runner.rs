@@ -588,6 +588,12 @@ fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
         .collect()
 }
 
+/// Whether the run would run any test of `suite` (see [`RunConfig::only`]).
+#[must_use]
+pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
+    !select_tests(suite, cfg).is_empty()
+}
+
 /// The report of a suite that never started because the run's own setup
 /// failed with `error`: the error as its setup failure, every selected test
 /// skipped. Nothing of the suite runs.
