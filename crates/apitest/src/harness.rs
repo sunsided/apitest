@@ -33,7 +33,7 @@
 //! setup/teardown failures show up as `suite::[contract] name`, `suite::[setup]`
 //! and `suite::[teardown]`. Filters (`cargo test create`) are applied *before*
 //! running, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path`
-//! to also write a `JUnit` XML report.
+//! to also write a `JUnit` XML report (not under nextest, which has its own).
 //!
 //! ## nextest
 //!
@@ -209,7 +209,7 @@ where
     drop(plan.keep);
     rt.shutdown_background();
 
-    write_junit_if_requested(&reports);
+    write_junit_if_requested(&reports, nextest_run.is_some());
     let trials = if nextest_run.is_some() {
         folded_trials(reports)
     } else {
@@ -304,10 +304,20 @@ fn execute(
 }
 
 /// Writes a `JUnit` report to `$APITEST_JUNIT`, if set. Failures go to stderr.
-fn write_junit_if_requested(reports: &[SuiteReport]) {
+///
+/// Not under nextest: there every test is a process, and each would replace
+/// the file with a report of its one test.
+fn write_junit_if_requested(reports: &[SuiteReport], nextest: bool) {
     let Ok(path) = std::env::var("APITEST_JUNIT") else {
         return;
     };
+
+    if nextest {
+        eprintln!(
+            "apitest: APITEST_JUNIT is ignored under nextest; use nextest's own JUnit output"
+        );
+        return;
+    }
 
     if let Some(dir) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(dir);
