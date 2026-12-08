@@ -22,6 +22,8 @@ cargo install apitest-cli
 |---|---|
 | `apitest run [suites…]` | Runs suites functionally; without arguments, the suites listed in `./apitest.nova` |
 | `apitest load <file> -t <test>` | Runs one test as a load scenario with VUs, stages and thresholds |
+| `apitest setup` | Runs the `setup:` steps of `./apitest.nova` and leaves them in place for later runs |
+| `apitest teardown` | Runs the `teardown:` steps: after `apitest setup`, `run --keep` or an aborted run |
 | `apitest contract check` | Diffs the pinned specs against the live service or named comparison specs |
 | `apitest contract diff <old> <new>` | Compares two OpenAPI documents; exits 1 on breaking changes |
 | `apitest call <service> <method> <path>` | Sends one request, no suite or spec needed |
@@ -89,6 +91,21 @@ drift:
     qa:
       billing: specs/billing-1.1.yaml
 ```
+
+`setup:` and `teardown:` list steps that run once around a whole run, such as seeding the users the actors
+log in as on an empty database:
+
+```text
+setup:
+  - run: ./scripts/seed-admin.sh       # shell command, run next to apitest.nova
+  - suite: suites/bootstrap.rhai       # suite file, must pass
+teardown:
+  - run: ./scripts/drop-test-users.sh
+stale: teardown                        # after an aborted run: teardown (default) | ignore | fail
+```
+
+A run that is killed is cleaned up by the next start. See
+[Run setup and teardown](https://github.com/sunsided/apitest#run-setup-and-teardown).
 
 Variables for `${NAME}` come from `--var`, the environment, `.env` and `.env.local` next to the config, then
 `vars:`; every one the actors use must resolve before a run starts. Credentials, fetched tokens and

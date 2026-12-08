@@ -114,6 +114,43 @@ pub struct Drift {
     pub targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// One step of `setup:` or `teardown:`: a shell command or a suite file.
+/// Exactly one of the two fields is set once parsed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunStep {
+    /// A shell command, run in [`ProjectConfig::root`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// A suite file, relative to [`ProjectConfig::root`]; it must pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suite: Option<PathBuf>,
+}
+
+impl std::fmt::Display for RunStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.run, &self.suite) {
+            (Some(command), _) => write!(f, "run: {command}"),
+            (None, Some(file)) => write!(f, "suite: {}", file.display()),
+            (None, None) => f.write_str("empty step"),
+        }
+    }
+}
+
+/// What a run does when it finds the state of a run that was aborted before
+/// its teardown (`stale:`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stale {
+    /// Run the aborted run's teardown, then start.
+    #[default]
+    Teardown,
+    /// Start as if nothing was left behind.
+    Ignore,
+    /// Refuse to start.
+    Fail,
+}
+
 /// The contents of `apitest.nova`. Every field is optional; unset fields keep
 /// the [`RunConfig`] defaults when applied with [`ProjectConfig::apply`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -157,6 +194,12 @@ pub struct ProjectConfig {
     pub actors: BTreeMap<String, crate::auth::ActorConfig>,
     /// Comparison specs for the contract drift check.
     pub drift: Drift,
+    /// Steps run once per run before the first suite; safe to repeat.
+    pub setup: Vec<RunStep>,
+    /// Steps run once after the last suite, in reverse order.
+    pub teardown: Vec<RunStep>,
+    /// What to do about an aborted earlier run.
+    pub stale: Stale,
     /// Directory the file was loaded from; relative paths resolve against it.
     #[serde(skip)]
     pub root: PathBuf,
@@ -195,6 +238,15 @@ impl ProjectConfig {
             .find(|n| *n == crate::contract::LIVE || *n == crate::contract::ALL)
         {
             bail!("{what}: drift target name '{name}' is reserved");
+        }
+
+        for (list, steps) in [("setup", &cfg.setup), ("teardown", &cfg.teardown)] {
+            if let Some(i) = steps
+                .iter()
+                .position(|s| s.run.is_some() == s.suite.is_some())
+            {
+                bail!("{what}: {list}[{i}] needs exactly one of `run` and `suite`");
+            }
         }
 
         Ok(cfg)
@@ -507,8 +559,26 @@ actors:
     }
 
     #[test]
+    fn run_steps_are_one_command_or_one_suite() {
+        let cfg = ProjectConfig::parse(
+            "setup:\n  - run: ./seed.sh\n  - suite: suites/bootstrap.rhai\nteardown:\n  - run: ./drop.sh\nstale: fail\n",
+            "apitest.nova",
+        )
+        .unwrap();
+        assert_eq!(cfg.setup[0].to_string(), "run: ./seed.sh");
+        assert_eq!(cfg.setup[1].to_string(), "suite: suites/bootstrap.rhai");
+        assert_eq!((cfg.teardown.len(), cfg.stale), (1, Stale::Fail));
+        assert_eq!(ProjectConfig::default().stale, Stale::Teardown);
+
+        for bad in ["setup:\n  - run: a\n    suite: b\n", "teardown:\n  - {}\n"] {
+            let err = ProjectConfig::parse(bad, "apitest.nova").unwrap_err();
+            assert!(format!("{err:#}").contains("exactly one of"), "{err:#}");
+        }
+    }
+
+    #[test]
     fn older_schema_versions_still_load() {
-        for version in ["0.1.0", "0.2.0"] {
+        for version in ["0.1.0", "0.2.0", "0.2.1"] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");

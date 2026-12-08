@@ -95,6 +95,11 @@ harness = false
 required-features = ["harness", "macros"]
 
 [[test]]
+name = "run_hooks"
+harness = false
+required-features = ["harness"]
+
+[[test]]
 name = "billing_harness"
 harness = false
 required-features = ["harness", "axum", "rhai", "js"]
