@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, ColorChoice, Parser, Subcommand};
 
 use apitest::config::ProjectConfig;
 use apitest::contract::{Contract, DriftReport, Spec};
@@ -39,6 +39,19 @@ struct Cli {
     /// The subcommand to run.
     #[command(subcommand)]
     cmd: Cmd,
+    /// Colour in test results and errors: `auto` colours a terminal and
+    /// follows `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE`.
+    #[arg(long, global = true, value_name = "WHEN", default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
+}
+
+/// Whether output to `stream` is coloured under `choice`.
+fn use_color(choice: ColorChoice, stream: &impl std::io::IsTerminal) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => diagnostic::use_color(stream),
+    }
 }
 
 /// Options shared by every subcommand that runs suites.
@@ -271,6 +284,7 @@ fn main() -> ExitCode {
     let redactor = Redactor::default();
     // Before any suite file is loaded: its top-level `print` is output too.
     redactor.activate();
+    let choice = cli.color;
     let outcome = rt.block_on(run(cli, &redactor));
     // A script callback stuck on a blocking thread must not keep the process alive.
     rt.shutdown_background();
@@ -278,7 +292,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            let color = diagnostic::use_color(&std::io::stderr());
+            let color = use_color(choice, &std::io::stderr());
             // The plain-text fallback of the renderer has no trailing newline.
             eprintln!("{}", render_error(&e, &redactor, color).trim_end());
             ExitCode::from(2)
@@ -414,10 +428,10 @@ fn write(path: &Path, content: &str) -> Result<()> {
 /// is masked with `redactor`.
 async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
     match cli.cmd {
-        Cmd::Run(args) => run_tests(args, redactor).await,
-        Cmd::Load(args) => run_load_test(args, redactor).await,
-        Cmd::Setup { common } => run_setup(&common, redactor).await,
-        Cmd::Teardown { common } => run_teardown(&common, redactor).await,
+        Cmd::Run(args) => run_tests(args, redactor, cli.color).await,
+        Cmd::Load(args) => run_load_test(args, redactor, cli.color).await,
+        Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
+        Cmd::Teardown { common } => run_teardown(&common, redactor, cli.color).await,
         Cmd::Call(args) => call::call(args, redactor).await,
         Cmd::Contract {
             cmd: ContractCmd::Check { files, common },
@@ -436,7 +450,7 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
 /// `apitest run`: runs every suite, prints the reports and writes the
 /// requested `JUnit`/JSON files. Every variable the configured actors use must
 /// resolve before any suite starts.
-async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
+async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
@@ -459,7 +473,7 @@ async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
     let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
-    let color = diagnostic::use_color(&std::io::stdout());
+    let color = use_color(color, &std::io::stdout());
     // No test selected: nothing to set up for.
     let session = if suites.iter().any(|s| selects_tests(s, &cfg)) {
         lifecycle::begin(project.as_ref(), &cfg, color).await?
@@ -523,10 +537,10 @@ fn write_reports(
 
 /// `apitest setup`: runs the `setup:` steps and leaves them in place for
 /// later runs, until `apitest teardown`. A failed step tears down again.
-async fn run_setup(common: &Common, redactor: &Redactor) -> Result<bool> {
+async fn run_setup(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(common)?;
     let cfg = run_config(common, project.as_ref(), redactor)?;
-    let color = diagnostic::use_color(&std::io::stdout());
+    let color = use_color(color, &std::io::stdout());
     let Some(session) = lifecycle::begin(project.as_ref(), &cfg, color).await? else {
         bail!("no `setup` or `teardown` in apitest.nova");
     };
@@ -542,10 +556,10 @@ async fn run_setup(common: &Common, redactor: &Redactor) -> Result<bool> {
 
 /// `apitest teardown`: runs the teardown steps an earlier command recorded,
 /// or the configured ones when nothing is recorded.
-async fn run_teardown(common: &Common, redactor: &Redactor) -> Result<bool> {
+async fn run_teardown(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(common)?;
     let cfg = run_config(common, project.as_ref(), redactor)?;
-    let color = diagnostic::use_color(&std::io::stdout());
+    let color = use_color(color, &std::io::stdout());
     let Some(session) = lifecycle::open(project.as_ref(), color)? else {
         bail!("no `setup` or `teardown` in apitest.nova");
     };
@@ -555,7 +569,7 @@ async fn run_teardown(common: &Common, redactor: &Redactor) -> Result<bool> {
 
 /// `apitest load`: runs one test as a load scenario and checks its thresholds.
 /// Every variable the configured actors use must resolve first.
-async fn run_load_test(args: LoadArgs, redactor: &Redactor) -> Result<bool> {
+async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
@@ -577,7 +591,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor) -> Result<bool> {
     drift::check_targets(&cfg, &suites, project.as_ref())?;
     let s = pick_suite(suites, args.suite.as_deref())?;
 
-    let color = diagnostic::use_color(&std::io::stdout());
+    let color = use_color(color, &std::io::stdout());
     let session = lifecycle::begin(project.as_ref(), &cfg, color).await?;
     let setup = match &session {
         Some(session) => session.setup(&cfg).await,

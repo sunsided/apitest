@@ -886,7 +886,7 @@ With the `diagnostics` feature (part of `full`, and always on in the CLI), `Suit
         ╰─▶ status 401: {"error":"bad credentials"}
 ```
 
-The CLI uses it for suite output and for its own errors. Colour is off unless the stream is a terminal, `CLICOLOR_FORCE` turns it on anyway, and `NO_COLOR`, `CLICOLOR` and `TERM=dumb` turn it off (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
+The CLI uses it for suite output and for its own errors. `--color auto|always|never` decides about colour, in the diagnostics and in the pass, fail and skip marks of the results; `auto` is the default. With `auto`, colour is off unless the stream is a terminal, `CLICOLOR_FORCE` turns it on anyway, and `NO_COLOR`, `CLICOLOR` and `TERM=dumb` turn it off (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
 
 ### One-off requests: `apitest call`
 
