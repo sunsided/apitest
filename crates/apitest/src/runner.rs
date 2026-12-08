@@ -663,15 +663,19 @@ async fn run_tests_in_vu(
 /// Spec paths are recorded relative to the lockfile's directory. Does nothing
 /// without contracts.
 ///
+/// Processes that update the same lockfile at once (nextest runs one per test)
+/// take turns, so none overwrites the usage another just recorded.
+///
 /// # Errors
 ///
-/// Fails if the existing lockfile cannot be read or parsed, or the result cannot
-/// be written.
+/// Fails if the update cannot be locked, the existing lockfile cannot be read or
+/// parsed, or the result cannot be written.
 pub(crate) fn update_lockfile(path: &Path, contracts: &[Arc<Contract>]) -> Result<()> {
     if contracts.is_empty() {
         return Ok(());
     }
 
+    let _turn = lockfile_turn(path).context("locking the lockfile update")?;
     let mut lock = Lockfile::load(path)?.unwrap_or_default();
     let dir = path
         .parent()
@@ -682,6 +686,24 @@ pub(crate) fn update_lockfile(path: &Path, contracts: &[Arc<Contract>]) -> Resul
     }
 
     lock.save(path)
+}
+
+/// An exclusive cross-process lock for updating the lockfile at `path`, held
+/// until the returned file is dropped.
+///
+/// The lock sits on a file in the temp directory named after the lockfile's
+/// absolute path: the lockfile itself is replaced by a rename on every update,
+/// which a lock on it would not survive.
+fn lockfile_turn(path: &Path) -> std::io::Result<std::fs::File> {
+    let key = crate::auth::digest(&std::path::absolute(path)?.display().to_string());
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(std::env::temp_dir().join(format!("apitest-lockfile-{key}.lock")))?;
+    file.lock()?;
+
+    Ok(file)
 }
 
 /// Waits for all running parallel tests and stores their reports by test index.

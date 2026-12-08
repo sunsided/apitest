@@ -494,7 +494,7 @@ fn cache() -> &'static Mutex<HashMap<String, Slot>> {
 }
 
 /// First 8 bytes of SHA-256 as 16 hex digits: keeps secrets out of cache keys.
-fn digest(s: &str) -> String {
+pub(crate) fn digest(s: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(s.as_bytes())
         .iter()
