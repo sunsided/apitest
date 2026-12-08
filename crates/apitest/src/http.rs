@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::auth::Auth;
 use crate::context::{Ctx, Scope};
-use crate::contract::Contract;
+use crate::contract::{Contract, OpUsage};
 use crate::trace::SpanContext;
 
 /// Request options. This is the shape every frontend passes in
@@ -776,7 +776,7 @@ impl Ctx {
     ) -> Result<Response> {
         let validate = self.should_validate(op.is_some());
         if let Some((c, id)) = &op {
-            c.record_request(id, &opts);
+            self.record_usage(c, OpUsage::of_request(id, &opts));
             if validate && let Some(body) = &opts.json {
                 c.validate_request(id, body)?;
             }
@@ -816,7 +816,7 @@ impl Ctx {
         };
 
         if let Some((c, id)) = &op {
-            c.record_status(id, status);
+            self.record_usage(c, OpUsage::of_status(id, status));
             if validate {
                 c.validate_response(id, status, &response.body)?;
             }

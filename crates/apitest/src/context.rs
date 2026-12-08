@@ -28,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::contract::Contract;
+use crate::contract::{Contract, OpUsage};
 use crate::runner::RunConfig;
 use crate::suite::BoxFut;
 
@@ -103,6 +103,10 @@ pub(crate) struct Frame {
     trace: Mutex<Option<crate::trace::TraceContext>>,
     /// Scope-wide credentials set with [`Ctx::auth`].
     auth: Mutex<Option<crate::auth::Auth>>,
+    /// What requests used of their contracts, held back until the test or
+    /// the suite they belong to succeeded (see [`Ctx::record_usage`]); only
+    /// filled on test and suite frames.
+    usage: Mutex<Vec<(Arc<Contract>, OpUsage)>>,
     /// Load-test metrics sink, inherited by child frames.
     #[cfg(feature = "load")]
     metrics: Option<Arc<crate::load::Metrics>>,
@@ -150,6 +154,7 @@ impl Ctx {
                 steps: Mutex::default(),
                 trace: Mutex::default(),
                 auth: Mutex::default(),
+                usage: Mutex::default(),
                 #[cfg(feature = "load")]
                 metrics: None,
             }),
@@ -189,6 +194,7 @@ impl Ctx {
                 steps: Mutex::default(),
                 trace: Mutex::default(),
                 auth: Mutex::default(),
+                usage: Mutex::default(),
                 #[cfg(feature = "load")]
                 metrics: self.frame.metrics.clone(),
             }),
@@ -506,6 +512,37 @@ impl Ctx {
             .find(|frame| frame.scope == Scope::Test || frame.parent.is_none())
         {
             frame.steps.lock().unwrap().push(step);
+        }
+    }
+
+    /// Records what a request used of contract `c`. It is held back until
+    /// [`Ctx::commit_usage`]: what a failed test or a failed suite fixture
+    /// called shows what went wrong, not what the suite depends on, and must
+    /// not reach the lockfile.
+    ///
+    /// A request inside a test waits on the test's frame. Any other request
+    /// of a suite (fixtures, hooks, and cleanups on the suite or VU scope)
+    /// waits on the suite's frame. Outside a suite it counts at once.
+    pub(crate) fn record_usage(&self, c: &Arc<Contract>, used: OpUsage) {
+        let mut frame = Some(&self.frame);
+        while let Some(f) = frame {
+            if matches!(f.scope, Scope::Test | Scope::Suite) {
+                f.usage.lock().unwrap().push((c.clone(), used));
+                return;
+            }
+
+            frame = f.parent.as_ref();
+        }
+
+        c.record(used);
+    }
+
+    /// Hands the usage held back on this context's own frame to its
+    /// contracts. Called for a test that passed, and for a suite whose setup
+    /// and teardown succeeded.
+    pub(crate) fn commit_usage(&self) {
+        for (c, used) in std::mem::take(&mut *self.frame.usage.lock().unwrap()) {
+            c.record(used);
         }
     }
 

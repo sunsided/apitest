@@ -154,6 +154,10 @@ pub struct SuiteReport {
     pub teardown_errors: Vec<String>,
     /// Drift-check results, one per contract and selected drift target it has a spec for.
     pub drift: Vec<DriftReport>,
+    /// What the run did not check, e.g. a contract without a live spec. A
+    /// note never fails the suite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Wall-clock duration of the whole suite in milliseconds.
     pub duration_ms: f64,
     /// `true` if no test was selected, so nothing of the suite ran: no drift
@@ -176,6 +180,7 @@ impl SuiteReport {
         self.setup_chain
             .iter_mut()
             .chain(&mut self.teardown_errors)
+            .chain(&mut self.notes)
             .for_each(|e| r.redact_in_place(e));
         self.drift.iter_mut().for_each(|d| d.redact(r));
     }
@@ -264,6 +269,10 @@ impl SuiteReport {
         let _ = writeln!(s, "suite {}", self.suite);
         for d in &self.drift {
             render_drift(&mut s, d, color);
+        }
+
+        for n in &self.notes {
+            let _ = writeln!(s, "  {} {n}", paint(color, Tone::Note, "!"));
         }
 
         if let Some(e) = &self.setup_error {
