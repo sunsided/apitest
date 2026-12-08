@@ -299,7 +299,7 @@ Actor::on("hub").login("admin@hub.test", "secret")     // via the service's logi
 let creds = ClientCredentials::new(token_url, id, secret).scope("reports.read");
 Actor::on("reports").client_credentials(creds)         // OAuth2 client credentials grant
 actor("hub_admin")?                                    // named actor from apitest.nova / RunConfig
-cx.bearer(token);                                      // requests in this scope without own auth
+cx.bearer(token);                                      // default auth for requests without one
 ```
 
 - **Logins are lazy and cached.** `.login(..)` makes no request. The first request logs in, and concurrent first requests share that single login. The token is cached per service and identity for the run, refreshed before `expires_in`, and re-acquired once if the service answers `401` (for example after a test revoked it). Failures say who and where: `login as 'mallory' on 'svc' failed: status 401: {"error":"bad credentials"}`.
@@ -770,7 +770,7 @@ With the `diagnostics` feature (part of `full`, and always on in the CLI), `Suit
         ╰─▶ status 401: {"error":"bad credentials"}
 ```
 
-The CLI uses it for suite output and for its own errors. Colour is only used on a terminal, and `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM=dumb` are respected (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
+The CLI uses it for suite output and for its own errors. Colour is off unless the stream is a terminal, `CLICOLOR_FORCE` turns it on anyway, and `NO_COLOR`, `CLICOLOR` and `TERM=dumb` turn it off (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
 
 ### One-off requests: `apitest call`
 
