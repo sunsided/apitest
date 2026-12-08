@@ -136,7 +136,7 @@ enum Cmd {
 /// Arguments of `apitest run`.
 #[derive(Args)]
 struct RunArgs {
-    /// Suite files (.rhai, .js). Default: `suites` from the config.
+    /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
     files: Vec<PathBuf>,
     /// Shared options.
     #[command(flatten)]
@@ -144,6 +144,10 @@ struct RunArgs {
     /// Only run tests whose name contains this (repeatable).
     #[arg(long)]
     only: Vec<String>,
+    /// Cucumber tag expression for .feature files, e.g. "@smoke and not @slow".
+    /// Scenarios that don't match are left out.
+    #[arg(long)]
+    tags: Option<String>,
     /// Write a `JUnit` XML report.
     #[arg(long)]
     junit: Option<PathBuf>,
@@ -161,7 +165,7 @@ struct RunArgs {
 /// Arguments of `apitest load`.
 #[derive(Args)]
 struct LoadArgs {
-    /// Suite file (.rhai, .js) that defines the scenario test.
+    /// Suite file (.rhai, .js, .feature) that defines the scenario test.
     file: PathBuf,
     /// Shared options.
     #[command(flatten)]
@@ -201,7 +205,7 @@ enum ContractCmd {
     /// Diff the suites' contracts against their pins (no tests run): the live
     /// specs, or the drift targets chosen with --against.
     Check {
-        /// Suite files (.rhai, .js). Default: `suites` from the config.
+        /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
         files: Vec<PathBuf>,
         /// Shared options (boxed: they dwarf `Diff`).
         #[command(flatten)]
@@ -333,6 +337,34 @@ fn load_all(
     Ok(suites)
 }
 
+/// [`load_all`] for a run, which also warns on stderr when `--tags` selected
+/// no scenario, or when no `.feature` file was there to apply it to.
+fn load_tagged(
+    files: &[PathBuf],
+    project: Option<&ProjectConfig>,
+    opts: &LoadOptions,
+) -> Result<Vec<Suite>> {
+    let mut suites = vec![];
+    // Scenarios selected from `.feature` files, once one was loaded.
+    let mut scenarios = None;
+    for f in suite_files(files, project)? {
+        let loaded = load_suites(&f, opts)?;
+        if f.extension().is_some_and(|e| e == "feature") {
+            *scenarios.get_or_insert(0) += loaded.iter().map(|s| s.tests.len()).sum::<usize>();
+        }
+        suites.extend(loaded);
+    }
+    match (&opts.tags, scenarios) {
+        (Some(t), Some(0)) => eprintln!("warning: --tags \"{t}\" selected no scenario"),
+        (Some(t), None) => eprintln!(
+            "warning: --tags \"{t}\" has no effect: it applies to .feature files, and none was loaded"
+        ),
+        _ => {}
+    }
+
+    Ok(suites)
+}
+
 /// The project whose other suites [`drift::check_targets`] must also look at:
 /// only when files were given, since otherwise every project suite is loaded.
 fn extra_project<'a>(
@@ -385,10 +417,17 @@ async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
         cfg.max_parallel = n;
     }
 
+    // Checked up front: only `.feature` files read it, so a run without one
+    // would never report a typo in it.
+    if let Some(t) = &args.tags {
+        apitest::cucumber::TagFilter::parse(t).context("--tags")?;
+    }
+
     let opts = LoadOptions {
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
+        tags: args.tags,
     };
-    let suites = load_all(&args.files, project.as_ref(), &opts)?;
+    let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     let color = diagnostic::use_color(&std::io::stdout());
@@ -447,6 +486,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor) -> Result<bool> {
         &args.file,
         &LoadOptions {
             js_workers: max_vus(&scenario.executor).max(1),
+            ..LoadOptions::default()
         },
     )?;
     drift::check_targets(&cfg, &suites, project.as_ref())?;
