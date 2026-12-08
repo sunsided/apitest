@@ -243,7 +243,7 @@ async fn pair_drift(
     let file_bytes = read_spec_file(pair.source).with_context(what)?;
     let (used, notes) = used_surface(c, pair.locked);
     let cache_file = cfg.drift_cache.as_ref().map(|dir| {
-        let key = drift_cache_key(pair, file_bytes.as_deref(), used);
+        let key = drift_cache_key(pair, file_bytes.as_deref(), used, &notes);
         dir.join(format!("drift-{key}.json"))
     });
     if let Some(cached) = cache_file.as_deref().and_then(read_cached_drift) {
@@ -385,10 +385,17 @@ fn live_url(u: &str, base: &str) -> String {
 }
 
 /// Everything that influences a drift result: contract, pin, mode, target,
-/// compared spec (a file by its path and content), used surface.
+/// compared spec (a file by its path and content), used surface, and the
+/// lockfile `notes` that go into the report (a stale lock entry and a missing
+/// one both check everything, but only the first is reported).
 ///
 /// Returns the first 12 bytes of a SHA-256 over those inputs as 24 hex characters.
-fn drift_cache_key(pair: &Pair<'_>, file_bytes: Option<&[u8]>, used: Option<&[OpUsage]>) -> String {
+fn drift_cache_key(
+    pair: &Pair<'_>,
+    file_bytes: Option<&[u8]>,
+    used: Option<&[OpUsage]>,
+    notes: &[Finding],
+) -> String {
     use sha2::{Digest, Sha256};
 
     let c = pair.contract;
@@ -407,6 +414,7 @@ fn drift_cache_key(pair: &Pair<'_>, file_bytes: Option<&[u8]>, used: Option<&[Op
     }
 
     h.update(serde_json::to_vec(&used).unwrap_or_default());
+    h.update(serde_json::to_vec(notes).unwrap_or_default());
     h.finalize()
         .iter()
         .take(12)
