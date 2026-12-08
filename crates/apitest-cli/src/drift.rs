@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use clap::Args;
 
 use apitest::config::ProjectConfig;
-use apitest::contract::{DriftTarget, LIVE, SpecSource};
+use apitest::contract::{ALL, DriftTarget, LIVE, SpecSource};
 use apitest::runner::RunConfig;
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
@@ -29,8 +29,8 @@ pub(crate) struct Flags {
     against: Vec<String>,
     /// One-off drift target, `CONTRACT=FILE_OR_URL` (repeatable). The specs given
     /// form the target `cli`. Without `--against`, only `cli` is checked (this
-    /// replaces `drift.against` from the config); use `--against cli,live,...`
-    /// to combine it with other targets.
+    /// replaces `drift.against` from the config); with `--against`, `cli` is
+    /// checked in addition to the targets named there.
     #[arg(long = "against-spec", value_parser = crate::parse_kv, value_name = "CONTRACT=SPEC")]
     against_spec: Vec<(String, String)>,
 }
@@ -63,6 +63,12 @@ impl Flags {
 
         if !self.against.is_empty() {
             cfg.drift_against.clone_from(&self.against);
+            // `--against qa` next to `--against-spec` adds to the one-off spec
+            // instead of dropping it without a word.
+            let names_cli = |a: &String| a == CLI_TARGET || a == ALL;
+            if !self.against_spec.is_empty() && !self.against.iter().any(names_cli) {
+                cfg.drift_against.push(CLI_TARGET.into());
+            }
         }
 
         cfg.selected_drift_targets()?;
