@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::StepArgs;
 use crate::context::Ctx;
 use crate::dsl::Actor;
-use crate::http::{Response, encode_segment, scalar, truncate};
+use crate::http::{Response, encode_segment, encode_value, scalar, truncate};
 
 /// The state one scenario's steps share. A fresh `World` is created for every
 /// scenario run; it is a cheap handle (clones share the state).
@@ -234,20 +234,36 @@ impl World {
     }
 
     /// `{{..}}` and `${..}` in a raw request path. Every inserted value is
-    /// percent-encoded as one path segment, so a value cannot add segments or a
-    /// query to the path.
+    /// percent-encoded, so a value cannot add segments or a query to the path.
     ///
     /// # Errors
     ///
-    /// Fails like [`World::interpolate`], and for an inserted `.` or `..`, which
-    /// would move the request up the path.
+    /// Fails like [`World::interpolate`], and for a `.` or `..` inserted before
+    /// the `?` of the path as written, which would move the request up the
+    /// path. A query value may be either.
     pub fn interpolate_path(&self, path: &str) -> Result<String> {
+        let in_query = std::cell::Cell::new(false);
+        let encode = |v: &str| {
+            if in_query.get() {
+                Ok(encode_value(v))
+            } else {
+                encode_segment(v)
+            }
+        };
+        let variables =
+            |text: &str| crate::auth::interpolate_with(text, |name| encode(&self.cx.env(name)?));
+
         self.substitute(
             path,
-            |piece| {
-                crate::auth::interpolate_with(piece, |name| encode_segment(&self.cx.env(name)?))
+            |piece| match piece.split_once('?') {
+                Some((before, query)) if !in_query.get() => {
+                    let before = variables(before)?;
+                    in_query.set(true);
+                    Ok(format!("{before}?{}", variables(query)?))
+                }
+                _ => variables(piece),
             },
-            |v| encode_segment(&v),
+            |v| encode(&v),
         )
     }
 

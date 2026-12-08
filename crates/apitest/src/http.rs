@@ -1047,11 +1047,17 @@ fn parse_body(text: &str) -> Value {
 /// Fails for `.` and `..`: URL parsers treat them as dot segments even when
 /// percent-encoded (`%2E%2E`), so they would move the request up the path.
 pub(crate) fn encode_segment(s: &str) -> Result<String> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     ensure!(
         s != "." && s != "..",
         "the value `{s}` would be a dot segment and move the request up the path; it can't be sent as a path value"
     );
+
+    Ok(encode_value(s))
+}
+
+/// Percent-encodes everything except RFC 3986 unreserved characters.
+pub(crate) fn encode_value(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -1066,7 +1072,7 @@ pub(crate) fn encode_segment(s: &str) -> Result<String> {
         }
     }
 
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

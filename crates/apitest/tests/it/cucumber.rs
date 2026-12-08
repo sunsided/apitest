@@ -424,15 +424,28 @@ Feature: retargeting values
   Scenario: no dot segments from a table
     When "u" sends GET "/inv/{id}/lines" with:
       | path | id | {{dots}} |
+
+  Scenario: no host from a variable
+    When "u" sends GET "http://${HOST}/steal"
+
+  Scenario: dots are fine as a query value
+    When "u" sends GET "/files?dir={{dots}}" expecting 200
 "#;
     let cfg = RunConfig::new(svc.base_url())
         .service("svc", svc.base_url())
+        .var("HOST", "other.test")
         .quiet(true);
     let report = run_suite(&inline(src), &cfg).await;
+    assert!(
+        matches!(report.tests[4].outcome, Outcome::Passed),
+        "{:?}",
+        report.tests[4].outcome
+    );
     for (i, expected) in [
         "host of an absolute URL must be written out",
         "can't be set in step options",
         "dot segment",
+        "host of an absolute URL must be written out",
     ]
     .into_iter()
     .enumerate()

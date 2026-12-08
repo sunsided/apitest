@@ -332,8 +332,8 @@ fn raw_request(
         let rest = &path[path.find("://").map_or(0, |i| i + 3)..];
         let origin = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
         ensure!(
-            !origin.contains("{{"),
-            "the host of an absolute URL must be written out in the step; a {{{{..}}}} value may only stand in its path or query"
+            !origin.contains("{{") && !origin.contains("${"),
+            "the host of an absolute URL must be written out in the step; a {{{{..}}}} or ${{..}} value may only stand in its path or query"
         );
     }
 
