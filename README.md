@@ -26,6 +26,7 @@ API testing and load testing in Rust, with:
 
 - [Layout](#layout)
 - [Lifecycle](#lifecycle)
+  - [Run setup and teardown](#run-setup-and-teardown)
 - [Writing tests](#writing-tests)
 - [Authentication](#authentication)
   - [Variables, `.env` files and redaction](#variables-env-files-and-redaction)
@@ -96,14 +97,17 @@ apitest = { version = "…", features = ["harness", "macros"] }   # + "rhai" / "
 ## Lifecycle
 
 ```text
-contract drift check (live spec vs pinned, limited to the used surface)
-suite fixtures (setup) → before_all / setup
-  vu fixtures                                   (one VU in functional runs, N under load)
-    per test:
-      test fixtures → before_each → test setup → body
-      → test teardown → after_each → test cleanups + fixture teardowns (LIFO)
-  vu cleanups
-after_all / teardown → suite cleanups + fixture teardowns (LIFO)
+run setup                                         (once per run, see below)
+  per suite:
+    contract drift check (live spec vs pinned, limited to the used surface)
+    suite fixtures (setup) → before_all / setup
+      vu fixtures                                 (one VU in functional runs, N under load)
+        per test:
+          test fixtures → before_each → test setup → body
+          → test teardown → after_each → test cleanups + fixture teardowns (LIFO)
+      vu cleanups
+    after_all / teardown → suite cleanups + fixture teardowns (LIFO)
+run teardown                                      (LIFO)
 ```
 
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
@@ -111,6 +115,48 @@ after_all / teardown → suite cleanups + fixture teardowns (LIFO)
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
 
 **Concurrency.** Tests are `serial` by default: a serial test waits for running tests to finish and runs alone. `parallel` tests overlap up to `max_parallel`. Parallel tests that name the same **resource** (`resources: ["db"]`) never overlap. The report always lists tests in declaration order.
+
+### Run setup and teardown
+
+Suites assume that the world they test exists: the users the actors log in as, a tenant, reference data. On an empty database it doesn't. Run setup creates it once, before the first suite, and run teardown removes it after the last one.
+
+```yaml
+# apitest.nova
+setup:
+  - run: ./scripts/seed-admin.sh       # a shell command, run in the directory of apitest.nova
+  - suite: suites/bootstrap.rhai       # a suite file; every test of it must pass
+teardown:
+  - run: ./scripts/drop-test-users.sh
+stale: teardown                        # teardown (default) | ignore | fail
+```
+
+- A `run:` command sees the variables of the run (`vars:`, `.env` files, `--var`) and `APITEST_BASE_URL` in its environment. Its output is printed when it ends, with secrets masked like everywhere else. A non-zero exit fails the step.
+- A failing setup step skips every test (each suite reports the failure as its setup error) and the teardown steps still run.
+- Teardown steps run last one first, and each of them runs even if another failed. A failed step fails the run.
+- Nothing is set up when a run selects no test.
+
+**Aborted runs.** Before its first step, a run records itself and its teardown steps in `.apitest/state.json` next to `apitest.nova` (the directory ignores itself in git). A run that is killed never removes that record. The next start finds it and, as `stale:` says, first runs the recorded teardown steps (`teardown`), starts over without them (`ignore`), or stops with exit code 2 (`fail`). Setup and teardown steps must therefore be safe to repeat, and a teardown step must cope with a setup that got only half-way. Two runs of one project at the same time are refused.
+
+**Splitting the cycle.** `apitest setup` runs the setup steps and leaves them in place, and so does `apitest run --keep`. Later runs then reuse that setup: they neither set up nor tear down. `apitest teardown` runs the recorded teardown steps (or the configured ones when nothing is recorded), which is also the way out after an aborted run.
+
+```bash
+apitest setup             # seed once
+apitest run               # as often as you like, against the seeded state
+apitest teardown          # remove it again
+```
+
+**Rust.** A `harness = false` target registers closures instead:
+
+```rust,ignore
+Plan::new(cfg)
+    .setup("seed admin", || async { seed_admin().await })
+    .teardown("drop test users", || async { drop_test_users().await })
+    .registered()
+```
+
+They follow the same rules, with the state in `.apitest/` of the package (`Plan::state_dir` moves it, `Plan::stale` sets the policy). Closures can't be recorded, so cleaning up after an aborted run uses the plan's current teardown steps. `APITEST_PHASE=setup cargo test --test api` and `APITEST_PHASE=teardown cargo test --test api` run one half on their own. For nextest see [below](#nextest).
+
+Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
 
 ## Writing tests
 
@@ -760,6 +806,10 @@ nextest runs every test in its own process (`--exact <id>`). The harness detects
 | `parallel` + `resources` | in-process semaphore + mutexes | shared lock + one exclusive lock per resource |
 | drift check | once per suite | cached for the run (keyed by pin, live URL, used surface) |
 | suite-level failures (drift, setup, teardown) | own `[contract]` / `[setup]` / `[teardown]` entries | folded into every affected test's failure, since nextest only runs listed tests |
+| run setup (`Plan::setup`) | once, before the first suite | once per run: the first test process sets up, the others wait for it and reuse it |
+| run teardown (`Plan::teardown`) | once, after the last suite and the `finally` checks | at the start of the next run, or with `APITEST_PHASE=teardown cargo test --test <target>` |
+
+No nextest process knows that it is the last one, which is why the run teardown waits. Two nextest runs of the same package at the same time can mistake each other's setup for a leftover; give them separate state directories with `Plan::state_dir`.
 
 The locks live in `$TMPDIR/apitest-<run id>/`. `tests/nextest_locks.rs` checks the guarantees across processes. With `APITEST_NEXTEST_LOCKS=0` (escape hatch) the same tests fail, which shows that they really test the locks. With in-process servers, each nextest process has its own server and port, so each checks its own live spec. Against a shared service, the cache makes it one check per run.
 
@@ -786,6 +836,10 @@ cd demo && cargo run -p apitest-cli -- run suites/billing.feature --tags "@paral
 
 ```bash
 cargo run -p apitest-cli -- contract check demo/suites/billing.rhai -u http://127.0.0.1:8080
+```
+
+```bash
+cd demo && cargo run -p apitest-cli -- setup      # run the `setup:` steps and keep them; `teardown` removes them
 ```
 
 ```bash
@@ -926,7 +980,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
   - Pointing into the OpenAPI document needs a position-preserving YAML parser.
 - **Ergonomics in Rhai, JS and Python.** Actors, `step`, `eventually`, `rollback` and partial JSON matching exist in Rust only so far. Scripts can already target other services with `{ service: "mail" }` in the request options.
 - **Schema normalisation.** OpenAPI 3.0 `nullable` next to `allOf`/`$ref` isn't rewritten yet; only `nullable` with a plain `type` is.
-- **Run-scoped fixtures.** `Scope::Run` exists but isn't used: fixtures shared across suites (a login for all suites) would go there. `Plan::finally` covers the "after everything" check for now.
+- **Run-scoped fixtures.** [Run setup and teardown](#run-setup-and-teardown) prepare the world once per run, but hand no value to the tests. `Scope::Run` exists for that and isn't used yet: fixtures shared across suites (a login for all suites) would go there.
 
 - **Scripts are synchronous.** That's simple and k6-like, but a JS `async` API on rquickjs's async runtime would allow fan-out inside one test.
 - **Rhai `before_request` hooks** aren't possible yet: a hook would re-enter the worker that's blocked on the request. Default headers cover auth for now. A Rust-side `RequestHook` trait would be easy to add.
