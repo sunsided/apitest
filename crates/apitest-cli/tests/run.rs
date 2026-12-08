@@ -79,3 +79,42 @@ fn unresolved_variables_stop_the_run_before_any_suite() {
     );
     assert!(!err.contains("printed"), "{err}");
 }
+
+/// `--tags` that match no scenario are reported even when a script suite of
+/// the same run has tests, and so is a run without any `.feature` file.
+#[test]
+fn tags_that_select_nothing_are_reported() {
+    let project = project("tags");
+    std::fs::write(
+        project.0.join("login.feature"),
+        "Feature: login\n  @smoke\n  Scenario: nothing\n    Given \"u\" is an actor on \"svc\" with the bearer token \"t\"\n",
+    )
+    .unwrap();
+
+    let mixed = apitest_run(
+        &project.0,
+        &[
+            "login.feature",
+            "leak.rhai",
+            "--tags",
+            "@nope",
+            "--var",
+            "KEY=k-12345678",
+        ],
+    );
+    assert!(
+        stderr(&mixed).contains("--tags \"@nope\" selected no scenario"),
+        "{}",
+        stderr(&mixed)
+    );
+
+    let scripts = apitest_run(
+        &project.0,
+        &["leak.rhai", "--tags", "@nope", "--var", "KEY=k-12345678"],
+    );
+    assert!(
+        stderr(&scripts).contains("none was loaded"),
+        "{}",
+        stderr(&scripts)
+    );
+}

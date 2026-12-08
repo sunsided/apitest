@@ -334,6 +334,34 @@ fn load_all(
     Ok(suites)
 }
 
+/// [`load_all`] for a run, which also warns on stderr when `--tags` selected
+/// no scenario, or when no `.feature` file was there to apply it to.
+fn load_tagged(
+    files: &[PathBuf],
+    project: Option<&ProjectConfig>,
+    opts: &LoadOptions,
+) -> Result<Vec<Suite>> {
+    let mut suites = vec![];
+    // Scenarios selected from `.feature` files, once one was loaded.
+    let mut scenarios = None;
+    for f in suite_files(files, project)? {
+        let loaded = load_suites(&f, opts)?;
+        if f.extension().is_some_and(|e| e == "feature") {
+            *scenarios.get_or_insert(0) += loaded.iter().map(|s| s.tests.len()).sum::<usize>();
+        }
+        suites.extend(loaded);
+    }
+    match (&opts.tags, scenarios) {
+        (Some(t), Some(0)) => eprintln!("warning: --tags \"{t}\" selected no scenario"),
+        (Some(t), None) => eprintln!(
+            "warning: --tags \"{t}\" has no effect: it applies to .feature files, and none was loaded"
+        ),
+        _ => {}
+    }
+
+    Ok(suites)
+}
+
 /// The project whose other suites [`drift::check_targets`] must also look at:
 /// only when files were given, since otherwise every project suite is loaded.
 fn extra_project<'a>(
@@ -396,12 +424,7 @@ async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
     };
-    let suites = load_all(&args.files, project.as_ref(), &opts)?;
-    if let Some(t) = &opts.tags
-        && suites.iter().all(|s| s.tests.is_empty())
-    {
-        eprintln!("warning: --tags \"{t}\" selected no test (it applies to .feature files only)");
-    }
+    let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     let color = diagnostic::use_color(&std::io::stdout());
