@@ -393,7 +393,7 @@ pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Res
 ///
 /// Setup hooks (`BeforeAll`, `BeforeEach`) stop at the first failure; teardown
 /// hooks all run.
-async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<String> {
+pub(crate) async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<String> {
     let mut errors = vec![];
     for h in suite.hooks(kind) {
         if let Err(e) = guarded(cx, h(cx.clone()), cx.config().hook_timeout).await {
@@ -627,7 +627,7 @@ async fn drift_gate(
 }
 
 /// Runs suite fixtures, then the `before_all` hooks; returns the joined errors on failure.
-async fn suite_setup(suite: &Suite, scx: &Ctx) -> Result<()> {
+pub(crate) async fn suite_setup(suite: &Suite, scx: &Ctx) -> Result<()> {
     setup_fixtures(suite, scx, Scope::Suite).await?;
     let errs = run_hooks(suite, scx, HookKind::BeforeAll).await;
     if !errs.is_empty() {
