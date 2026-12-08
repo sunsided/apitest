@@ -114,6 +114,7 @@ run teardown                                      (LIFO)
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
 - A failed cleanup fails the test (`passed with cleanup errors` is not a pass).
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
+- A suite in which a filter (`--only`, a libtest filter) selects no test does not run at all: no drift check, no fixtures, no hooks. The console says `no test selected, suite not run` instead of a verdict, and the JSON report marks the suite with `"not_run": true`. It still counts as passed, since a filter that leaves a suite out is not a failure.
 
 **Concurrency.** Tests are `serial` by default: a serial test waits for running tests to finish and runs alone. `parallel` tests overlap up to `max_parallel`. Parallel tests that name the same **resource** (`resources: ["db"]`) never overlap. The report always lists tests in declaration order.
 

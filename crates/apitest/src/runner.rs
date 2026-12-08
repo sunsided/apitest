@@ -524,7 +524,15 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         teardown_errors: vec![],
         drift: vec![],
         duration_ms: 0.0,
+        not_run: false,
     };
+
+    // Nothing to run: no drift check, no fixtures or hooks and their side
+    // effects, no lockfile update.
+    if selected.is_empty() {
+        report.not_run = true;
+        return report;
+    }
 
     let shared = match make_shared(&suite, cfg) {
         Ok(s) => s,
@@ -607,6 +615,7 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
         teardown_errors: vec![],
         drift: vec![],
         duration_ms: 0.0,
+        not_run: false,
     };
     report.set_setup_error(error);
     report.redact(&cfg.redactor);
