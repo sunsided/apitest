@@ -185,7 +185,7 @@ impl Actor {
     pub async fn signed_in(&self) -> Result<Actor> {
         let cx = current()?;
         let mut a = self.clone();
-        if let Some((name, value)) = crate::auth::resolve(&cx, &self.auth, false).await? {
+        if let Some((name, value)) = crate::auth::resolve(&cx, &self.auth, None).await? {
             a.auth = Auth::header(name, value);
         }
 
