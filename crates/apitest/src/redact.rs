@@ -231,15 +231,16 @@ fn mask(text: &str, mut ranges: Vec<Range<usize>>) -> String {
 /// Whether a header or query parameter name is a credential's, judged by its
 /// words (split at `-`, `_`, `.` and camelCase, ignoring case): one of them is
 /// `token`, `secret`, `password`, `passwd`, `credential(s)`, `signature`,
-/// `sig`, `session`, `cookie`, `auth`, `authorization` or `apikey`, or the
-/// last word is `key` and the name isn't an idempotency key, or the last word
-/// ends in `token`, `secret`, `password`, `passwd`, `signature` or `apikey`
-/// (run-together names like `accesstoken`). So `accessToken`,
-/// `oauth_signature`, `X-Amz-Signature` and `X-Api-Key` count, while
+/// `sig`, `session`, `cookie`, `auth`, `authn`, `authentication`,
+/// `authorization` or `apikey`, or the last word is `key` and the name isn't
+/// an idempotency key, or the last word ends in `token`, `secret`, `password`,
+/// `passwd`, `signature`, `apikey`, `sessionid` or `sessid` (run-together
+/// names like `accesstoken`). So `accessToken`, `oauth_signature`,
+/// `X-Amz-Signature`, `X-Api-Key` and `PHPSESSID` count, while
 /// `keyword`, `author`, `monkey`, `X-Key-Id` and `Idempotency-Key` don't.
 #[must_use]
 pub fn is_secret_name(name: &str) -> bool {
-    const WORDS: [&str; 13] = [
+    const WORDS: [&str; 15] = [
         "token",
         "secret",
         "password",
@@ -251,17 +252,21 @@ pub fn is_secret_name(name: &str) -> bool {
         "session",
         "cookie",
         "auth",
+        "authn",
+        "authentication",
         "authorization",
         "apikey",
     ];
     // Endings catch run-together names (`accesstoken`, `clientsecret`).
-    const ENDINGS: [&str; 6] = [
+    const ENDINGS: [&str; 8] = [
         "token",
         "secret",
         "password",
         "passwd",
         "signature",
         "apikey",
+        "sessionid",
+        "sessid",
     ];
     let words = name_words(name);
 
@@ -332,6 +337,9 @@ mod tests {
             "apitoken",
             "clientsecret",
             "x-apikey",
+            "X-Authentication",
+            "X-Sessionid",
+            "PHPSESSID",
         ] {
             assert!(is_secret_name(n), "{n}");
         }
