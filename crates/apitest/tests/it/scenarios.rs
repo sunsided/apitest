@@ -142,14 +142,14 @@ async fn runtime_validation_catches_drift_when_drift_check_is_off() {
             let cleanup_id = id.clone();
             cx.defer("delete", move |cx| async move {
                 cx.request("DELETE", "/invoices/{id}")
-                    .path_param("id", cleanup_id)
+                    .path("id", cleanup_id)
                     .send()
                     .await?
                     .expect(204)?;
                 Ok(())
             });
             cx.call("billing", "getInvoice")?
-                .path_param("id", id)
+                .path("id", id)
                 .send()
                 .await?;
             Ok(())
@@ -184,7 +184,7 @@ async fn create_invoice_with_cleanup(cx: Ctx) -> Result<()> {
     let id = inv.pointer("/id").cloned().unwrap();
     cx.defer("delete", move |cx| async move {
         cx.call("billing", "deleteInvoice")?
-            .path_param("id", id)
+            .path("id", id)
             .send()
             .await?
             .expect(204)?;

@@ -371,9 +371,10 @@ impl Request<'static> {
 }
 
 impl<'a> Request<'a> {
-    /// Fills `{name}` in the path template.
-    pub fn path(self, name: &str, value: impl Serialize) -> Self {
-        self.path_param(name, value)
+    /// Fills `{name}` in the path template; the value is percent-encoded as one segment.
+    pub fn path(mut self, name: &str, value: impl Serialize) -> Self {
+        self.opts.path.insert(name.into(), to_value(value));
+        self
     }
 
     /// Fails the request (when awaited) unless the status matches.
@@ -485,10 +486,10 @@ impl<'a> Request<'a> {
         format!("{target} {{{}}}", p.join(", "))
     }
 
-    /// Fills `{name}` in the path template; the value is percent-encoded as one segment.
-    pub fn path_param(mut self, name: &str, value: impl Serialize) -> Self {
-        self.opts.path.insert(name.into(), to_value(value));
-        self
+    /// Same as [`Request::path`].
+    #[deprecated(note = "use `path`")]
+    pub fn path_param(self, name: &str, value: impl Serialize) -> Self {
+        self.path(name, value)
     }
 
     /// Adds a query string parameter (replaces an earlier one of the same name).
