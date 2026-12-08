@@ -36,6 +36,7 @@ pub mod cucumber;
 pub mod dotenv;
 pub mod dsl;
 pub mod http;
+pub mod lifecycle;
 pub mod redact;
 pub mod report;
 pub mod runner;

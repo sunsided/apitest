@@ -588,6 +588,25 @@ fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
         .collect()
 }
 
+/// The report of a suite that never started because the run's own setup
+/// failed with `error`: the error as its setup failure, every selected test
+/// skipped. Nothing of the suite runs.
+#[must_use]
+pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> SuiteReport {
+    let mut report = SuiteReport {
+        suite: suite.name.clone(),
+        tests: skipped_reports(suite, &select_tests(suite, cfg), "run setup failed"),
+        setup_error: None,
+        setup_chain: vec![],
+        teardown_errors: vec![],
+        drift: vec![],
+        duration_ms: 0.0,
+    };
+    report.set_setup_error(error);
+    report.redact(&cfg.redactor);
+    report
+}
+
 /// `Skipped` reports with `reason` for the selected tests.
 fn skipped_reports(suite: &Suite, selected: &[usize], reason: &str) -> Vec<TestReport> {
     selected
