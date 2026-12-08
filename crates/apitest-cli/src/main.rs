@@ -249,7 +249,8 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1),
         Err(e) => {
             let color = diagnostic::use_color(&std::io::stderr());
-            eprint!("{}", render_error(&e, &redactor, color));
+            // The plain-text fallback of the renderer has no trailing newline.
+            eprintln!("{}", render_error(&e, &redactor, color).trim_end());
             ExitCode::from(2)
         }
     }
