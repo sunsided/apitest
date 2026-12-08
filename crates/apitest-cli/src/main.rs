@@ -241,6 +241,8 @@ fn main() -> ExitCode {
     // Shared with every run config, so the final error is masked with all the
     // secrets and patterns the run learned.
     let redactor = Redactor::default();
+    // Before any suite file is loaded: its top-level `print` is output too.
+    redactor.activate();
     match rt.block_on(run(cli, &redactor)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
