@@ -50,9 +50,9 @@ checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apitest"
@@ -940,9 +940,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.61.2"
+version = "0.64.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e37f27df77c7887edbc5f5a59ecd8e5ec4a669319266ec1b61068667a603183"
+checksum = "0fc405718cd607fb9cbcc5aad5d08f02633b3b8151a299e26d18dfc4102dd39a"
 dependencies = [
  "ahash",
  "bytecount",
@@ -968,22 +968,21 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.61.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e41151614b6c927e21982be8bef5a26741ae5a0ae6a781eedee2aa930a980e6"
+checksum = "8d513bd86526493cd60c1ff718e3d648289fb4f95e47f897bbecb1cae42d4ff2"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.61.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1515b9a91134ef67d7bac95c2d76fbc7e383c4c55ee544204ceec8088f881fef"
+checksum = "74afb691bf8e8dbd9b4aba7734be50012862ac330497c0d77df58509d48963db"
 dependencies = [
  "ahash",
  "bytecount",
- "fraction",
  "getrandom 0.3.4",
  "memchr",
  "num-cmp",
@@ -1072,9 +1071,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "novafile-binary"
-version = "0.3.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4732fbd3aaae20132f7cc2fe949dbd788c9e636c668434b5a05005ced2429ddb"
+checksum = "be67c70127de65c1ead1b34182712b3eec3b1fdfb8be7ebfb6d855ea316ea8f2"
 dependencies = [
  "novafile-text",
  "novafile-value",
@@ -1082,21 +1081,23 @@ dependencies = [
 
 [[package]]
 name = "novafile-schema"
-version = "0.3.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47748103b2d8832d78ae47b3ba4d4980fee1424eb193c49c0f8c756337551611"
+checksum = "65f930d40bfe1c66abae901ba60436816d20ffffe2ab14726ec420a8d27f40c1"
 dependencies = [
  "base64",
  "novafile-text",
  "novafile-value",
+ "regex-automata",
+ "sha2",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "novafile-serde"
-version = "0.3.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e3efd32e64914f71ace985d39634f765c5e02a8eb16ea4083584d9c5b9efbbf"
+checksum = "ce4b15bdb36e8beae2783b61ef9b865c6421b1c3f3d55aa02e94fb2ed9ad7713"
 dependencies = [
  "novafile-binary",
  "novafile-schema",
@@ -1107,9 +1108,9 @@ dependencies = [
 
 [[package]]
 name = "novafile-text"
-version = "0.3.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f1833952c049c6b6298362d2a60be6f83073ae117094674c2721b7645d708b6"
+checksum = "7c43ae99892130fa2f711ed87df96a8f66286c5d9af3fa052c5a367ab8a4a705"
 dependencies = [
  "base64",
  "novafile-value",
@@ -1117,9 +1118,9 @@ dependencies = [
 
 [[package]]
 name = "novafile-value"
-version = "0.3.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6daf6d9c87ea9c50f795a4f61d95f849cc379df2f63887a3ba9fb01cf0caf755"
+checksum = "f5aede9fd6c8e4b299586b9c9dfcfe76b6a5e99898168dd575d1cbb6ef50d9cb"
 dependencies = [
  "num-bigint 0.5.1",
  "serde",
@@ -1455,9 +1456,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.61.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a028057ef852c58a42d75e09da87b5e733f4030f4c7411728955e4f87203a577"
+checksum = "eaa17476671ba3b2a03813bd53e8bc71bfa749a617abf5ab6f7fbdbbd6bbae63"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -1780,9 +1781,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",

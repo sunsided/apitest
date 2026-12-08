@@ -36,10 +36,6 @@ use crate::http::RequestOpts;
 /// order they are read.
 const HTTP_METHODS: [&str; 7] = ["get", "put", "post", "delete", "patch", "head", "options"];
 
-/// How deep [`resolve`] follows nested `$ref`s before giving up, which keeps
-/// recursive schemas finite.
-const MAX_REF_DEPTH: usize = 32;
-
 /// How many schema violations [`Contract::check`] lists in one error.
 const MAX_REPORTED_VIOLATIONS: usize = 5;
 
@@ -169,7 +165,7 @@ impl Spec {
     ///
     /// Fails when the document has no `paths` object.
     pub fn from_value(doc: &Value, sha256: String) -> Result<Spec> {
-        let resolved = resolve(doc, doc, 0);
+        let resolved = resolve(doc, doc, &mut vec![]);
         let info = resolved.get("info").cloned().unwrap_or(Value::Null);
         let paths = resolved
             .get("paths")
@@ -311,33 +307,37 @@ fn json_schema_of(v: &Value) -> Option<Value> {
 
 /// Inlines local `$ref`s and rewrites `OpenAPI` 3.0 `nullable` into JSON Schema.
 ///
-/// `root` is the whole document `$ref` pointers resolve against. Beyond
-/// [`MAX_REF_DEPTH`] nested references (a recursive schema) the schema is
-/// replaced by `{}`, which accepts anything. `example`/`examples` keys are
-/// dropped, since they are payloads, not schema.
-fn resolve(v: &Value, root: &Value, depth: usize) -> Value {
-    if depth > MAX_REF_DEPTH {
-        return json!({});
-    }
-
+/// `root` is the whole document `$ref` pointers resolve against. `open` holds
+/// the `$ref`s being inlined right now: a `$ref` back to one of them (a
+/// recursive schema) becomes `{}`, which accepts anything, so the result stays
+/// finite. `example`/`examples` keys are dropped, since they are payloads, not
+/// schema.
+fn resolve<'a>(v: &'a Value, root: &'a Value, open: &mut Vec<&'a str>) -> Value {
     match v {
         Value::Object(o) => {
             if let Some(r) = o.get("$ref").and_then(Value::as_str)
                 && let Some(ptr) = r.strip_prefix('#')
                 && let Some(target) = root.pointer(ptr)
             {
-                return resolve(target, root, depth + 1);
+                if open.contains(&r) {
+                    return json!({});
+                }
+
+                open.push(r);
+                let inlined = resolve(target, root, open);
+                open.pop();
+                return inlined;
             }
 
             let mut out: Map<String, Value> = o
                 .iter()
                 .filter(|(k, _)| *k != "example" && *k != "examples")
-                .map(|(k, val)| (k.clone(), resolve(val, root, depth)))
+                .map(|(k, val)| (k.clone(), resolve(val, root, open)))
                 .collect();
             rewrite_nullable(&mut out);
             Value::Object(out)
         }
-        Value::Array(a) => Value::Array(a.iter().map(|x| resolve(x, root, depth)).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| resolve(x, root, open)).collect()),
         other => other.clone(),
     }
 }
@@ -612,4 +612,31 @@ fn usage_entry<'a>(usage: &'a mut BTreeMap<String, OpUsage>, id: &str) -> &'a mu
         op: id.into(),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_that_refers_to_itself_twice_stays_small() {
+        // Inlined level by level this would double 32 times.
+        let doc = json!({
+            "info": { "version": "1" },
+            "paths": { "/t": { "get": { "operationId": "getT", "responses": { "200": {
+                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Tree" } } }
+            } } } } },
+            "components": { "schemas": { "Tree": { "type": "object", "properties": {
+                "left": { "$ref": "#/components/schemas/Tree" },
+                "right": { "$ref": "#/components/schemas/Tree" }
+            } } } }
+        });
+
+        let spec = Spec::from_value(&doc, String::new()).unwrap();
+        let schema = spec.operations["getT"].responses["200"].clone().unwrap();
+        assert_eq!(
+            schema,
+            json!({ "type": "object", "properties": { "left": {}, "right": {} } })
+        );
+    }
 }

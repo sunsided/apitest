@@ -248,7 +248,10 @@ fn main() -> ExitCode {
     let redactor = Redactor::default();
     // Before any suite file is loaded: its top-level `print` is output too.
     redactor.activate();
-    match rt.block_on(run(cli, &redactor)) {
+    let outcome = rt.block_on(run(cli, &redactor));
+    // A script callback stuck on a blocking thread must not keep the process alive.
+    rt.shutdown_background();
+    match outcome {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {

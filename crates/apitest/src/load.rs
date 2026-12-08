@@ -26,7 +26,9 @@ use serde::Serialize;
 
 use crate::context::{Ctx, Scope, Shared};
 use crate::contract::DriftReport;
-use crate::runner::{RunConfig, check_drift, make_shared, run_test, setup_fixtures};
+use crate::runner::{
+    RunConfig, check_drift, make_shared, run_hooks, run_test, setup_fixtures, suite_setup,
+};
 use crate::suite::{HookKind, Suite, TestCase};
 
 /// How many distinct iteration error messages a scenario keeps as samples.
@@ -666,17 +668,14 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         scx.default_header(n.clone(), v.clone());
     }
 
-    match suite_setup(&suite, &scx, cfg).await {
-        Err(e) => report.setup_error = Some(e),
+    match suite_setup(&suite, &scx).await {
+        Err(e) => report.setup_error = Some(format!("{e:#}")),
         Ok(()) => run_scenarios(plan, &suite, &scx, &mut report).await,
     }
 
-    for h in suite.hooks(HookKind::AfterAll) {
-        if let Err(e) = crate::context::guarded(&scx, h(scx.clone()), cfg.hook_timeout).await {
-            report.teardown_errors.push(format!("after_all: {e:#}"));
-        }
-    }
-
+    report
+        .teardown_errors
+        .extend(run_hooks(&suite, &scx, HookKind::AfterAll).await);
     report.teardown_errors.extend(scx.unwind().await);
     report
 }
@@ -701,20 +700,6 @@ async fn preflight(
     }
 
     Ok(shared)
-}
-
-/// Runs suite fixtures, then `before_all` hooks until the first failure.
-async fn suite_setup(suite: &Suite, scx: &Ctx, cfg: &RunConfig) -> Result<(), String> {
-    setup_fixtures(suite, scx, Scope::Suite)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    for h in suite.hooks(HookKind::BeforeAll) {
-        if let Err(e) = crate::context::guarded(scx, h(scx.clone()), cfg.hook_timeout).await {
-            return Err(format!("before_all: {e:#}"));
-        }
-    }
-
-    Ok(())
 }
 
 /// Runs the plan's scenarios in order; stops at the first scenario naming an unknown test.

@@ -73,12 +73,18 @@ impl fmt::Debug for Redactor {
 impl Redactor {
     /// Registers a secret value. Values shorter than [`MIN_SECRET_LEN`]
     /// characters are ignored.
+    ///
+    /// The value is also registered the way it looks inside a JSON string and
+    /// percent-encoded, so `pa"ss` is masked in a body that echoes it as
+    /// `pa\"ss` or `pa%22ss`.
     pub fn secret(&self, value: &str) {
         if value.chars().count() < MIN_SECRET_LEN || read(&self.0.secrets).contains(value) {
             return;
         }
 
-        write(&self.0.secrets).insert(value.to_string());
+        let mut secrets = write(&self.0.secrets);
+        secrets.extend(encoded_forms(value));
+        secrets.insert(value.to_string());
     }
 
     /// Registers the value of a credential header: the whole value and, for
@@ -159,6 +165,17 @@ impl Redactor {
             active.push(Arc::downgrade(&self.0));
         }
     }
+}
+
+/// `value` as a server may echo it: escaped as in a JSON string, percent-encoded,
+/// and percent-encoded with `+` for spaces (form bodies).
+fn encoded_forms(value: &str) -> [String; 3] {
+    let json = serde_json::to_string(value).unwrap_or_default();
+    let json = json.trim_matches('"').to_string();
+    let percent = crate::http::encode_value(value);
+    let form = percent.replace("%20", "+");
+
+    [json, percent, form]
 }
 
 /// Redacts `text` with every [activated](Redactor::activate) redactor that is
@@ -405,6 +422,16 @@ mod tests {
         // pattern that matches the mask itself still ends.
         let once = r.redact("id cust-s3cret1234 end");
         assert!(!once.contains("1234") && !once.contains("s3cret"), "{once}");
+    }
+
+    #[test]
+    fn masks_secrets_as_bodies_echo_them() {
+        let r = Redactor::default();
+        r.secret(r#"pa"ss\1 x"#);
+        assert_eq!(
+            r.redact(r#"{"password":"pa\"ss\\1 x"} pass=pa%22ss%5C1+x or pa%22ss%5C1%20x"#),
+            r#"{"password":"***"} pass=*** or ***"#
+        );
     }
 
     #[test]

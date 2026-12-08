@@ -322,14 +322,18 @@ async fn fetch_spec(source: &SpecSource, http: &reqwest::Client) -> Result<(Spec
 /// The used surface to check, from the lockfile if its pin matches the contract's.
 ///
 /// A stale lockfile entry yields `None` (check everything) plus an info finding
-/// explaining why.
+/// explaining why. So does an entry without any recorded usage (written by a
+/// run in which no test called the contract): an empty surface would check
+/// nothing at all.
 fn used_surface<'a>(
     c: &Contract,
     locked: Option<&'a LockedContract>,
 ) -> (Option<&'a [OpUsage]>, Vec<Finding>) {
     match locked {
-        Some(l) if l.sha256 == c.pinned.sha256 => (Some(l.used.as_slice()), vec![]),
-        Some(l) => {
+        Some(l) if l.sha256 == c.pinned.sha256 && !l.used.is_empty() => {
+            (Some(l.used.as_slice()), vec![])
+        }
+        Some(l) if l.sha256 != c.pinned.sha256 => {
             let note = Finding {
                 severity: Severity::Info,
                 operation: "-".into(),
@@ -341,7 +345,7 @@ fn used_surface<'a>(
             };
             (None, vec![note])
         }
-        None => (None, vec![]),
+        _ => (None, vec![]),
     }
 }
 
@@ -489,6 +493,22 @@ mod tests {
             err.contains("drift target 'dev' has a spec for unknown contract 'hub'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_lock_entry_without_usage_checks_everything() {
+        let doc = serde_json::json!({ "info": { "version": "1" }, "paths": {} });
+        let c = Contract::from_spec("t", Spec::from_value(&doc, "abc".into()).unwrap());
+        let mut locked = LockedContract {
+            spec: String::new(),
+            version: "1".into(),
+            sha256: "abc".into(),
+            used: vec![],
+        };
+        assert!(used_surface(&c, Some(&locked)).0.is_none());
+
+        locked.used.push(OpUsage::default());
+        assert_eq!(used_surface(&c, Some(&locked)).0.map(<[_]>::len), Some(1));
     }
 
     #[test]

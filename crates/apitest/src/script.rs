@@ -5,8 +5,10 @@
 //! core, so it must be used from a non-runtime thread (`spawn_blocking` or a
 //! dedicated worker thread). Every value crossing the boundary is JSON.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -19,6 +21,50 @@ use crate::suite::{BoxFut, CtxFn, Suite};
 pub mod js;
 #[cfg(feature = "rhai")]
 pub mod rhai;
+
+thread_local! {
+    /// The stop flag of the script callback running on this thread, if any.
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Sets its flag when dropped.
+///
+/// Held by the async side of a script callback: the runner drops that future
+/// when the callback times out, which tells the blocking side to stop.
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]).
+pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let previous = CANCEL.with(|c| c.replace(Some(flag)));
+    let out = f();
+    CANCEL.with(|c| *c.borrow_mut() = previous);
+    out
+}
+
+/// Whether the script callback running on this thread was given up on (it
+/// timed out), so it must stop instead of sending more requests.
+pub(crate) fn cancelled() -> bool {
+    CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    })
+}
+
+/// The error a script gets from a request made after its callback timed out.
+fn ensure_running() -> Result<()> {
+    if cancelled() {
+        bail!("stopped: this callback timed out");
+    }
+
+    Ok(())
+}
 
 /// Blocking facade over [`Ctx`] for script engines.
 #[derive(Clone)]
@@ -136,6 +182,7 @@ impl SyncCtx {
     ///
     /// Fails on invalid options, transport errors and failed response checks.
     pub fn http(&self, method: &str, path: &str, opts: Value) -> Result<Value> {
+        ensure_running()?;
         let opts = if opts.is_null() {
             Value::Object(serde_json::Map::default())
         } else {
@@ -156,6 +203,7 @@ impl SyncCtx {
     /// Fails on an unknown contract or operation, invalid options, transport
     /// errors and responses that break the contract.
     pub fn call(&self, contract: &str, op: &str, opts: Value) -> Result<Value> {
+        ensure_running()?;
         let opts = if opts.is_null() {
             Value::Object(serde_json::Map::default())
         } else {
@@ -169,6 +217,10 @@ impl SyncCtx {
 }
 
 /// Wraps a blocking callback into an async [`CtxFn`] that runs on the blocking pool.
+///
+/// A blocking thread cannot be aborted. When the runner gives up on the
+/// callback (timeout), requests it makes from then on fail (and a Rhai script
+/// is terminated), so it ends instead of going on behind the cleanups.
 pub fn blocking_fn<T, F>(f: F) -> CtxFn<T>
 where
     T: Send + 'static,
@@ -179,7 +231,9 @@ where
         let f = f.clone();
         Box::pin(async move {
             let sync = SyncCtx::new(cx);
-            tokio::task::spawn_blocking(move || f(sync)).await?
+            let stop = Arc::new(AtomicBool::new(false));
+            let _stop_on_drop = CancelOnDrop(stop.clone());
+            tokio::task::spawn_blocking(move || with_cancel(stop, || f(sync))).await?
         })
     })
 }

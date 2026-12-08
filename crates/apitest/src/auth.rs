@@ -494,7 +494,7 @@ fn cache() -> &'static Mutex<HashMap<String, Slot>> {
 }
 
 /// First 8 bytes of SHA-256 as 16 hex digits: keeps secrets out of cache keys.
-fn digest(s: &str) -> String {
+pub(crate) fn digest(s: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(s.as_bytes())
         .iter()
@@ -507,7 +507,9 @@ fn digest(s: &str) -> String {
 }
 
 /// The header an [`Auth`] produces for a request. Dynamic credentials are cached;
-/// `refresh` forces a new login / token.
+/// `stale` is a header value the service just answered `401` to, which must not
+/// be handed out again: it forces a new login / token unless another request
+/// already got one.
 ///
 /// Every secret involved is registered with the run's
 /// [`Redactor`](crate::redact::Redactor) as soon as it is known: the variables
@@ -517,7 +519,7 @@ fn digest(s: &str) -> String {
 pub(crate) async fn resolve(
     cx: &Ctx,
     auth: &Auth,
-    refresh: bool,
+    stale: Option<&str>,
 ) -> Result<Option<(String, String)>> {
     let redactor = &cx.config().redactor;
     register_secret_variables(cx, auth);
@@ -526,7 +528,7 @@ pub(crate) async fn resolve(
         redactor.secret(f.template);
     }
 
-    let header = resolve_header(cx, &auth, refresh).await?;
+    let header = resolve_header(cx, &auth, stale).await?;
     if let Some((_, value)) = &header {
         redactor.header_value(value);
     }
@@ -546,7 +548,11 @@ fn register_secret_variables(cx: &Ctx, auth: &Auth) {
 }
 
 /// The header an interpolated [`Auth`] produces (see [`resolve`]).
-async fn resolve_header(cx: &Ctx, auth: &Auth, refresh: bool) -> Result<Option<(String, String)>> {
+async fn resolve_header(
+    cx: &Ctx,
+    auth: &Auth,
+    stale: Option<&str>,
+) -> Result<Option<(String, String)>> {
     match auth {
         Auth::None => Ok(None),
         Auth::Bearer { token } => Ok(Some(("Authorization".into(), format!("Bearer {token}")))),
@@ -556,10 +562,10 @@ async fn resolve_header(cx: &Ctx, auth: &Auth, refresh: bool) -> Result<Option<(
             service,
             username,
             password,
-        } => resolve_login(cx, service.as_deref(), username, password, refresh)
+        } => resolve_login(cx, service.as_deref(), username, password, stale)
             .await
             .map(Some),
-        Auth::ClientCredentials(c) => resolve_client_credentials(cx, c, refresh).await.map(Some),
+        Auth::ClientCredentials(c) => resolve_client_credentials(cx, c, stale).await.map(Some),
     }
 }
 
@@ -580,7 +586,7 @@ async fn resolve_login(
     service: Option<&str>,
     username: &str,
     password: &str,
-    refresh: bool,
+    stale: Option<&str>,
 ) -> Result<(String, String)> {
     let service = service.ok_or_else(|| {
         anyhow!("login as '{username}': no service (use Actor::on(service).login(..))")
@@ -597,40 +603,52 @@ async fn resolve_login(
         digest(&serde_json::to_string(&flow)?)
     );
 
-    cached(&key, refresh, || {
+    cached(&key, stale, || {
         login(cx, service, &flow, username, password)
     })
     .await
     .with_context(|| format!("login as '{username}' on '{service}' failed"))
 }
 
+/// Cache key of a client-credentials token: everything that decides which
+/// token the endpoint issues, with the secret hashed.
+fn client_credentials_key(c: &ClientCredentials) -> String {
+    format!(
+        "cc|{}|{}|{}|{}|{}|{}",
+        c.token_url,
+        c.client_id,
+        c.scope.as_deref().unwrap_or(""),
+        c.audience.as_deref().unwrap_or(""),
+        c.basic_auth,
+        digest(&c.client_secret)
+    )
+}
+
 /// A client-credentials header from the cache, or from a fresh token request.
 async fn resolve_client_credentials(
     cx: &Ctx,
     c: &ClientCredentials,
-    refresh: bool,
+    stale: Option<&str>,
 ) -> Result<(String, String)> {
-    let key = format!(
-        "cc|{}|{}|{}|{}",
-        c.token_url,
-        c.client_id,
-        c.scope.as_deref().unwrap_or(""),
-        digest(&c.client_secret)
-    );
-
-    cached(&key, refresh, || client_credentials(cx, c))
-        .await
-        .with_context(|| {
-            format!(
-                "client-credentials token for '{}' from {} failed",
-                c.client_id, c.token_url
-            )
-        })
+    cached(&client_credentials_key(c), stale, || {
+        client_credentials(cx, c)
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "client-credentials token for '{}' from {} failed",
+            c.client_id, c.token_url
+        )
+    })
 }
 
-/// The cached header for `key` while it is fresh (and `refresh` is false),
+/// The cached header for `key` while it is fresh and not the `stale` value,
 /// otherwise the header from `acquire`, which then replaces the cache entry.
-async fn cached<F, Fut>(key: &str, refresh: bool, acquire: F) -> Result<(String, String)>
+///
+/// Many requests may get a `401` for the same dead token at once. The first
+/// one acquires a new header; the others find a value other than their `stale`
+/// one in the cache and reuse it instead of logging in again.
+async fn cached<F, Fut>(key: &str, stale: Option<&str>, acquire: F) -> Result<(String, String)>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Cached>>,
@@ -644,9 +662,9 @@ where
 
     // Single-flight: concurrent requests for the same identity wait for one login.
     let mut guard = slot.lock().await;
-    if !refresh
-        && let Some(c) = guard.as_ref()
+    if let Some(c) = guard.as_ref()
         && c.expires.is_none_or(|e| Instant::now() < e)
+        && stale != Some(c.header.1.as_str())
     {
         return Ok(c.header.clone());
     }
@@ -840,6 +858,38 @@ mod tests {
             base64(b"Aladdin:open sesame"),
             "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
         );
+    }
+
+    #[tokio::test]
+    async fn a_stale_header_is_replaced_once_for_all_waiting_requests() {
+        let logins = std::sync::atomic::AtomicU32::new(0);
+        let login = || async {
+            let n = logins.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(Cached {
+                header: ("Authorization".into(), format!("Bearer t{n}")),
+                expires: None,
+            })
+        };
+        let key = "test|a_stale_header_is_replaced_once";
+
+        assert_eq!(cached(key, None, login).await.unwrap().1, "Bearer t1");
+        assert_eq!(cached(key, None, login).await.unwrap().1, "Bearer t1");
+        // Two requests got a 401 for t1: one login, both get t2.
+        for _ in 0..2 {
+            let fresh = cached(key, Some("Bearer t1"), login).await.unwrap();
+            assert_eq!(fresh.1, "Bearer t2");
+        }
+    }
+
+    #[test]
+    fn tokens_for_different_audiences_are_cached_apart() {
+        let reports = ClientCredentials::new("https://idp.test/token", "id", "secret-1");
+        let billing = reports.clone().audience("billing");
+        assert_ne!(
+            client_credentials_key(&reports),
+            client_credentials_key(&billing)
+        );
+        assert!(!client_credentials_key(&reports).contains("secret-1"));
     }
 
     #[test]

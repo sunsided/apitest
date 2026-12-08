@@ -40,7 +40,8 @@ struct Args {
     serial: bool,
     /// `resources = [..]` / `resource = ".."`: locks the test holds while running.
     resources: Vec<String>,
-    /// `tags = [..]`: labels for filtering.
+    /// `tags = [..]`: free-form labels, stored with the test. The runner does
+    /// not interpret them.
     tags: Vec<String>,
     /// `timeout_ms = N`: per-test timeout in milliseconds.
     timeout_ms: Option<u64>,
