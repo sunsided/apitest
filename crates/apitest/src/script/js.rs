@@ -81,8 +81,8 @@ globalThis.suite = function (name) {
   return api;
 };
 function __resp(r) {
-  r.expect = function (status) {
-    if (r.status !== status) throw new Error(`expected status ${status}, got ${r.status}: ${String(r.text).slice(0, 300)}`);
+  r.expect = function (status, message) {
+    if (r.status !== status) throw new Error(`${message == null ? "" : message + ": "}expected status ${status}, got ${r.status}: ${String(r.text).slice(0, 300)}`);
     return r;
   };
   return r;

@@ -36,6 +36,7 @@ API testing and load testing in Rust, with:
   - [Rhai suite](#rhai-suite)
   - [JavaScript suite](#javascript-suite)
   - [Python suite](#python-suite)
+  - [Assertion messages](#assertion-messages)
   - [Per-test setup and teardown](#per-test-setup-and-teardown)
 - [Gherkin (Cucumber)](#gherkin-cucumber)
 - [Contract pinning](#contract-pinning)
@@ -575,6 +576,19 @@ def create_invoice(cx):
 
 report = s.run("http://127.0.0.1:8080")
 ```
+
+### Assertion messages
+
+A failed status check reads `expected status 401, got 200: <body>`. Every frontend can put the intent in front of it:
+
+| | Status | Equality |
+|---|---|---|
+| Rust | `resp.expect(401).context("unconfirmed sign-in must be refused")?` | `ensure!(a == b, "ids differ")` |
+| Rhai | `resp.expect(401, "unconfirmed sign-in must be refused")` | `assert_eq(a, b, "ids differ")` |
+| JavaScript | `resp.expect(401, "unconfirmed sign-in must be refused")` | `assertEq(a, b, "ids differ")` |
+| Python | `resp.expect(401, "unconfirmed sign-in must be refused")` | `assert a == b, "ids differ"` |
+
+The failure then reads `unconfirmed sign-in must be refused: expected status 401, got 200: <body>`.
 
 ### Per-test setup and teardown
 

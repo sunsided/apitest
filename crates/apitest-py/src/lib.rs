@@ -143,13 +143,16 @@ impl PyResponse {
 
     /// Raises unless the status matches; returns the response for chaining.
     ///
-    /// The `AssertionError` message includes the first 300 characters of the body.
-    fn expect(slf: Py<Self>, status: u16) -> PyResult<Py<Self>> {
+    /// The `AssertionError` message includes the first 300 characters of the
+    /// body, led by `message` if one is given.
+    #[pyo3(signature = (status, message=None))]
+    fn expect(slf: Py<Self>, status: u16, message: Option<&str>) -> PyResult<Py<Self>> {
         let me = slf.get();
         if me.status() != status {
             let text: String = me.text().chars().take(300).collect();
+            let prefix = message.map(|m| format!("{m}: ")).unwrap_or_default();
             return Err(PyAssertionError::new_err(format!(
-                "expected status {status}, got {}: {text}",
+                "{prefix}expected status {status}, got {}: {text}",
                 me.status()
             )));
         }

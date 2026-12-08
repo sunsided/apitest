@@ -280,25 +280,51 @@ fn register_ctx_request_api(engine: &mut Engine) {
         });
 }
 
-/// Registers `response.expect(status)`, `assert`, `assert_eq` and `fail`.
+/// `response.expect(status)`: the response if its status matches, else an
+/// error with the start of the body, led by `message` if there is one.
+fn expect_status(r: &Map, status: i64, message: Option<&str>) -> RResult<Map> {
+    let got = r.get("status").and_then(|s| s.as_int().ok()).unwrap_or(-1);
+    if got == status {
+        return Ok(r.clone());
+    }
+
+    let text = r
+        .get("text")
+        .map(std::string::ToString::to_string)
+        .unwrap_or_default();
+    let prefix = message.map(|m| format!("{m}: ")).unwrap_or_default();
+    Err(format!(
+        "{prefix}expected status {status}, got {got}: {}",
+        truncate(&text, 300)
+    )
+    .into())
+}
+
+/// `assert_eq(a, b)`: fails unless both are the same JSON value, with
+/// `message` in place of the default lead.
+fn assert_same(a: &Dynamic, b: &Dynamic, message: Option<&str>) -> RResult<()> {
+    let (x, y) = (from_dyn(a)?, from_dyn(b)?);
+    if x == y {
+        Ok(())
+    } else {
+        let lead = message.unwrap_or("assert_eq failed");
+        Err(format!("{lead}: {x} != {y}").into())
+    }
+}
+
+/// Registers `response.expect(status)`, `assert`, `assert_eq` (each with an
+/// optional trailing message) and `fail`.
 fn register_assertion_api(engine: &mut Engine) {
     engine
         .register_fn("expect", |r: &mut Map, status: i64| -> RResult<Map> {
-            let got = r.get("status").and_then(|s| s.as_int().ok()).unwrap_or(-1);
-            if got != status {
-                let text = r
-                    .get("text")
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_default();
-                return Err(format!(
-                    "expected status {status}, got {got}: {}",
-                    truncate(&text, 300)
-                )
-                .into());
-            }
-
-            Ok(r.clone())
+            expect_status(r, status, None)
         })
+        .register_fn(
+            "expect",
+            |r: &mut Map, status: i64, message: &str| -> RResult<Map> {
+                expect_status(r, status, Some(message))
+            },
+        )
         .register_fn("assert", |c: bool| -> RResult<()> {
             if c {
                 Ok(())
@@ -314,13 +340,14 @@ fn register_assertion_api(engine: &mut Engine) {
             }
         })
         .register_fn("assert_eq", |a: Dynamic, b: Dynamic| -> RResult<()> {
-            let (x, y) = (from_dyn(&a)?, from_dyn(&b)?);
-            if x == y {
-                Ok(())
-            } else {
-                Err(format!("assert_eq failed: {x} != {y}").into())
-            }
+            assert_same(&a, &b, None)
         })
+        .register_fn(
+            "assert_eq",
+            |a: Dynamic, b: Dynamic, message: &str| -> RResult<()> {
+                assert_same(&a, &b, Some(message))
+            },
+        )
         .register_fn("fail", |msg: &str| -> RResult<()> {
             Err(msg.to_string().into())
         });
