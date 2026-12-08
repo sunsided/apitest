@@ -197,6 +197,12 @@ struct RunArgs {
     keep: bool,
 }
 
+/// `--vus` when it is not given.
+const DEFAULT_VUS: usize = 10;
+
+/// `--duration` when it is not given.
+const DEFAULT_DURATION: &str = "10s";
+
 /// Arguments of `apitest load`.
 #[derive(Args)]
 struct LoadArgs {
@@ -211,11 +217,13 @@ struct LoadArgs {
     /// Test to use as the scenario.
     #[arg(long, short = 't')]
     test: String,
-    /// Virtual users for constant-VU and iteration runs [default: 10].
-    #[arg(long)]
+    /// Virtual users for constant-VU and iteration runs.
+    // No clap default, so that a given flag can be told from a defaulted one
+    // (see `ignored_flags`); the help names the fallback of `executor`.
+    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
     vus: Option<usize>,
-    /// Constant-VU duration, e.g. 30s [default: 10s].
-    #[arg(long)]
+    /// Constant-VU duration, e.g. 30s.
+    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
     duration: Option<String>,
     /// Shared iteration budget instead of a duration.
     #[arg(long)]
@@ -634,12 +642,12 @@ fn executor(args: &LoadArgs) -> Result<Executor> {
             "--iterations"
         };
         eprintln!(
-            "warning: {} ignored: {by} sets the load profile",
+            "warning: {by} sets the load profile; ignoring {}",
             ignored.join(" and ")
         );
     }
 
-    let vus = args.vus.unwrap_or(10);
+    let vus = args.vus.unwrap_or(DEFAULT_VUS);
     if let Some(st) = &args.stages {
         return Ok(Executor::RampingVus {
             stages: parse_stages(st)?,
@@ -652,7 +660,7 @@ fn executor(args: &LoadArgs) -> Result<Executor> {
 
     Ok(Executor::ConstantVus {
         vus,
-        duration: parse_duration(args.duration.as_deref().unwrap_or("10s"))?,
+        duration: parse_duration(args.duration.as_deref().unwrap_or(DEFAULT_DURATION))?,
     })
 }
 
