@@ -741,6 +741,55 @@ async fn js_load_with_one_runtime_per_vu_and_vu_scoped_login() {
     assert_eq!(stats(&srv).await, json!({ "tokens": 0, "invoices": 0 }));
 }
 
+/// `expect` and the equality assertion take a message that leads the failure,
+/// in Rhai and in JavaScript alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_assertions_take_a_message() {
+    let srv = server(demo::Variant::V1_0).await;
+    let js = r#"
+        const s = suite("js");
+        s.test("status", (cx) => { cx.http("GET", "/_stats").expect(401, "must be refused"); });
+        s.test("equality", () => { assertEq(1, 2, "ids differ"); });
+        s.test("no message", (cx) => { cx.http("GET", "/_stats").expect(401); });
+    "#;
+    let rhai = r#"
+        let s = suite("rhai");
+        s.test("status", |cx| { cx.http("GET", "/_stats").expect(401, "must be refused"); });
+        s.test("equality", |cx| { assert_eq(1, 2, "ids differ"); });
+        s.test("no message", |cx| { cx.http("GET", "/_stats").expect(401); });
+        s
+    "#;
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(js, here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(rhai, here).unwrap());
+
+    for s in &suites {
+        let report = run_suite(s, &cfg(&srv)).await;
+        let message = |i: usize| match &report.tests[i].outcome {
+            Outcome::Failed { message, .. } => message.clone(),
+            other => panic!("{}: {other:?}", s.name),
+        };
+        assert!(
+            message(0).contains("must be refused: expected status 401, got 200"),
+            "{}: {}",
+            s.name,
+            message(0)
+        );
+        assert!(
+            message(1).contains("ids differ: 1 !"),
+            "{}: {}",
+            s.name,
+            message(1)
+        );
+        assert!(
+            message(2).contains("expected status 401, got 200") && !message(2).contains("refused"),
+            "{}: {}",
+            s.name,
+            message(2)
+        );
+    }
+}
+
 /// A script that loops past its timeout is stopped: the test fails as timed
 /// out and the next one still gets the (single) JS worker.
 #[tokio::test(flavor = "multi_thread")]

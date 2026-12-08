@@ -33,7 +33,10 @@ use apitest::suite::Suite;
     name = "apitest",
     version,
     about = "API tests, load tests and contract pinning",
-    long_about = None
+    long_about = None,
+    // The last occurrence of a single-value flag wins, so a wrapper can set
+    // defaults and its caller override them. Repeatable flags still collect.
+    args_override_self = true
 )]
 struct Cli {
     /// The subcommand to run.
@@ -195,6 +198,12 @@ struct RunArgs {
     keep: bool,
 }
 
+/// `--vus` when it is not given.
+const DEFAULT_VUS: usize = 10;
+
+/// `--duration` when it is not given.
+const DEFAULT_DURATION: &str = "10s";
+
 /// Arguments of `apitest load`.
 #[derive(Args)]
 struct LoadArgs {
@@ -210,11 +219,13 @@ struct LoadArgs {
     #[arg(long, short = 't')]
     test: String,
     /// Virtual users for constant-VU and iteration runs.
-    #[arg(long, default_value_t = 10)]
-    vus: usize,
+    // No clap default, so that a given flag can be told from a defaulted one
+    // (see `ignored_flags`); the help names the fallback of `executor`.
+    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
+    vus: Option<usize>,
     /// Constant-VU duration, e.g. 30s.
-    #[arg(long, default_value = "10s")]
-    duration: String,
+    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
+    duration: Option<String>,
     /// Shared iteration budget instead of a duration.
     #[arg(long)]
     iterations: Option<u64>,
@@ -621,8 +632,23 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
 }
 
 /// Chooses the executor: `--stages` wins over `--iterations`, which wins over
-/// a constant-VU `--duration`.
+/// a constant-VU `--duration`. Flags the chosen executor does not read are
+/// named on stderr (see [`ignored_flags`]).
 fn executor(args: &LoadArgs) -> Result<Executor> {
+    let ignored = ignored_flags(args);
+    if !ignored.is_empty() {
+        let by = if args.stages.is_some() {
+            "--stages"
+        } else {
+            "--iterations"
+        };
+        eprintln!(
+            "warning: {by} sets the load profile; ignoring {}",
+            ignored.join(" and ")
+        );
+    }
+
+    let vus = args.vus.unwrap_or(DEFAULT_VUS);
     if let Some(st) = &args.stages {
         return Ok(Executor::RampingVus {
             stages: parse_stages(st)?,
@@ -630,16 +656,34 @@ fn executor(args: &LoadArgs) -> Result<Executor> {
     }
 
     if let Some(n) = args.iterations {
-        return Ok(Executor::Iterations {
-            vus: args.vus,
-            iterations: n,
-        });
+        return Ok(Executor::Iterations { vus, iterations: n });
     }
 
     Ok(Executor::ConstantVus {
-        vus: args.vus,
-        duration: parse_duration(&args.duration)?,
+        vus,
+        duration: parse_duration(args.duration.as_deref().unwrap_or(DEFAULT_DURATION))?,
     })
+}
+
+/// The executor flags that were given but have no effect: next to `--stages`
+/// all the others, next to `--iterations` the `--duration`.
+fn ignored_flags(args: &LoadArgs) -> Vec<&'static str> {
+    let given = [
+        ("--vus", args.vus.is_some() && args.stages.is_some()),
+        (
+            "--iterations",
+            args.iterations.is_some() && args.stages.is_some(),
+        ),
+        (
+            "--duration",
+            args.duration.is_some() && (args.stages.is_some() || args.iterations.is_some()),
+        ),
+    ];
+
+    given
+        .into_iter()
+        .filter_map(|(flag, ignored)| ignored.then_some(flag))
+        .collect()
 }
 
 /// Parses `--stages` such as `10s:20,30s:20,10s:0` (`duration:target VUs`).
@@ -758,5 +802,80 @@ mod tests {
     fn flags_of_every_subcommand_are_consistent() {
         // Catches clashing flag and group names, which clap only reports at runtime.
         super::Cli::command().debug_assert();
+    }
+
+    /// The `load` arguments of a command line.
+    fn load_args(args: &[&str]) -> super::LoadArgs {
+        use clap::Parser as _;
+
+        let line = ["apitest", "load", "s.js", "-t", "t"].iter().chain(args);
+        match super::Cli::try_parse_from(line).map(|cli| cli.cmd) {
+            Ok(super::Cmd::Load(args)) => args,
+            Ok(_) => panic!("not a load command"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn the_last_single_value_flag_wins_and_repeatable_flags_collect() {
+        // A wrapper's defaults first, the caller's overrides after them.
+        let args = load_args(&[
+            "--duration",
+            "30s",
+            "--vus",
+            "5",
+            "--threshold",
+            "http.p95 < 1s",
+            "--duration",
+            "2m",
+            "--vus",
+            "50",
+            "--threshold",
+            "iterations.error_rate < 1%",
+            "-t",
+            "other",
+        ]);
+
+        assert_eq!(args.duration.as_deref(), Some("2m"));
+        assert_eq!(args.vus, Some(50));
+        assert_eq!(args.test, "other");
+        assert_eq!(
+            args.thresholds,
+            ["http.p95 < 1s", "iterations.error_rate < 1%"]
+        );
+    }
+
+    #[test]
+    fn executor_flags_without_effect_are_named() {
+        assert_eq!(super::ignored_flags(&load_args(&[])), [""; 0]);
+        assert_eq!(
+            super::ignored_flags(&load_args(&["--vus", "5", "--duration", "1m"])),
+            [""; 0]
+        );
+        // Iterations run on the VUs, but not for a duration.
+        assert_eq!(
+            super::ignored_flags(&load_args(&[
+                "--vus",
+                "5",
+                "--iterations",
+                "9",
+                "--duration",
+                "1m"
+            ])),
+            ["--duration"]
+        );
+        assert_eq!(
+            super::ignored_flags(&load_args(&[
+                "--stages",
+                "1s:2",
+                "--vus",
+                "5",
+                "--iterations",
+                "9",
+                "--duration",
+                "1m"
+            ])),
+            ["--vus", "--iterations", "--duration"]
+        );
     }
 }
