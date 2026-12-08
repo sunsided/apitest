@@ -261,23 +261,26 @@ impl RunConfig {
 ///
 /// # Errors
 ///
-/// Fails if the HTTP client cannot be built or the trace parent is malformed.
-pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>> {
-    // The User-Agent is set per request (it is overridable at several levels).
-    let http = reqwest::Client::builder()
-        .build()
-        .context("building HTTP client")?;
-
-    make_shared_with(suite, cfg, http)
-}
-
-/// [`make_shared`] with a ready-made HTTP client.
+/// Redirects are followed only within the origin (scheme, host and port) of
+/// the request, at most 10 times. A redirect to another origin is returned as
+/// the response instead: following it would send an actor's API-key or
+/// configured headers, which the HTTP client only strips for `Authorization`
+/// and cookies, to that host. That includes an `http` to `https` upgrade of
+/// the same host; configure the `https` URL instead. [`crate::dsl::visit`]
+/// follows links across origins.
 ///
 /// # Errors
 ///
-/// Fails if a variable the configured actors use does not resolve (see
-/// [`RunConfig::check_variables`]) or the trace parent is malformed.
-fn make_shared_with(suite: &Suite, cfg: &RunConfig, http: reqwest::Client) -> Result<Arc<Shared>> {
+/// Fails if the HTTP client cannot be built, a variable the configured actors
+/// use does not resolve (see [`RunConfig::check_variables`]) or the trace
+/// parent is malformed.
+pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>> {
+    // The User-Agent is set per request (it is overridable at several levels).
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
+        .build()
+        .context("building HTTP client")?;
+
     cfg.redactor.activate();
     cfg.check_variables()?;
     let mut config = cfg.clone();
@@ -309,32 +312,20 @@ impl Ctx {
     /// through it still get the run's User-Agent, tracing, services, vars and
     /// named actors from `cfg`.
     ///
-    /// Redirects are followed only within the origin (scheme, host and port) of
-    /// the request, at most 10 times. A redirect to another origin is returned as
-    /// the response instead: following it would send an actor's API-key or
-    /// configured headers, which the HTTP client only strips for `Authorization`
-    /// and cookies, to that host. That includes an `http` to `https` upgrade of
-    /// the same host; configure the `https` URL instead.
+    /// Like in a suite, redirects are followed only within the origin (scheme,
+    /// host and port) of the request, at most 10 times; a redirect to another
+    /// origin is returned as the response.
     ///
     /// # Errors
     ///
     /// Fails if the HTTP client cannot be built or the configured trace parent is
     /// malformed.
     pub fn standalone(cfg: &RunConfig) -> Result<Ctx> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(same_origin_redirect))
-            .build()
-            .context("building HTTP client")?;
-
-        Ok(Ctx::root(make_shared_with(
-            &Suite::new("standalone"),
-            cfg,
-            http,
-        )?))
+        Ok(Ctx::root(make_shared(&Suite::new("standalone"), cfg)?))
     }
 }
 
-/// Redirect policy of [`Ctx::standalone`]; the decision is [`redirect_decision`].
+/// Redirect policy of every run's HTTP client; the decision is [`redirect_decision`].
 fn same_origin_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
     match redirect_decision(attempt.previous(), attempt.url()) {
         Ok(true) => attempt.follow(),

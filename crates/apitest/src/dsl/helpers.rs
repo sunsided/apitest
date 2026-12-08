@@ -212,14 +212,42 @@ macro_rules! eventually {
     };
 }
 
+/// Where a redirect response points, as an absolute URL. `None` for any other
+/// response, and for a `Location` that is missing or not a URL.
+fn redirect_target(resp: &Response) -> Option<String> {
+    if !matches!(resp.status, 301..=303 | 307 | 308) {
+        return None;
+    }
+
+    let from = reqwest::Url::parse(&resp.request.url).ok()?;
+    let to = from.join(resp.header("location")?).ok()?;
+    Some(to.to_string())
+}
+
 /// `GET` an absolute URL, e.g. a link from an e-mail, following redirects.
+///
+/// Unlike other requests this also follows redirects to another origin (a mail
+/// link that sends the browser on to the app), at most 10 of them. Those hops
+/// go out without the scope's credentials (`cx.bearer(..)`, `cx.auth(..)`);
+/// default headers of the scope are still sent.
 ///
 /// # Errors
 ///
 /// Fails outside a running context, when the request cannot be sent, or when the
 /// response status is 4xx/5xx (the error shows the first 300 characters of the body).
 pub async fn visit(url: &str) -> Result<Response> {
-    let resp = Actor::anywhere().get(url).await?;
+    let mut resp = Actor::anywhere().get(url).await?;
+    for _ in 0..10 {
+        let Some(next) = redirect_target(&resp) else {
+            break;
+        };
+
+        resp = Actor::anywhere()
+            .get(&next)
+            .auth(crate::auth::Auth::None)
+            .await?;
+    }
+
     if resp.status >= 400 {
         bail!(
             "visiting {url} returned {}: {}",
