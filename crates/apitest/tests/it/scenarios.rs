@@ -672,6 +672,7 @@ async fn redirects_to_another_host_carry_no_credentials() {
             axum::Json(json!({
                 "key": h.contains_key("x-api-key"),
                 "auth": h.contains_key("authorization"),
+                "scope": h.contains_key("x-scope-key"),
             }))
         }),
     ))
@@ -698,10 +699,11 @@ async fn redirects_to_another_host_carry_no_credentials() {
                 .expect(302)?;
 
             cx.bearer("scope-token");
+            cx.default_header("X-Scope-Key", "k-654321");
             visit(&go)
                 .await?
                 .expect(200)?
-                .expect_json(&json!({ "key": false, "auth": false }))?;
+                .expect_json(&json!({ "key": false, "auth": false, "scope": false }))?;
             Ok(())
         }
     });
