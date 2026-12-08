@@ -103,8 +103,9 @@ pub(crate) struct Frame {
     trace: Mutex<Option<crate::trace::TraceContext>>,
     /// Scope-wide credentials set with [`Ctx::auth`].
     auth: Mutex<Option<crate::auth::Auth>>,
-    /// What the requests of a test used of their contracts, held back until
-    /// the test passed (see [`Ctx::record_usage`]); only filled on test frames.
+    /// What requests used of their contracts, held back until the test or
+    /// the suite they belong to succeeded (see [`Ctx::record_usage`]); only
+    /// filled on test and suite frames.
     usage: Mutex<Vec<(Arc<Contract>, OpUsage)>>,
     /// Load-test metrics sink, inherited by child frames.
     #[cfg(feature = "load")]
@@ -514,14 +515,18 @@ impl Ctx {
         }
     }
 
-    /// Records what a request used of contract `c`. Inside a test it is held
-    /// back until [`Ctx::commit_usage`]: the calls of a failed test show what
-    /// went wrong, not what the suite depends on, and must not reach the
-    /// lockfile. Outside a test (fixtures, hooks) it counts at once.
+    /// Records what a request used of contract `c`. It is held back until
+    /// [`Ctx::commit_usage`]: what a failed test or a failed suite fixture
+    /// called shows what went wrong, not what the suite depends on, and must
+    /// not reach the lockfile.
+    ///
+    /// A request inside a test waits on the test's frame. Any other request
+    /// of a suite (fixtures, hooks, and cleanups on the suite or VU scope)
+    /// waits on the suite's frame. Outside a suite it counts at once.
     pub(crate) fn record_usage(&self, c: &Arc<Contract>, used: OpUsage) {
         let mut frame = Some(&self.frame);
         while let Some(f) = frame {
-            if f.scope == Scope::Test {
+            if matches!(f.scope, Scope::Test | Scope::Suite) {
                 f.usage.lock().unwrap().push((c.clone(), used));
                 return;
             }
@@ -533,7 +538,8 @@ impl Ctx {
     }
 
     /// Hands the usage held back on this context's own frame to its
-    /// contracts. Called for a test that passed.
+    /// contracts. Called for a test that passed, and for a suite whose setup
+    /// and teardown succeeded.
     pub(crate) fn commit_usage(&self) {
         for (c, used) in std::mem::take(&mut *self.frame.usage.lock().unwrap()) {
             c.record(used);

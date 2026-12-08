@@ -453,7 +453,43 @@ async fn lockfile_ignores_the_calls_of_failed_tests() {
     let parsed = Lockfile::load(&lock).unwrap().unwrap();
     let used = &parsed.contract["billing"].used;
     assert!(used.iter().any(|u| u.op == "createInvoice"));
+    // The suite fixture logged in and its teardown logged out.
+    assert!(used.iter().any(|u| u.op == "issueToken"));
     assert!(used.iter().all(|u| u.op != "payInvoice"), "{used:?}");
+
+    // Neither does what a failed suite fixture called, nor a cleanup on the
+    // suite's scope that failed.
+    let _ = std::fs::remove_file(&lock);
+    let pay = |cx: Ctx| async move {
+        cx.call("billing", "payInvoice")?
+            .path("id", 999_999)
+            .send()
+            .await?
+            .expect(200)?;
+        Ok(())
+    };
+    let pinned = || Contract::pinned("billing", rust_suite::specs_dir().join("billing-1.0.yaml"));
+    let broken_fixture = Suite::new("fixture")
+        .contract(pinned().unwrap())
+        .fixture("paid", Scope::Suite, pay)
+        .test("never runs", |_cx| async { Ok(()) });
+    let broken_cleanup = Suite::new("cleanup")
+        .contract(pinned().unwrap())
+        .fixture("unpaid", Scope::Suite, move |cx| async move {
+            cx.defer("pay", pay);
+            Ok(())
+        })
+        .test("runs", |_cx| async { Ok(()) });
+    for suite in [broken_fixture, broken_cleanup] {
+        let report = run_suite(&suite, &cfg(&srv).lockfile(&lock).update_lock(true)).await;
+        assert!(!report.passed(), "{}", report.render());
+        let used = Lockfile::load(&lock)
+            .unwrap()
+            .map(|l| l.contract["billing"].used.clone())
+            .unwrap_or_default();
+        assert!(used.iter().all(|u| u.op != "payInvoice"), "{used:?}");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

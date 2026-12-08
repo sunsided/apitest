@@ -568,6 +568,12 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         .extend(run_hooks(&suite, &scx, HookKind::AfterAll).await);
     report.teardown_errors.extend(scx.unwind().await);
 
+    // What fixtures, hooks and suite-level cleanups called counts only if
+    // none of them failed; a failed test does not take that away.
+    if report.setup_error.is_none() && report.teardown_errors.is_empty() {
+        scx.commit_usage();
+    }
+
     if cfg.update_lock
         && let Some(path) = &cfg.lockfile
         && let Err(e) = update_lockfile(path, &suite.contracts)
