@@ -222,17 +222,18 @@ impl SuiteReport {
     /// Plain-text summary, for logs, panics and anything that isn't a terminal.
     #[must_use]
     pub fn render(&self) -> String {
-        self.render_with(&|message, _chain| message.to_string())
+        self.render_with(false, &|message, _chain| message.to_string())
     }
 
     /// Summary for a terminal: like [`render`](Self::render), but failures are
     /// miette diagnostics with their cause chains.
     ///
-    /// `color` adds ANSI colours; see [`crate::diagnostic::use_color`].
+    /// `color` adds ANSI colours, to the diagnostics and to the pass, fail and
+    /// skip marks; see [`crate::diagnostic::use_color`].
     #[cfg(feature = "diagnostics")]
     #[must_use]
     pub fn render_terminal(&self, color: bool) -> String {
-        self.render_with(&|message, chain| {
+        self.render_with(color, &|message, chain| {
             // A chain that disagrees with the message would show different text
             // than render() and JUnit, so fall back to the message alone.
             let chain = if chain.join(": ") == message {
@@ -249,42 +250,79 @@ impl SuiteReport {
     /// The summary behind [`render`](Self::render) and `render_terminal`.
     ///
     /// `error(message, chain)` formats one failure; its lines get indented here.
-    fn render_with(&self, error: &dyn Fn(&str, &[String]) -> String) -> String {
+    /// `color` colours the status marks and verdicts.
+    fn render_with(&self, color: bool, error: &dyn Fn(&str, &[String]) -> String) -> String {
+        let bad = paint(color, Tone::Bad, "✗");
         let mut s = String::new();
         let _ = writeln!(s, "suite {}", self.suite);
         for d in &self.drift {
-            render_drift(&mut s, d);
+            render_drift(&mut s, d, color);
         }
 
         if let Some(e) = &self.setup_error {
-            render_setup_error(&mut s, e, &error(e, &self.setup_chain));
+            let rendered = error(e, &self.setup_chain);
+            // Plain text stays on the status line; a diagnostic goes indented below it.
+            if rendered == *e {
+                let _ = writeln!(s, "  {bad} setup failed: {e}");
+            } else {
+                let _ = writeln!(s, "  {bad} setup failed\n{}", indent(&rendered, "      "));
+            }
         }
 
         for t in &self.tests {
-            render_test(&mut s, t, error);
+            render_test(&mut s, t, color, error);
         }
 
         for e in &self.teardown_errors {
-            let _ = writeln!(s, "  ✗ teardown: {e}");
+            let _ = writeln!(s, "  {bad} teardown: {e}");
         }
 
         let (p, f, sk) = self.counts();
+        let verdict = if self.passed() {
+            paint(color, Tone::Good, "PASSED")
+        } else {
+            paint(color, Tone::Bad, "FAILED")
+        };
         let _ = writeln!(
             s,
-            "  {} — {p} passed, {f} failed, {sk} skipped in {:.0} ms",
-            if self.passed() { "PASSED" } else { "FAILED" },
+            "  {verdict} — {p} passed, {f} failed, {sk} skipped in {:.0} ms",
             self.duration_ms
         );
         s
     }
 }
 
-/// Appends a contract's drift verdict and all its findings to `s`.
-fn render_drift(s: &mut String, d: &DriftReport) {
-    let verdict = if d.is_breaking() {
-        "BREAKING"
+/// What a status mark says, which decides its colour.
+#[derive(Clone, Copy)]
+enum Tone {
+    /// Passed or compatible: green.
+    Good,
+    /// Failed or breaking: red.
+    Bad,
+    /// Skipped or a warning: yellow.
+    Note,
+}
+
+/// `text` in the ANSI colour of `tone` if `color` is set, otherwise as it is.
+fn paint(color: bool, tone: Tone, text: &str) -> String {
+    let code = match tone {
+        Tone::Good => 32,
+        Tone::Bad => 31,
+        Tone::Note => 33,
+    };
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
-        "compatible"
+        text.to_string()
+    }
+}
+
+/// Appends a contract's drift verdict and all its findings to `s`.
+fn render_drift(s: &mut String, d: &DriftReport, color: bool) {
+    let verdict = if d.is_breaking() {
+        paint(color, Tone::Bad, "BREAKING")
+    } else {
+        paint(color, Tone::Good, "compatible")
     };
     let _ = writeln!(
         s,
@@ -293,9 +331,9 @@ fn render_drift(s: &mut String, d: &DriftReport) {
     );
     for f in &d.findings {
         let tag = match f.severity {
-            Severity::Breaking => "✗ breaking",
-            Severity::Warning => "! warning ",
-            Severity::Info => "· info    ",
+            Severity::Breaking => paint(color, Tone::Bad, "✗ breaking"),
+            Severity::Warning => paint(color, Tone::Note, "! warning "),
+            Severity::Info => "· info    ".to_string(),
         };
         let _ = writeln!(
             s,
@@ -305,32 +343,31 @@ fn render_drift(s: &mut String, d: &DriftReport) {
     }
 }
 
-/// Appends the suite setup failure `e`, shown as `rendered`.
-///
-/// Plain text stays on the status line; a diagnostic goes indented below it.
-fn render_setup_error(s: &mut String, e: &str, rendered: &str) {
-    if rendered == e {
-        let _ = writeln!(s, "  ✗ setup failed: {e}");
-    } else {
-        let _ = writeln!(s, "  ✗ setup failed\n{}", indent(rendered, "      "));
-    }
-}
-
 /// Appends a test's status line, and for failures its steps, error and cleanup errors.
 ///
 /// `error(message, chain)` formats the failure, as in [`SuiteReport::render_with`].
-fn render_test(s: &mut String, t: &TestReport, error: &dyn Fn(&str, &[String]) -> String) {
+fn render_test(
+    s: &mut String,
+    t: &TestReport,
+    color: bool,
+    error: &dyn Fn(&str, &[String]) -> String,
+) {
+    let (good, bad) = (paint(color, Tone::Good, "✓"), paint(color, Tone::Bad, "✗"));
     let (mark, inline, failure) = match &t.outcome {
-        Outcome::Passed if t.teardown_errors.is_empty() => ("✓", String::new(), None),
-        Outcome::Passed => ("✗", " (cleanup failed)".into(), None),
-        Outcome::Failed { message, chain } => ("✗", String::new(), Some((message, chain))),
-        Outcome::Skipped { reason } => ("-", format!(" (skipped: {reason})"), None),
+        Outcome::Passed if t.teardown_errors.is_empty() => (good.clone(), String::new(), None),
+        Outcome::Passed => (bad.clone(), " (cleanup failed)".into(), None),
+        Outcome::Failed { message, chain } => (bad.clone(), String::new(), Some((message, chain))),
+        Outcome::Skipped { reason } => (
+            paint(color, Tone::Note, "-"),
+            format!(" (skipped: {reason})"),
+            None,
+        ),
     };
     let _ = writeln!(s, "  {mark} {} [{:.0} ms]{inline}", t.name, t.duration_ms);
     // For failures, the steps tell the story before the error.
     if !t.passed() {
         for st in &t.steps {
-            let m = if st.error.is_none() { "✓" } else { "✗" };
+            let m = if st.error.is_none() { &good } else { &bad };
             let _ = writeln!(s, "      {m} {} [{:.0} ms]", st.name, st.duration_ms);
         }
     }

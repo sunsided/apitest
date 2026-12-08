@@ -118,3 +118,30 @@ fn tags_that_select_nothing_are_reported() {
         stderr(&scripts)
     );
 }
+
+/// `--color always` colours output that is not a terminal, and `--color never`
+/// wins over `CLICOLOR_FORCE`.
+#[test]
+fn color_flag_overrides_the_environment() {
+    let project = project("color");
+    let stdout = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+
+    let always = apitest_run(
+        &project.0,
+        &["--var", "KEY=k-12345678", "--color", "always"],
+    );
+    assert!(
+        stdout(&always).contains("\x1b[32m✓\x1b[0m"),
+        "{}",
+        stdout(&always)
+    );
+
+    let never = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&project.0)
+        .args(["run", "--var", "KEY=k-12345678", "--color", "never"])
+        .env("CLICOLOR_FORCE", "1")
+        .output()
+        .unwrap();
+    assert!(!stdout(&never).contains('\x1b'), "{}", stdout(&never));
+    assert!(stdout(&never).contains("✓"), "{}", stdout(&never));
+}

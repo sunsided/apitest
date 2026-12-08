@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, ColorChoice, Parser, Subcommand};
 
 use apitest::config::ProjectConfig;
 use apitest::contract::{Contract, DriftReport, Spec};
@@ -38,6 +38,19 @@ struct Cli {
     /// The subcommand to run.
     #[command(subcommand)]
     cmd: Cmd,
+    /// Colour in test results and errors: `auto` colours a terminal and
+    /// follows `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE`.
+    #[arg(long, global = true, value_name = "WHEN", default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
+}
+
+/// Whether output to `stream` is coloured under `choice`.
+fn use_color(choice: ColorChoice, stream: &impl std::io::IsTerminal) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => diagnostic::use_color(stream),
+    }
 }
 
 /// Options shared by every subcommand that runs suites.
@@ -245,11 +258,12 @@ fn main() -> ExitCode {
     // Shared with every run config, so the final error is masked with all the
     // secrets and patterns the run learned.
     let redactor = Redactor::default();
+    let choice = cli.color;
     match rt.block_on(run(cli, &redactor)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            let color = diagnostic::use_color(&std::io::stderr());
+            let color = use_color(choice, &std::io::stderr());
             eprint!("{}", render_error(&e, &redactor, color));
             ExitCode::from(2)
         }
@@ -384,7 +398,7 @@ fn write(path: &Path, content: &str) -> Result<()> {
 /// is masked with `redactor`.
 async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
     match cli.cmd {
-        Cmd::Run(args) => run_tests(args, redactor).await,
+        Cmd::Run(args) => run_tests(args, redactor, cli.color).await,
         Cmd::Load(args) => run_load_test(args, redactor).await,
         Cmd::Call(args) => call::call(args, redactor).await,
         Cmd::Contract {
@@ -404,7 +418,7 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
 /// `apitest run`: runs every suite, prints the reports and writes the
 /// requested `JUnit`/JSON files. Every variable the configured actors use must
 /// resolve before any suite starts.
-async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
+async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
@@ -427,7 +441,7 @@ async fn run_tests(args: RunArgs, redactor: &Redactor) -> Result<bool> {
     let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
-    let color = diagnostic::use_color(&std::io::stdout());
+    let color = use_color(color, &std::io::stdout());
     let mut reports = vec![];
     for s in &suites {
         let r = run_suite(s, &cfg).await;
