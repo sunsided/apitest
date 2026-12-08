@@ -516,6 +516,31 @@ pub async fn run_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
     report
 }
 
+/// After the tests of a suite, whatever became of them: runs the `after_all`
+/// hooks and the suite's cleanups, hands over the usage the suite held back
+/// and, with [`RunConfig::update_lock`], writes it to the lockfile.
+async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut SuiteReport) {
+    report
+        .teardown_errors
+        .extend(run_hooks(suite, scx, HookKind::AfterAll).await);
+    report.teardown_errors.extend(scx.unwind().await);
+
+    // What fixtures, hooks and suite-level cleanups called counts only if
+    // none of them failed; a failed test does not take that away.
+    if report.setup_error.is_none() && report.teardown_errors.is_empty() {
+        scx.commit_usage();
+    }
+
+    if cfg.update_lock
+        && let Some(path) = &cfg.lockfile
+        && let Err(e) = update_lockfile(path, &suite.contracts)
+    {
+        report
+            .teardown_errors
+            .push(format!("updating {}: {e:#}", path.display()));
+    }
+}
+
 /// [`run_suite`] before masking.
 async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
     let started = Instant::now();
@@ -570,27 +595,7 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         Ok(()) => run_tests_in_vu(&suite, &scx, &selected, cfg, &mut report).await,
     }
 
-    // Suite teardown (always).
-    report
-        .teardown_errors
-        .extend(run_hooks(&suite, &scx, HookKind::AfterAll).await);
-    report.teardown_errors.extend(scx.unwind().await);
-
-    // What fixtures, hooks and suite-level cleanups called counts only if
-    // none of them failed; a failed test does not take that away.
-    if report.setup_error.is_none() && report.teardown_errors.is_empty() {
-        scx.commit_usage();
-    }
-
-    if cfg.update_lock
-        && let Some(path) = &cfg.lockfile
-        && let Err(e) = update_lockfile(path, &suite.contracts)
-    {
-        report
-            .teardown_errors
-            .push(format!("updating {}: {e:#}", path.display()));
-    }
-
+    suite_teardown(&suite, &scx, cfg, &mut report).await;
     report.duration_ms = elapsed_ms(started);
     report
 }
