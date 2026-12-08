@@ -8,6 +8,7 @@
 
 mod call;
 mod drift;
+mod lifecycle;
 mod vars;
 
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use apitest::diagnostic;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
 use apitest::report::junit_xml;
-use apitest::runner::{RunConfig, check_drift, run_suite};
+use apitest::runner::{RunConfig, check_drift, run_suite, selects_tests, skip_suite};
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
 
@@ -133,6 +134,20 @@ enum Cmd {
     Run(RunArgs),
     /// Run one test of a suite as a load scenario.
     Load(LoadArgs),
+    /// Run the `setup` steps of apitest.nova and leave them in place: later
+    /// runs reuse them and skip their own setup and teardown.
+    Setup {
+        /// Shared options (boxed: they dwarf the other commands).
+        #[command(flatten)]
+        common: Box<Common>,
+    },
+    /// Run the `teardown` steps: after `apitest setup`, a run with --keep,
+    /// or a run that was aborted.
+    Teardown {
+        /// Shared options (boxed: they dwarf the other commands).
+        #[command(flatten)]
+        common: Box<Common>,
+    },
     /// Send one request to a configured service, no `OpenAPI` spec needed.
     ///
     /// Prints the response body to stdout. Exits 0 for a 2xx status (or the
@@ -173,6 +188,10 @@ struct RunArgs {
     /// Maximum number of parallel tests (default from config).
     #[arg(long)]
     max_parallel: Option<usize>,
+    /// Leave the run setup in place: no teardown, and later runs reuse it
+    /// until `apitest teardown`.
+    #[arg(long)]
+    keep: bool,
 }
 
 /// Arguments of `apitest load`.
@@ -210,6 +229,10 @@ struct LoadArgs {
     /// Write a JSON report.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Leave the run setup in place: no teardown, and later runs reuse it
+    /// until `apitest teardown`.
+    #[arg(long)]
+    keep: bool,
 }
 
 /// Subcommands of `apitest contract`.
@@ -406,7 +429,9 @@ fn write(path: &Path, content: &str) -> Result<()> {
 async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
     match cli.cmd {
         Cmd::Run(args) => run_tests(args, redactor, cli.color).await,
-        Cmd::Load(args) => run_load_test(args, redactor).await,
+        Cmd::Load(args) => run_load_test(args, redactor, cli.color).await,
+        Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
+        Cmd::Teardown { common } => run_teardown(&common, redactor, cli.color).await,
         Cmd::Call(args) => call::call(args, redactor).await,
         Cmd::Contract {
             cmd: ContractCmd::Check { files, common },
@@ -449,46 +474,102 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     let color = use_color(color, &std::io::stdout());
+    // No test selected: nothing to set up for.
+    let session = if suites.iter().any(|s| selects_tests(s, &cfg)) {
+        lifecycle::begin(project.as_ref(), &cfg, color).await?
+    } else {
+        None
+    };
+    let setup = match &session {
+        Some(s) => s.setup(&cfg).await,
+        None => Ok(()),
+    };
     let mut reports = vec![];
     for s in &suites {
-        let r = run_suite(s, &cfg).await;
+        let r = match &setup {
+            Ok(()) => run_suite(s, &cfg).await,
+            Err(e) => skip_suite(s, &cfg, e),
+        };
         // miette on the terminal; the JUnit and JSON reports stay plain.
         print!("{}", r.render_terminal(color));
         reports.push(r);
     }
 
-    let junit = args.junit.or_else(|| {
-        project
-            .as_ref()
-            .and_then(|p| p.reports.junit.as_ref().map(|j| p.resolve(j)))
-    });
-    let json = args.json.or_else(|| {
-        project
-            .as_ref()
-            .and_then(|p| p.reports.json.as_ref().map(|j| p.resolve(j)))
-    });
-    if let Some(p) = junit {
-        write(&p, &junit_xml(&reports))?;
-        eprintln!("wrote {}", p.display());
-    }
+    // A setup that failed half-way is never kept.
+    let torn_down = match session {
+        Some(s) => s.end(&cfg, args.keep && setup.is_ok()).await,
+        None => true,
+    };
 
-    if let Some(p) = json {
-        write(&p, &serde_json::to_string_pretty(&reports)?)?;
-        eprintln!("wrote {}", p.display());
-    }
-
+    write_reports(&reports, args.junit, args.json, project.as_ref())?;
     if args.update_lock
         && let Some(l) = &cfg.lockfile
     {
         eprintln!("updated {}", l.display());
     }
 
-    Ok(reports.iter().all(apitest::SuiteReport::passed))
+    Ok(torn_down && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// Writes the `JUnit` and JSON reports of a run, to the paths given on the
+/// command line or else the project's `reports`.
+fn write_reports(
+    reports: &[apitest::SuiteReport],
+    junit: Option<PathBuf>,
+    json: Option<PathBuf>,
+    project: Option<&ProjectConfig>,
+) -> Result<()> {
+    let junit =
+        junit.or_else(|| project.and_then(|p| p.reports.junit.as_ref().map(|j| p.resolve(j))));
+    let json = json.or_else(|| project.and_then(|p| p.reports.json.as_ref().map(|j| p.resolve(j))));
+    if let Some(p) = junit {
+        write(&p, &junit_xml(reports))?;
+        eprintln!("wrote {}", p.display());
+    }
+
+    if let Some(p) = json {
+        write(&p, &serde_json::to_string_pretty(reports)?)?;
+        eprintln!("wrote {}", p.display());
+    }
+
+    Ok(())
+}
+
+/// `apitest setup`: runs the `setup:` steps and leaves them in place for
+/// later runs, until `apitest teardown`. A failed step tears down again.
+async fn run_setup(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    let project = project(common)?;
+    let cfg = run_config(common, project.as_ref(), redactor)?;
+    let color = use_color(color, &std::io::stdout());
+    let Some(session) = lifecycle::begin(project.as_ref(), &cfg, color).await? else {
+        bail!("no `setup` or `teardown` in apitest.nova");
+    };
+    match session.setup(&cfg).await {
+        Ok(()) => Ok(session.end(&cfg, true).await),
+        Err(e) => {
+            eprintln!("{}", render_error(&e, redactor, color).trim_end());
+            session.end(&cfg, false).await;
+            Ok(false)
+        }
+    }
+}
+
+/// `apitest teardown`: runs the teardown steps an earlier command recorded,
+/// or the configured ones when nothing is recorded.
+async fn run_teardown(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    let project = project(common)?;
+    let cfg = run_config(common, project.as_ref(), redactor)?;
+    let color = use_color(color, &std::io::stdout());
+    let Some(session) = lifecycle::open(project.as_ref(), color)? else {
+        bail!("no `setup` or `teardown` in apitest.nova");
+    };
+
+    session.teardown_left(&cfg).await
 }
 
 /// `apitest load`: runs one test as a load scenario and checks its thresholds.
 /// Every variable the configured actors use must resolve first.
-async fn run_load_test(args: LoadArgs, redactor: &Redactor) -> Result<bool> {
+async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
@@ -510,13 +591,32 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor) -> Result<bool> {
     drift::check_targets(&cfg, &suites, project.as_ref())?;
     let s = pick_suite(suites, args.suite.as_deref())?;
 
+    let color = use_color(color, &std::io::stdout());
+    let session = lifecycle::begin(project.as_ref(), &cfg, color).await?;
+    let setup = match &session {
+        Some(session) => session.setup(&cfg).await,
+        None => Ok(()),
+    };
+    if let Err(e) = setup {
+        eprintln!("{}", render_error(&e, redactor, color).trim_end());
+        if let Some(session) = session {
+            session.end(&cfg, false).await;
+        }
+
+        return Ok(false);
+    }
+
     let report = run_load(&LoadPlan::new(s).scenario(scenario), &cfg).await;
     print!("{}", report.render());
+    let torn_down = match session {
+        Some(session) => session.end(&cfg, args.keep).await,
+        None => true,
+    };
     if let Some(p) = args.json {
         write(&p, &serde_json::to_string_pretty(&report)?)?;
     }
 
-    Ok(report.passed())
+    Ok(torn_down && report.passed())
 }
 
 /// Chooses the executor: `--stages` wins over `--iterations`, which wins over

@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.1
+@schema apitest-config@0.2.2
 @root Config
 
 record Config:
@@ -37,6 +37,23 @@ record Config:
   actors?: map<string, Actor>
   # What the contract drift check compares the pinned specs against.
   drift?: Drift
+  # Steps run once per run, before the first suite. They must be safe to repeat.
+  setup?: list<RunStep>
+  # Steps run once after the last suite, last one first, also after a failure.
+  teardown?: list<RunStep>
+  # What a run does when an earlier run was aborted before its teardown:
+  # run that teardown first (default), ignore it, or fail.
+  stale?: Stale
+
+# One step of `setup:` or `teardown:`: exactly one of the two fields.
+record RunStep:
+  # A shell command, run in the directory of this file. The variables of the
+  # run are in its environment.
+  run?: string @len(1..)
+  # A suite file (.rhai, .js, .feature), relative to this file. It must pass.
+  suite?: string @len(1..)
+
+enum Stale = teardown | ignore | fail
 
 record Drift:
   # Targets checked by default: `live` (each contract's live spec), names from
