@@ -451,6 +451,11 @@ pub(crate) async fn run_test(
     }
 
     teardown_errors.extend(cx.unwind().await);
+    // A failed cleanup fails the test, so its calls don't count either.
+    if result.is_ok() && teardown_errors.is_empty() {
+        cx.commit_usage();
+    }
+
     (result, teardown_errors, cx.take_steps())
 }
 
@@ -523,6 +528,7 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         setup_chain: vec![],
         teardown_errors: vec![],
         drift: vec![],
+        notes: vec![],
         duration_ms: 0.0,
     };
 
@@ -535,7 +541,7 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         }
     };
 
-    if let Err((error, reason)) = drift_gate(&suite, cfg, &mut report.drift).await {
+    if let Err((error, reason)) = drift_gate(&suite, cfg, &mut report).await {
         report.set_setup_error(&error);
         report.tests = skipped_reports(&suite, &selected, reason);
         report.duration_ms = elapsed_ms(started);
@@ -606,6 +612,7 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
         setup_chain: vec![],
         teardown_errors: vec![],
         drift: vec![],
+        notes: vec![],
         duration_ms: 0.0,
     };
     report.set_setup_error(error);
@@ -630,20 +637,58 @@ fn skipped_reports(suite: &Suite, selected: &[usize], reason: &str) -> Vec<TestR
         .collect()
 }
 
-/// Checks contract drift, storing the results in `drift`.
+/// One note per contract of `suite` that none of the selected drift targets
+/// has a spec for, so its drift went unchecked without a word otherwise.
+fn unchecked_contracts(suite: &Suite, cfg: &RunConfig, drift: &[DriftReport]) -> Vec<String> {
+    let targets = cfg.selected_drift_targets().unwrap_or_default();
+    let missing = if targets == [crate::contract::LIVE] {
+        "no live spec".to_string()
+    } else {
+        format!("no spec in {}", targets.join(", "))
+    };
+
+    suite
+        .contracts
+        .iter()
+        .filter(|c| drift.iter().all(|d| d.contract != c.name))
+        .map(|c| {
+            format!(
+                "contract {}: pinned v{}, {missing} (drift check skipped)",
+                c.name, c.pinned.version
+            )
+        })
+        .collect()
+}
+
+/// Checks contract drift, storing the results in `report` together with a
+/// note for every contract that had nothing to compare with.
 ///
-/// Returns the setup error and the skip reason if the check failed or, with
-/// [`RunConfig::check_drift`], a contract drifted incompatibly.
+/// Returns the setup error and the skip reason if, with
+/// [`RunConfig::check_drift`], the check failed or a contract drifted
+/// incompatibly. Without it a failed check is only noted.
 async fn drift_gate(
     suite: &Suite,
     cfg: &RunConfig,
-    drift: &mut Vec<DriftReport>,
+    report: &mut SuiteReport,
 ) -> Result<(), (anyhow::Error, &'static str)> {
-    *drift = check_drift(&suite.contracts, cfg)
-        .await
-        .map_err(|e| (e.context("contract check"), "contract check failed"))?;
+    match check_drift(&suite.contracts, cfg).await {
+        Ok(drift) => report.drift = drift,
+        // The check is off, so a spec that cannot be had must not stop the
+        // tests either: they may well run against a service that hides it.
+        Err(e) if !cfg.check_drift => {
+            report.notes.push(format!(
+                "drift not checked, the contract check failed: {e:#}"
+            ));
+            return Ok(());
+        }
+        Err(e) => return Err((e.context("contract check"), "contract check failed")),
+    }
+
+    report
+        .notes
+        .extend(unchecked_contracts(suite, cfg, &report.drift));
     if cfg.check_drift
-        && let Some(error) = drift_failure(drift)
+        && let Some(error) = drift_failure(&report.drift)
     {
         return Err((anyhow!(error), "contract drift"));
     }

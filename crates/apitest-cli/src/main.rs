@@ -66,7 +66,8 @@ struct Common {
     /// Lockfile path (default from config, else apitest.lock.nova next to the config).
     #[arg(long)]
     lockfile: Option<PathBuf>,
-    /// Do not fail when a compared spec is incompatible with the pinned one.
+    /// Do not fail when a compared spec is incompatible with the pinned one,
+    /// or cannot be fetched: the tests run either way.
     #[arg(long)]
     no_drift_check: bool,
     /// Drift targets to compare against.

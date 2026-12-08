@@ -371,6 +371,33 @@ pub struct OpUsage {
     pub statuses: BTreeSet<u16>,
 }
 
+impl OpUsage {
+    /// What a request to operation `id` uses: its path and query parameters
+    /// and the top-level fields of its JSON body.
+    pub(crate) fn of_request(id: &str, opts: &RequestOpts) -> Self {
+        let mut used = OpUsage {
+            op: id.into(),
+            ..Default::default()
+        };
+        used.params.extend(opts.path.keys().cloned());
+        used.params.extend(opts.query.keys().cloned());
+        if let Some(Value::Object(o)) = &opts.json {
+            used.request_fields.extend(o.keys().cloned());
+        }
+
+        used
+    }
+
+    /// That operation `id` answered with `status`.
+    pub(crate) fn of_status(id: &str, status: u16) -> Self {
+        OpUsage {
+            op: id.into(),
+            statuses: BTreeSet::from([status]),
+            ..Default::default()
+        }
+    }
+}
+
 /// Where the service's *current* spec comes from.
 #[derive(Debug, Clone)]
 pub enum LiveSpec {
@@ -504,22 +531,13 @@ impl Contract {
         self.usage.lock().unwrap().values().cloned().collect()
     }
 
-    /// Records the path and query parameters and top-level JSON fields of a
-    /// request to operation `id`.
-    pub(crate) fn record_request(&self, id: &str, opts: &RequestOpts) {
+    /// Adds `used` to the usage recorded for its operation.
+    pub(crate) fn record(&self, used: OpUsage) {
         let mut usage = self.usage.lock().unwrap();
-        let e = usage_entry(&mut usage, id);
-        e.params.extend(opts.path.keys().cloned());
-        e.params.extend(opts.query.keys().cloned());
-        if let Some(Value::Object(o)) = &opts.json {
-            e.request_fields.extend(o.keys().cloned());
-        }
-    }
-
-    /// Records that operation `id` answered with `status`.
-    pub(crate) fn record_status(&self, id: &str, status: u16) {
-        let mut usage = self.usage.lock().unwrap();
-        usage_entry(&mut usage, id).statuses.insert(status);
+        let e = usage_entry(&mut usage, &used.op);
+        e.params.extend(used.params);
+        e.request_fields.extend(used.request_fields);
+        e.statuses.extend(used.statuses);
     }
 
     /// The compiled validator for `schema`, cached under `key`.

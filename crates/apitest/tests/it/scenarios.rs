@@ -382,6 +382,81 @@ async fn serial_tests_run_alone_and_parallel_tests_overlap() {
     assert_eq!(report.tests[4].name, "serial");
 }
 
+/// A contract nothing is compared with says so, and with the drift check off
+/// a live spec that cannot be fetched is noted instead of stopping the tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn unchecked_drift_is_noted_and_never_blocks_a_disabled_check() {
+    let srv = server(demo::Variant::V1_0).await;
+    let pinned = || Contract::pinned("billing", rust_suite::specs_dir().join("billing-1.0.yaml"));
+    let suite = |c: Contract| {
+        Suite::new("s")
+            .contract(c)
+            .test("runs", |_cx| async { Ok(()) })
+    };
+
+    let report = run_suite(&suite(pinned().unwrap()), &cfg(&srv)).await;
+    report.assert_passed();
+    assert_eq!(
+        report.notes,
+        ["contract billing: pinned v1.0.0, no live spec (drift check skipped)"]
+    );
+    assert!(
+        report.render().contains("no live spec"),
+        "{}",
+        report.render()
+    );
+
+    // Nothing listens there.
+    let unreachable = || {
+        pinned()
+            .unwrap()
+            .live_spec("http://127.0.0.1:1/openapi.json")
+    };
+    let report = run_suite(&suite(unreachable()), &cfg(&srv)).await;
+    assert!(report.setup_error.is_some(), "{}", report.render());
+
+    let mut off = cfg(&srv);
+    off.check_drift = false;
+    let report = run_suite(&suite(unreachable()), &off).await;
+    report.assert_passed();
+    assert!(
+        report.notes[0].starts_with("drift not checked, the contract check failed"),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// What a failed test called stays out of the lockfile: it shows what went
+/// wrong, not what the suite depends on.
+#[tokio::test(flavor = "multi_thread")]
+async fn lockfile_ignores_the_calls_of_failed_tests() {
+    let dir = std::env::temp_dir().join(format!("apitest-lock-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = dir.join("apitest.lock.nova");
+    let _ = std::fs::remove_file(&lock);
+
+    let srv = server(demo::Variant::V1_0).await;
+    let suite = rust_suite::billing_suite().unwrap().test(
+        "pays an invoice that is not there",
+        |cx| async move {
+            cx.call("billing", "payInvoice")?
+                .path("id", 999_999)
+                .send()
+                .await?
+                .expect(200)?;
+            Ok(())
+        },
+    );
+    let report = run_suite(&suite, &cfg(&srv).lockfile(&lock).update_lock(true)).await;
+    assert_eq!(report.counts().1, 1, "{}", report.render());
+
+    let parsed = Lockfile::load(&lock).unwrap().unwrap();
+    let used = &parsed.contract["billing"].used;
+    assert!(used.iter().any(|u| u.op == "createInvoice"));
+    assert!(used.iter().all(|u| u.op != "payInvoice"), "{used:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The lockfile records the operations, fields and statuses the suite used, and later
 /// drift checks only cover that surface.
 #[tokio::test(flavor = "multi_thread")]
