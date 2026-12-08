@@ -45,16 +45,16 @@ tokio.workspace = true
 reqwest = { version = "0.13", features = ["json", "form", "query"] }
 bytes = "1"
 encoding_rs = "0.8"
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
-novafile-serde = "0.3"
-novafile-schema = "0.3"
+novafile-serde = "0.8"
+novafile-schema = "0.8"
 sha2 = "0.11"
 dotenvy = "0.15.7"
 regex = "1.13"
 hdrhistogram = { version = "7.6", default-features = false, optional = true }
 rhai = { version = "1.27", features = ["sync", "serde"], optional = true }
-rquickjs = { version = "0.14", optional = true }
+rquickjs = { version = "0.15", optional = true }
 gherkin = { version = "0.16", optional = true }
 libtest-mimic = { version = "0.8", optional = true }
 apitest-macros = { workspace = true, optional = true }
