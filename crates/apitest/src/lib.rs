@@ -43,6 +43,7 @@ pub mod report;
 pub mod runner;
 pub mod script;
 pub mod serve;
+pub mod signature;
 pub mod suite;
 pub mod totp;
 pub mod trace;

@@ -68,6 +68,10 @@ miette = { version = "7.6", default-features = false, features = ["fancy-no-back
 hmac = "0.13"
 sha1 = "0.11"
 data-encoding = "2"
+# The TLS stack's crypto provider, used directly for HTTP message signatures.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+# Structured field values (RFC 9651) for Signature-Input and Signature.
+sfv = "0.16"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["json", "form", "query"] }
