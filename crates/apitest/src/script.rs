@@ -46,7 +46,7 @@ impl Drop for CancelOnDrop {
 }
 
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
-/// the run's `redactor` as the one [`hmac`] registers keys with.
+/// the run's `redactor` as the one [`hmac()`] registers keys with.
 pub(crate) fn with_cancel<T>(
     flag: Arc<AtomicBool>,
     redactor: Redactor,
