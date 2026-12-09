@@ -1273,9 +1273,9 @@ async fn signing_server() -> TestServer {
 const SIGNATURE_JS: &str = r#"
     const s = suite("js");
     s.test("signed", (cx) => {
-        const r = cx.http("GET", "/signed", { query: { a: 1, b: "two words" } });
+        const r = cx.http("GET", "/signed", { query: { a: 1, b: "two words", c: "${SECRET}?" } });
         r.verifySignature();
-        assertEq(r.request.query, "a=1&b=two+words");
+        assertEq(r.request.query, "a=1&b=two+words&c=%24%7BSECRET%7D%3F");
     });
     s.test("forged", (cx) => { cx.http("GET", "/forged", { query: { a: 1 } }).verifySignature(); });
     s.test("masked", (cx) => {
@@ -1288,9 +1288,9 @@ const SIGNATURE_JS: &str = r#"
 const SIGNATURE_RHAI: &str = r#"
     let s = suite("rhai");
     s.test("signed", |cx| {
-        let r = cx.http("GET", "/signed", #{ query: #{ a: 1, b: "two words" } });
+        let r = cx.http("GET", "/signed", #{ query: #{ a: 1, b: "two words", c: "${SECRET}?" } });
         r.verify_signature();
-        assert_eq(r.request.query, "a=1&b=two+words");
+        assert_eq(r.request.query, "a=1&b=two+words&c=%24%7BSECRET%7D%3F");
     });
     s.test("forged", |cx| { cx.http("GET", "/forged", #{ query: #{ a: 1 } }).verify_signature(); });
     s.test("masked", |cx| {

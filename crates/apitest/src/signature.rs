@@ -411,6 +411,13 @@ impl Response {
     /// The query string the request was sent with: [`SentRequest::query`], or
     /// the one in its URL for requests recorded without it.
     ///
+    /// Requests apitest sends always record their query, so the fallback only
+    /// serves a [`SentRequest`] built by hand with the query in `url`; there
+    /// it is a best-effort reconstruction, right when `url` holds the query as
+    /// sent. The path of `@path`, `@request-target` and `@target-uri` comes
+    /// from `url`, parsed by the same URL parser `reqwest` sent it with.
+    ///
+    /// [`SentRequest`]: crate::http::SentRequest
     /// [`SentRequest::query`]: crate::http::SentRequest::query
     fn request_query(&self) -> Option<String> {
         self.request.query.clone().or_else(|| {

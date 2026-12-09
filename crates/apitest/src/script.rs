@@ -404,6 +404,11 @@ impl SyncCtx {
 /// A blocking thread cannot be aborted. When the runner gives up on the
 /// callback (timeout), requests it makes from then on fail (and a Rhai script
 /// is terminated), so it ends instead of going on behind the cleanups.
+///
+/// The blocking thread also carries the callback's [`Ctx`] (see
+/// [`with_cancel`]), so helpers that take no `cx` reach the run: [`hmac()`]
+/// registers its key with the run's redactor, and [`verify_signature()`] reads
+/// the run's signing keys.
 pub fn blocking_fn<T, F>(f: F) -> CtxFn<T>
 where
     T: Send + 'static,
