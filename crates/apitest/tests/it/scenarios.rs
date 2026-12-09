@@ -984,10 +984,13 @@ async fn redirects_to_another_host_carry_no_credentials() {
 /// The `service` contract option of the script frontends reaches the contract.
 #[test]
 fn script_contracts_take_a_service() {
+    // Forward slashes: the path is written into script string literals,
+    // where a Windows backslash would start an escape sequence.
     let spec = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../demo/specs/billing-1.0.yaml"
-    );
+    )
+    .replace('\\', "/");
     let rhai = format!(
         r#"let s = suite("r"); s.contract("billing", "{spec}", #{{ service: "pay" }}); s.contract("other", "{spec}"); s"#
     );
