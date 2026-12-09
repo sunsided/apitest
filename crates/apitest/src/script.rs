@@ -131,7 +131,9 @@ impl SyncCtx {
         self.cx.env_opt(key)
     }
 
-    /// Adds a default header to every request from the current scope and its children.
+    /// Adds a default header to every request from the current scope and its
+    /// children that goes to a configured service or the base URL. Requests
+    /// to other hosts do not carry it.
     pub fn header(&self, name: &str, value: &str) {
         self.cx.default_header(name, value);
     }
