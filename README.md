@@ -607,6 +607,24 @@ The failure then reads `unconfirmed sign-in must be refused: expected status 401
 - Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
 - JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
 
+### Waiting for something to happen
+
+For effects that arrive later (a mail in a mailbox, a flag a background job sets), retry a block until it passes instead of sleeping for a guessed time:
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `eventually!(within: Duration::from_secs(30), { .. })?` | `eventually(#{ timeout_ms: 30000 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000 })` | `apitest.eventually(fn, timeout=30)` |
+
+```js
+const profile = eventually(() => {
+  const p = cx.http("GET", "/v1/profile").expect(200).body;
+  assert(p.verified, "not verified yet");
+  return p;
+}, { timeoutMs: 30000 });
+```
+
+The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`); Python has `time.sleep`.
+
 ### Per-test setup and teardown
 
 Per-test setup/teardown and resource locks look like this in Rhai (other languages are equivalent):

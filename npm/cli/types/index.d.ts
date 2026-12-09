@@ -126,6 +126,8 @@ declare namespace apitest {
     op<T = any>(contract: string, operationId: string, opts?: RequestOpts): Response<T>;
     /** Runs `fn` when the current scope ends (LIFO), even if the test failed. */
     defer(fn: (cx: Ctx) => unknown): void;
+    /** Blocks the script for `ms` milliseconds; the same as the global `sleep`. */
+    sleep(ms: number): void;
   }
 
   interface ContractOpts {
@@ -171,6 +173,14 @@ declare namespace apitest {
 
 /** Declares a suite. A file may declare several. */
 declare function suite(name: string): apitest.SuiteBuilder;
+/** Blocks the script for `ms` milliseconds. */
+declare function sleep(ms: number): void;
+/**
+ * Calls `fn` until it returns without throwing and passes its value on. By default it tries for 10 s
+ * and waits 50 ms, growing by 1.5× up to 1 s, between attempts; `intervalMs` waits a fixed time instead.
+ * When the time is up it throws the last error (as `cause`) with the number of attempts.
+ */
+declare function eventually<T>(fn: () => T, opts?: { timeoutMs?: number; intervalMs?: number }): T;
 declare function assert(condition: unknown, message?: string): asserts condition;
 /** A value unique across this run and concurrent runs: `"<prefix>-<run>-<n>"`. */
 declare function unique(prefix: string): string;
