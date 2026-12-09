@@ -785,7 +785,7 @@ impl Ctx {
         let url = render_url(path, &opts.path, base_url)?;
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
-        let mut headers = self.explicit_headers(&opts);
+        let mut headers = self.explicit_headers(&opts, &url);
         let span = self.add_trace_headers(&mut headers, opts.trace);
         let sent = SentRequest {
             method: method.to_string(),
@@ -841,10 +841,16 @@ impl Ctx {
 
     /// Headers in precedence order, later ones replacing earlier ones
     /// case-insensitively: run `User-Agent` → scope defaults → request/actor → bearer.
-    fn explicit_headers(&self, opts: &RequestOpts) -> Vec<(String, String)> {
+    ///
+    /// Scope defaults often hold a tenant id or an API key, so they go only to
+    /// `url`s on the origin of a configured service or the base URL (see
+    /// [`RunConfig::is_service_origin`](crate::RunConfig::is_service_origin)).
+    fn explicit_headers(&self, opts: &RequestOpts, url: &str) -> Vec<(String, String)> {
         let mut headers = vec![("User-Agent".into(), self.shared.config.user_agent.clone())];
-        for (n, v) in self.default_headers() {
-            put_header(&mut headers, &n, v);
+        if self.shared.config.is_service_origin(url) {
+            for (n, v) in self.default_headers() {
+                put_header(&mut headers, &n, v);
+            }
         }
 
         for (n, v) in &opts.headers {
