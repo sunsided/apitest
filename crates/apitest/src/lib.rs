@@ -44,6 +44,7 @@ pub mod runner;
 pub mod script;
 pub mod serve;
 pub mod suite;
+pub mod totp;
 pub mod trace;
 
 #[cfg(feature = "diagnostics")]

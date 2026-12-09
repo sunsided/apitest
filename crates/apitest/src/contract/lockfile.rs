@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use super::{Contract, OpUsage};
+use super::{Contract, OpUsage, Operation, Spec};
 
 /// `apitest.lock.nova`: what each contract is pinned to and which surface the suites use.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -113,6 +113,79 @@ impl Lockfile {
     }
 }
 
+impl LockedContract {
+    /// What the recorded usage names that `spec` does not have: operations,
+    /// path and query parameters, request fields and statuses, one line each.
+    /// Empty when the usage fits `spec`.
+    #[must_use]
+    pub fn stale(&self, spec: &Spec) -> Vec<String> {
+        let mut copy = self.clone();
+        copy.prune(spec)
+    }
+
+    /// Drops from the recorded usage what `spec` does not have and returns
+    /// what was dropped, as [`LockedContract::stale`] describes it. Nothing is
+    /// ever added: only test runs record usage.
+    pub fn prune(&mut self, spec: &Spec) -> Vec<String> {
+        let mut dropped = vec![];
+        self.used.retain_mut(|used| {
+            let Some(op) = spec.operations.get(&used.op) else {
+                dropped.push(format!("op '{}' is not in the pinned spec", used.op));
+                return false;
+            };
+
+            dropped.extend(prune_op(used, op));
+            true
+        });
+
+        dropped
+    }
+}
+
+/// Drops from `used` what operation `op` does not document and describes it.
+///
+/// Request fields are judged only against a body schema that lists its
+/// `properties` plainly; a composed schema (`allOf`, `oneOf`, `anyOf`) or one
+/// without properties accepts any field here.
+fn prune_op(used: &mut OpUsage, op: &Operation) -> Vec<String> {
+    let mut dropped = vec![];
+    let mut gone = |what: &str, name: &dyn std::fmt::Display| {
+        dropped.push(format!(
+            "op '{}' records {what} {name}, not documented in the pinned spec",
+            op.id
+        ));
+        false
+    };
+
+    used.params.retain(|name| {
+        let known = op
+            .params
+            .iter()
+            .any(|p| p.name == *name && matches!(p.location.as_str(), "path" | "query"));
+        known || gone("parameter", &format_args!("'{name}'"))
+    });
+
+    let schema = op.body.as_ref().map(|b| &b.schema);
+    let composed = schema.is_some_and(|s| {
+        ["allOf", "oneOf", "anyOf"]
+            .iter()
+            .any(|k| s.get(k).is_some())
+    });
+    if let Some(properties) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .filter(|_| !composed)
+    {
+        used.request_fields.retain(|name| {
+            properties.contains_key(name) || gone("request field", &format_args!("'{name}'"))
+        });
+    }
+
+    used.statuses
+        .retain(|status| op.response_key(*status).is_some() || gone("status", status));
+    dropped
+}
+
 /// Folds `fresh` usage into `used`, unioning the sets of operations already
 /// present, and keeps `used` sorted by operation id.
 fn merge_usage(used: &mut Vec<OpUsage>, fresh: Vec<OpUsage>) {
@@ -151,4 +224,66 @@ fn pathdiff(target: &Path, base: &Path) -> String {
     }
 
     out.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn stale_usage_is_listed_and_pruned() {
+        let spec = Spec::from_value(
+            &json!({ "paths": { "/users/{id}": { "post": {
+                "operationId": "register",
+                "parameters": [{ "name": "id", "in": "path" }],
+                "requestBody": { "content": { "application/json": { "schema": {
+                    "type": "object", "properties": { "email": {} }
+                } } } },
+                "responses": { "201": {}, "4XX": {} }
+            } } } }),
+            String::new(),
+        )
+        .unwrap();
+        let usage = |op: &str, params: &[&str], fields: &[&str], statuses: &[u16]| OpUsage {
+            op: op.into(),
+            params: params.iter().map(ToString::to_string).collect(),
+            request_fields: fields.iter().map(ToString::to_string).collect(),
+            statuses: statuses.iter().copied().collect(),
+        };
+        let mut locked = LockedContract {
+            spec: "spec.json".into(),
+            version: "1".into(),
+            sha256: String::new(),
+            used: vec![
+                usage("login", &[], &[], &[200]),
+                usage(
+                    "register",
+                    &["id", "page"],
+                    &["email", "name"],
+                    &[201, 404, 500],
+                ),
+            ],
+        };
+
+        let stale = locked.stale(&spec);
+        assert_eq!(
+            stale,
+            [
+                "op 'login' is not in the pinned spec",
+                "op 'register' records parameter 'page', not documented in the pinned spec",
+                "op 'register' records request field 'name', not documented in the pinned spec",
+                "op 'register' records status 500, not documented in the pinned spec",
+            ]
+        );
+        assert_eq!(locked.used.len(), 2, "stale() changes nothing");
+
+        assert_eq!(locked.prune(&spec), stale);
+        assert_eq!(
+            locked.used,
+            [usage("register", &["id"], &["email"], &[201, 404])]
+        );
+        assert_eq!(locked.stale(&spec), [] as [String; 0]);
+    }
 }

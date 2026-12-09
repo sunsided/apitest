@@ -245,7 +245,9 @@ mod tests {
 
     #[test]
     fn digest_headers_are_recomputed() {
-        let both = format!("sha-512=:{SHA512}:, sha-256=:{SHA256}:;x=1, sha-3=:AAAA:");
+        let both = format!(
+            r#"sha-512=:{SHA512}:, sha-256=:{SHA256}:;x=1;ct=:AAAA:;q="a=b", sha-3=:AAAA:"#
+        );
         response(&[("content-digest", &both)])
             .verify_digest()
             .unwrap();

@@ -309,8 +309,9 @@ fn build_request(w: &World, a: &StepArgs) -> Result<Request<'static>> {
 /// decides where the request goes: a path on the actor's service, or an
 /// absolute URL written out in the step. The actor's credentials and headers
 /// go only to its own service's origin; a request to any other origin is sent
-/// without them. Headers set on the scope (by a fixture or hook) are sent
-/// either way, and the HTTP client follows redirects to other origins.
+/// without them. Headers set on the scope (by a fixture or hook) go only to
+/// the origins of the configured services and the base URL, and redirects are
+/// followed only within the origin of the request.
 ///
 /// # Errors
 ///

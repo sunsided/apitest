@@ -467,6 +467,54 @@ async fn named_actors_from_config_with_variables() {
     }
 }
 
+/// Default headers of a scope reach the base URL and configured services,
+/// but not another origin; a header given on the request itself still does.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_default_headers_stay_on_configured_origins() {
+    let (own, _) = start().await;
+    let (service, _) = start().await;
+    let (foreign, _) = start().await;
+    let urls =
+        [own.base_url(), service.base_url(), foreign.base_url()].map(|u| format!("{u}/echo"));
+    let probe = Probe::default();
+    let p = probe.clone();
+    let suite = Suite::new("origins")
+        .header("X-Suite", "s")
+        .test("t", move |cx| {
+            let (p, urls) = (p.clone(), urls.clone());
+            async move {
+                cx.default_header("X-Tenant", "t1");
+                for url in &urls {
+                    let r = cx
+                        .request("GET", url)
+                        .header("X-Request", "r")
+                        .send()
+                        .await?;
+                    p.push(json!([
+                        r.body["x-suite"],
+                        r.body["x-tenant"],
+                        r.body["x-request"]
+                    ]));
+                }
+                Ok(())
+            }
+        });
+    let c = RunConfig::new(own.base_url())
+        .service("other", service.base_url())
+        .quiet(true);
+
+    run_suite(&suite, &c).await.assert_passed();
+
+    assert_eq!(
+        probe.all(),
+        [
+            json!(["s", "t1", "r"]),
+            json!(["s", "t1", "r"]),
+            json!([null, null, "r"]),
+        ]
+    );
+}
+
 /// A fresh directory under the system temp dir for `.env` files, unique to `name`.
 fn env_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("apitest-{name}-{}", std::process::id()));
@@ -554,4 +602,46 @@ async fn missing_variables_fail_before_any_test_runs() {
         "{err}"
     );
     assert!(matches!(report.tests[0].outcome, Outcome::Skipped { .. }));
+}
+
+/// `cx.totp` gives the RFC 6238 code in Rhai and JavaScript, reads enrollment
+/// URIs, and keeps the secret out of the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_compute_totp_codes_and_mask_the_secret() {
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let rhai = format!(
+        r#"let s = suite("r");
+        s.test("codes", |cx| {{
+            assert_eq(cx.totp("{SECRET}", #{{ digits: 8, time: 59 }}), "94287082", "code");
+            assert_eq(cx.totp("{SECRET}").len(), 6, "default length");
+            assert_eq(cx.totp_uri("otpauth://totp/a?secret={SECRET}").len(), 6, "uri");
+        }});
+        s.test("leak", |cx| {{ cx.totp("{SECRET}"); throw "secret was {SECRET}"; }});
+        s"#
+    );
+    let js = format!(
+        r#"const s = suite("j");
+        s.test("codes", (cx) => {{
+            assertEq(cx.totp("{SECRET}", {{ digits: 8, time: 59 }}), "94287082", "code");
+            assertEq(cx.totp("{SECRET}").length, 6, "default length");
+            assertEq(cx.totpUri("otpauth://totp/a?secret={SECRET}").length, 6, "uri");
+        }});
+        s.test("leak", (cx) => {{ cx.totp("{SECRET}"); throw new Error("secret was {SECRET}"); }});
+        s"#
+    );
+    let dir = std::path::Path::new(".");
+    let mut suites = rhai_suites(&rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(&js, dir, 1).unwrap());
+
+    for s in suites {
+        let report = run_suite(&s, &RunConfig::new("http://127.0.0.1:9").quiet(true)).await;
+        assert!(
+            matches!(report.tests[0].outcome, Outcome::Passed),
+            "{report:?}"
+        );
+        let Outcome::Failed { message, .. } = &report.tests[1].outcome else {
+            panic!("{}: expected a failure", s.name)
+        };
+        assert!(message.contains("secret was ***"), "{message}");
+    }
 }

@@ -24,9 +24,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map};
+use rhai::module_resolvers::FileModuleResolver;
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, Position};
 use serde_json::Value;
 
 use super::{SyncCtx, blocking_fn, resolve_relative};
@@ -118,8 +120,12 @@ fn from_dyn(d: &Dynamic) -> RResult<Value> {
 ///
 /// `print` and `debug` go to stderr, prefixed with `[rhai]`, with secrets
 /// masked (see [`crate::redact::console`]).
-fn build_engine() -> Engine {
+///
+/// `import` paths resolve against `base_dir`, the suite file's directory, in
+/// the file itself, in its closures and in the modules it imports.
+fn build_engine(base_dir: &Path) -> Engine {
     let mut engine = Engine::new();
+    engine.set_module_resolver(FileModuleResolver::new_with_path(base_dir));
     engine.set_max_expr_depths(128, 64);
     // A callback the runner gave up on (timeout) is terminated, loops included.
     engine.on_progress(|_| super::cancelled().then(|| "timed out".into()));
@@ -137,6 +143,7 @@ fn build_engine() -> Engine {
     register_ctx_request_api(&mut engine);
     register_assertion_api(&mut engine);
     register_data_api(&mut engine);
+    register_wait_api(&mut engine);
     engine
 }
 
@@ -236,6 +243,19 @@ fn register_ctx_state_api(engine: &mut Engine) {
         .register_fn("auth", |cx: &mut RCx, a: Map| -> RResult<()> {
             cx.sync.auth(from_dyn(&Dynamic::from_map(a))?).map_err(err)
         })
+        .register_fn("totp", |cx: &mut RCx, secret: &str| -> RResult<String> {
+            cx.sync.totp(secret, Value::Null).map_err(err)
+        })
+        .register_fn(
+            "totp",
+            |cx: &mut RCx, secret: &str, opts: Map| -> RResult<String> {
+                let opts = from_dyn(&Dynamic::from_map(opts))?;
+                cx.sync.totp(secret, opts).map_err(err)
+            },
+        )
+        .register_fn("totp_uri", |cx: &mut RCx, uri: &str| -> RResult<String> {
+            cx.sync.totp_uri(uri).map_err(err)
+        })
         .register_fn("vu", |cx: &mut RCx| {
             cx.sync
                 .vu()
@@ -272,6 +292,7 @@ fn register_ctx_request_api(engine: &mut Engine) {
                 to_dyn(&cx.sync.call(c, op, opts).map_err(err)?)
             },
         )
+        .register_fn("sleep", |_: &mut RCx, ms: i64| sleep_ms(ms))
         .register_fn("defer", |cx: &mut RCx, f: FnPtr| {
             let rt = cx.rt.clone();
             let call = blocking_fn(move |sync| invoke_unit(&rt, &f, sync));
@@ -391,6 +412,77 @@ fn register_data_api(engine: &mut Engine) {
         });
 }
 
+/// Blocks the script for `ms` milliseconds; a negative value does not wait.
+/// Scripts run on their own blocking threads, so this holds up nothing else.
+fn sleep_ms(ms: i64) {
+    std::thread::sleep(Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
+}
+
+/// Registers `sleep(ms)` and `eventually([opts,] || ..)`.
+fn register_wait_api(engine: &mut Engine) {
+    engine
+        .register_fn("sleep", sleep_ms)
+        .register_fn("eventually", |ctx: NativeCallContext, f: FnPtr| {
+            eventually(&ctx, &Map::new(), &f)
+        })
+        .register_fn(
+            "eventually",
+            |ctx: NativeCallContext, opts: Map, f: FnPtr| eventually(&ctx, &opts, &f),
+        );
+}
+
+/// Calls `f` until it returns without an error and passes its value on. Like
+/// [`eventually!`](crate::eventually): up to 10 s, waiting 50 ms growing by
+/// 1.5× to 1 s between attempts. `opts.timeout_ms` changes the limit,
+/// `opts.interval_ms` waits a fixed time instead. When the time is up, the
+/// last error is returned with the number of attempts.
+fn eventually(ctx: &NativeCallContext, opts: &Map, f: &FnPtr) -> RResult<Dynamic> {
+    let millis = |key: &str| -> RResult<Option<Duration>> {
+        match opts.get(key) {
+            None => Ok(None),
+            Some(v) => match v.as_int().map(u64::try_from) {
+                Ok(Ok(ms)) => Ok(Some(Duration::from_millis(ms))),
+                _ => {
+                    Err(format!("eventually: {key} must be a whole number of milliseconds").into())
+                }
+            },
+        }
+    };
+    if let Some(unknown) = opts
+        .keys()
+        .find(|k| !["timeout_ms", "interval_ms"].contains(&k.as_str()))
+    {
+        return Err(
+            format!("eventually: unknown option '{unknown}' (timeout_ms, interval_ms)").into(),
+        );
+    }
+
+    let timeout = millis("timeout_ms")?.unwrap_or(Duration::from_secs(10));
+    let fixed = millis("interval_ms")?;
+    let mut delay = fixed.unwrap_or(Duration::from_millis(50));
+    let started = Instant::now();
+    let mut attempts = 0;
+    loop {
+        let error = match f.call_within_context::<Dynamic>(ctx, ()) {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        attempts += 1;
+        if started.elapsed() + delay > timeout {
+            return Err(format!(
+                "still failing after {attempts} attempts in {:.1}s: {error}",
+                started.elapsed().as_secs_f64()
+            )
+            .into());
+        }
+
+        std::thread::sleep(delay);
+        if fixed.is_none() {
+            delay = delay.mul_f32(1.5).min(Duration::from_secs(1));
+        }
+    }
+}
+
 /// The first `n` characters of `s` (not bytes, so multi-byte text never splits).
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
@@ -419,7 +511,75 @@ fn invoke(rt: &Arc<Runtime>, f: &FnPtr, sync: SyncCtx) -> Result<Value> {
 pub fn load(path: &Path) -> Result<Vec<Suite>> {
     let src =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    load_str(&src, path.parent().unwrap_or(Path::new(".")))
+    load_source(&src, path.parent().unwrap_or(Path::new(".")), Some(path))
+}
+
+/// `message` with its place: `file:line:column: message` for a suite file,
+/// else `what: message (line .., position ..)`.
+fn located(
+    file: Option<&Path>,
+    what: &str,
+    message: &dyn std::fmt::Display,
+    at: Position,
+) -> String {
+    match (file, at.line()) {
+        (Some(f), Some(line)) => {
+            let column = at.position().unwrap_or(1);
+            format!("{}:{line}:{column}: {message}", f.display())
+        }
+        (Some(f), None) => format!("{}: {message}", f.display()),
+        (None, Some(_)) => format!("{what}: {message} ({at})"),
+        (None, None) => format!("{what}: {message}"),
+    }
+}
+
+/// A hint for the most common way to break a suite file: code added after
+/// the bare `s` it ends with. Rhai then misses a `;` where the new code
+/// starts. Empty when the error is something else.
+fn trailing_suite_hint(src: &str, error: &rhai::ParseErrorType, at: Position) -> &'static str {
+    let missing_semicolon =
+        matches!(error, rhai::ParseErrorType::MissingToken(token, _) if token == ";");
+    let Some(line) = at.line().filter(|_| missing_semicolon) else {
+        return "";
+    };
+
+    let above = src.lines().take(line - 1).map(str::trim);
+    let last = above.filter(|l| !l.is_empty()).last().unwrap_or_default();
+    let bare_name = !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if bare_name {
+        "\n  hint: did you add code after the suite's final expression? The file must end with the suite"
+    } else {
+        ""
+    }
+}
+
+/// Makes the modules a suite file imports at its top level (`import "lib/x"
+/// as x;`) known to the whole engine. Rhai runs the file's closures later and
+/// outside the file's scope, where its imports are gone; a module registered
+/// with the engine is visible there too.
+///
+/// A module that does not load is skipped: evaluating the file reports it,
+/// with its position.
+fn share_top_level_imports(engine: &mut Engine, src: &str) {
+    // shortcut: finds imports by text (one per line, unindented, literal path, with an
+    // alias); read them from the AST instead if other forms need to reach closures.
+    let imports: Vec<(&str, &str)> = src
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("import \"")?
+                .trim_end()
+                .strip_suffix(';')?
+                .split_once("\" as ")
+        })
+        .collect();
+    for (path, alias) in imports {
+        let resolved = engine
+            .module_resolver()
+            .resolve(engine, None, path, Position::NONE);
+        if let Ok(module) = resolved {
+            engine.register_static_module(alias.trim(), module);
+        }
+    }
 }
 
 /// Evaluates Rhai source; relative contract paths resolve against `base_dir`.
@@ -430,13 +590,23 @@ pub fn load(path: &Path) -> Result<Vec<Suite>> {
 /// something other than a suite or an array of suites, or a suite is invalid
 /// (unreadable contract, unknown fixture scope or contract mode, bad test options).
 pub fn load_str(src: &str, base_dir: &Path) -> Result<Vec<Suite>> {
-    let engine = build_engine();
-    let ast = engine
-        .compile(src)
-        .map_err(|e| anyhow!("rhai compile error: {e}"))?;
-    let out: Dynamic = engine
-        .eval_ast(&ast)
-        .map_err(|e| anyhow!("rhai error: {e}"))?;
+    load_source(src, base_dir, None)
+}
+
+/// [`load_str`] for the source of `file`, which is named in compile and
+/// runtime errors as `file:line:column: message`.
+fn load_source(src: &str, base_dir: &Path, file: Option<&Path>) -> Result<Vec<Suite>> {
+    let mut engine = build_engine(base_dir);
+    let ast = engine.compile(src).map_err(|e| {
+        let hint = trailing_suite_hint(src, &e.0, e.1);
+        anyhow!("{}{hint}", located(file, "rhai compile error", &e.0, e.1))
+    })?;
+    share_top_level_imports(&mut engine, src);
+    let out: Dynamic = engine.eval_ast(&ast).map_err(|mut e| {
+        let at = e.position();
+        e.clear_position();
+        anyhow!("{}", located(file, "rhai error", &e, at))
+    })?;
     let defs = suite_defs(out)?;
 
     let rt = Arc::new(Runtime { engine, ast });
@@ -521,7 +691,7 @@ fn convert(d: RSuite, rt: &Arc<Runtime>, base: &Path) -> Result<Suite> {
 }
 
 /// Pins a contract from `path` (relative to `base`) with the optional
-/// `live_spec` URL and compatibility `mode` from `opts`.
+/// `live_spec` URL, target `service` and compatibility `mode` from `opts`.
 fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<Contract> {
     let mut c = Contract::pinned(name, resolve_relative(base, path))?;
     if let Some(u) = opts
@@ -529,6 +699,13 @@ fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<C
         .and_then(|v| v.clone().into_string().ok())
     {
         c = c.live_spec(u);
+    }
+
+    if let Some(s) = opts
+        .get("service")
+        .and_then(|v| v.clone().into_string().ok())
+    {
+        c = c.service(s);
     }
 
     if let Some(m) = opts.get("mode").and_then(|v| v.clone().into_string().ok()) {

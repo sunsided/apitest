@@ -148,3 +148,56 @@ async fn a_chain_that_disagrees_with_the_message_is_ignored() {
     assert!(out.contains("× what JUnit says"), "{out}");
     assert!(!out.contains("something else"), "{out}");
 }
+
+/// A failure in a JavaScript suite names the suite file and its own lines:
+/// the first frame is the suite's call site, and no frame is apitest's.
+#[tokio::test(flavor = "multi_thread")]
+async fn js_stack_frames_name_the_suite_file() {
+    let dir = std::env::temp_dir().join(format!("apitest-js-frames-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("frames.js");
+    std::fs::write(
+        &file,
+        r#"const s = suite("frames");
+function fetchProfile(cx) {
+  return cx.http("GET", "/profile").expect(200);
+}
+s.test("request", (cx) => {
+  fetchProfile(cx);
+});
+s.test("assertion", (cx) => {
+  assert(false, "flag still off");
+});
+"#,
+    )
+    .unwrap();
+    let suites = apitest::script::js::load(&file, 1).unwrap();
+    // Nothing listens on the discard port, so the request fails in the native call.
+    let report = run_suite(
+        &suites[0],
+        &RunConfig::new("http://127.0.0.1:9").quiet(true),
+    )
+    .await;
+
+    let name = file.display().to_string();
+    for (test, first, then) in [(0, 3, Some(6)), (1, 9, None)] {
+        let Outcome::Failed { message, .. } = &report.tests[test].outcome else {
+            panic!("expected test {test} to fail")
+        };
+        let frames: Vec<&str> = message
+            .lines()
+            .filter(|l| l.trim_start().starts_with("at "))
+            .collect();
+        assert!(frames[0].contains(&format!("{name}:{first}:")), "{message}");
+        if let Some(line) = then {
+            assert!(frames[1].contains(&format!("{name}:{line}:")), "{message}");
+        }
+        assert!(
+            !message.contains("apitest:prelude") && !message.contains("eval_script"),
+            "{message}"
+        );
+        assert!(!message.contains("(native)"), "{message}");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
