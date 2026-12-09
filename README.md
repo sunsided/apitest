@@ -1124,6 +1124,17 @@ cd demo && cargo run -p apitest-cli -- run --events ndjson=../target/apitest/eve
 
 In Rust, set `RunConfig::events` to an `apitest::events::EventSink` and read `apitest::events::Event`s from its receiver; `run_suite` and `run_suites` send the run boundaries, and `apitest::events::observe_run` wraps a run that drives `run_suite_in` itself.
 
+### Terminal UI: `apitest tui`
+
+A prototype of the full-screen runner from the [design](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md). It is behind the CLI's `tui` feature, so a default build doesn't pull in ratatui:
+
+```bash
+cargo run -p apitest --example demo_server &
+cd demo && cargo run -p apitest-cli --features tui -- tui
+```
+
+It takes the files, config, variable, drift and `--only`/`--tags` flags of `apitest run`, loads and checks the same way, starts a run and follows it through the event stream. The project's `setup:` steps run once before the UI opens and are torn down after it closes. `?` lists the keys. `q` quits, and during a run waits for it to finish first. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
+
 ### One-off requests: `apitest call`
 
 `apitest call <service> <method> <path>` sends a single request without a suite or an OpenAPI spec. It reads the same `apitest.nova`, so services, named actors, vars, the User-Agent and tracing all apply.

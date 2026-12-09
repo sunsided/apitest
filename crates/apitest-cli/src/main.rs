@@ -12,6 +12,8 @@ mod drift;
 mod events;
 mod lifecycle;
 mod targets;
+#[cfg(feature = "tui")]
+mod tui;
 mod vars;
 
 use std::path::{Path, PathBuf};
@@ -171,6 +173,10 @@ impl RequestFlags {
 enum Cmd {
     /// Run suites functionally.
     Run(RunArgs),
+    /// Run suites in a full-screen terminal UI: follow them live and rerun
+    /// single tests, the failed ones or all.
+    #[cfg(feature = "tui")]
+    Tui(tui::Args),
     /// Run one test of a suite as a load scenario.
     Load(LoadArgs),
     /// Run the `setup` steps of apitest.nova and leave them in place: later
@@ -545,6 +551,11 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
         Cmd::Run(mut args) => {
             args.files = targets::sort(&mut args.common.config, args.files)?;
             run_tests(args, redactor, cli.color).await
+        }
+        #[cfg(feature = "tui")]
+        Cmd::Tui(mut args) => {
+            args.files = targets::sort(&mut args.common.config, args.files)?;
+            tui::run(args, redactor, cli.color).await
         }
         Cmd::Load(args) => run_load_test(args, redactor, cli.color).await,
         Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
