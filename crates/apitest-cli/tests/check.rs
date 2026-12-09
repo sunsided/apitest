@@ -35,10 +35,16 @@ s
 
 /// Runs `apitest <args> --lockfile apitest.lock.nova` in `dir`.
 fn apitest(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let mut all = args.to_vec();
+    all.extend(["--lockfile", "apitest.lock.nova"]);
+    apitest_bare(dir, &all)
+}
+
+/// Runs `apitest <args>` in `dir`, without a `--lockfile` flag.
+fn apitest_bare(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     let o: Output = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
         .current_dir(dir)
         .args(args)
-        .args(["--lockfile", "apitest.lock.nova"])
         .env("NO_COLOR", "1")
         .output()
         .unwrap();
@@ -120,4 +126,32 @@ fn pin_moves_the_lock_to_the_spec_without_a_run() {
     let (code, out) = apitest(&dir, &["check", "s.rhai"]);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("FAILED: 1 problem(s)"), "{out}");
+}
+
+/// Without `--lockfile`, both commands use the `lockfile:` the project config
+/// names, resolved against the config, as `apitest run` does.
+#[test]
+fn check_and_pin_use_the_configured_lockfile() {
+    let dir = project("configured");
+    std::fs::create_dir_all(dir.join("locks")).unwrap();
+    let lock = std::fs::read_to_string(dir.join("apitest.lock.nova"))
+        .unwrap()
+        .replace("spec.yaml", "../spec.yaml");
+    std::fs::write(dir.join("locks/api.lock.nova"), lock).unwrap();
+    std::fs::remove_file(dir.join("apitest.lock.nova")).unwrap();
+    std::fs::write(dir.join("apitest.nova"), "lockfile: locks/api.lock.nova\n").unwrap();
+
+    let (code, out) = apitest_bare(&dir, &["check", "s.rhai"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("op 'createInvoice' records status 500"),
+        "{out}"
+    );
+
+    let (code, out) = apitest_bare(&dir, &["contract", "pin"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("billing: op 'createInvoice' records status 500"),
+        "{out}"
+    );
 }
