@@ -563,7 +563,7 @@ impl PySuite {
     }
 
     /// Registers test `name` with `body(cx)` and its options.
-    #[pyo3(signature = (name, body, parallel=false, resources=None, timeout_ms=None, setup=None, teardown=None, tags=None))]
+    #[pyo3(signature = (name, body, parallel=false, resources=None, timeout_ms=None, setup=None, teardown=None, tags=None, interactive=false))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.add_test"
@@ -578,7 +578,14 @@ impl PySuite {
         setup: Option<Py<PyAny>>,
         teardown: Option<Py<PyAny>>,
         tags: Option<Vec<String>>,
-    ) {
+        interactive: bool,
+    ) -> PyResult<()> {
+        if parallel && interactive {
+            return Err(PyValueError::new_err(
+                "an interactive test cannot be parallel",
+            ));
+        }
+
         let mut opts = if parallel {
             TestOpts::parallel()
         } else {
@@ -589,11 +596,13 @@ impl PySuite {
         opts.setup = setup.map(py_unit_fn);
         opts.teardown = teardown.map(py_unit_fn);
         opts.tags = tags.unwrap_or_default();
+        opts.interactive = interactive;
 
         self.inner
             .lock()
             .unwrap()
             .add_test(name, opts, py_unit_fn(body));
+        Ok(())
     }
 
     /// Runs the suite and returns the report as a dict (`report["passed"]`).

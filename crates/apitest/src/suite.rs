@@ -85,6 +85,10 @@ pub struct TestOpts {
     pub teardown: Option<CtxFn<()>>,
     /// Free-form labels. Stored with the test; the runner does not interpret them.
     pub tags: Vec<String>,
+    /// The test needs a person (human-in-the-loop). The run's
+    /// [`InteractivePolicy`](crate::interactive::InteractivePolicy) decides whether
+    /// it runs, is skipped or fails. Interactive tests are serial.
+    pub interactive: bool,
 }
 
 impl TestOpts {
@@ -101,6 +105,16 @@ impl TestOpts {
     #[must_use]
     pub fn serial() -> Self {
         TestOpts::default()
+    }
+
+    /// Options for a serial test that needs a person; see
+    /// [`TestOpts::interactive`](field@TestOpts::interactive).
+    #[must_use]
+    pub fn interactive() -> Self {
+        TestOpts {
+            interactive: true,
+            ..Default::default()
+        }
     }
 
     /// Adds a named lock; see [`TestOpts::resources`].

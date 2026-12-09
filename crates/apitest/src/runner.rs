@@ -31,6 +31,7 @@ pub use drift::check_drift;
 pub(crate) use drift::drift_failure;
 
 use crate::contract::{Contract, DriftReport, DriftTarget, Lockfile};
+use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
@@ -617,8 +618,17 @@ async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut 
     }
 }
 
-/// [`run_suite_in`] before masking.
+/// [`run_suite_in`] before masking: the selected tests run, and the
+/// interactive tests the run's policy holds back are reported next to them.
 async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
+    let mut report = run_selected(suite, cfg, run).await;
+    add_held_back(suite, cfg, &mut report);
+    report
+}
+
+/// Runs the tests [`select_tests`] picks, with the suite's drift check,
+/// fixtures and hooks. Nothing of the suite runs when it picks none.
+async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
     let started = Instant::now();
     let suite = Arc::new(suite.clone());
     let selected = select_tests(&suite, cfg);
@@ -680,20 +690,60 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -
     report
 }
 
-/// Indices of the tests matching [`RunConfig::only`] (all tests if it is empty).
+/// Whether test `i` matches [`RunConfig::only`] (every test does if it is empty).
+fn matches_only(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
+    cfg.only.is_empty()
+        || cfg
+            .only
+            .iter()
+            .any(|f| suite.tests[i].name.contains(f.as_str()))
+}
+
+/// Whether the run's [`InteractivePolicy`] keeps test `i` from running.
+fn held_back(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
+    suite.tests[i].opts.interactive && cfg.interactive != InteractivePolicy::Ask
+}
+
+/// Indices of the tests that run: those matching [`RunConfig::only`], less
+/// the interactive ones the run's policy holds back.
 fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
     (0..suite.tests.len())
-        .filter(|&i| {
-            cfg.only.is_empty()
-                || cfg
-                    .only
-                    .iter()
-                    .any(|f| suite.tests[i].name.contains(f.as_str()))
-        })
+        .filter(|&i| matches_only(suite, cfg, i) && !held_back(suite, cfg, i))
         .collect()
 }
 
-/// Whether the run would run any test of `suite` (see [`RunConfig::only`]).
+/// Adds a report for every interactive test matching [`RunConfig::only`] that
+/// the run's policy holds back: skipped under `skip`, failed under `fail`.
+/// Reports stay in the suite's test order.
+fn add_held_back(suite: &Suite, cfg: &RunConfig, report: &mut SuiteReport) {
+    let outcome = match cfg.interactive {
+        InteractivePolicy::Ask => return,
+        InteractivePolicy::Skip => Outcome::Skipped {
+            reason: "interactive (non-interactive run)".into(),
+        },
+        InteractivePolicy::Fail => Outcome::Failed {
+            message: "the test needs a person, and the run's interactive policy is `fail`".into(),
+            chain: vec![],
+        },
+    };
+    let held: Vec<usize> = (0..suite.tests.len())
+        .filter(|&i| matches_only(suite, cfg, i) && held_back(suite, cfg, i))
+        .collect();
+    if held.is_empty() {
+        return;
+    }
+
+    report.not_run = false;
+    report
+        .tests
+        .extend(held.iter().map(|&i| test_report(suite, i, outcome.clone())));
+    report
+        .tests
+        .sort_by_key(|t| suite.tests.iter().position(|c| c.name == t.name));
+}
+
+/// Whether the run would run any test of `suite` (see [`RunConfig::only`]);
+/// interactive tests the run's policy holds back do not count.
 #[must_use]
 pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
     !select_tests(suite, cfg).is_empty()
@@ -716,6 +766,7 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
         not_run: false,
     };
     report.set_setup_error(error);
+    add_held_back(suite, cfg, &mut report);
     report.redact(&cfg.redactor);
     report
 }
@@ -724,17 +775,23 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
 fn skipped_reports(suite: &Suite, selected: &[usize], reason: &str) -> Vec<TestReport> {
     selected
         .iter()
-        .map(|&i| TestReport {
-            name: suite.tests[i].name.clone(),
-            id: suite.test_id(&suite.tests[i]),
-            steps: vec![],
-            outcome: Outcome::Skipped {
-                reason: reason.into(),
-            },
-            duration_ms: 0.0,
-            teardown_errors: vec![],
+        .map(|&i| {
+            let reason = reason.into();
+            test_report(suite, i, Outcome::Skipped { reason })
         })
         .collect()
+}
+
+/// The report of test `i`, which did not run, with `outcome`.
+fn test_report(suite: &Suite, i: usize, outcome: Outcome) -> TestReport {
+    TestReport {
+        name: suite.tests[i].name.clone(),
+        id: suite.test_id(&suite.tests[i]),
+        steps: vec![],
+        outcome,
+        duration_ms: 0.0,
+        teardown_errors: vec![],
+    }
 }
 
 /// One note per contract of `suite` that none of the selected drift targets

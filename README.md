@@ -1025,7 +1025,9 @@ Some checks need a person: reading an inbox, clicking a magic link, approving so
 3. `interactive:` in `apitest.nova`.
 4. Detection: `ask` only if stdin and stderr are terminals, no CI variable is set (`CI` other than empty, `0` or `false`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL`, `TF_BUILD`) and `APITEST_AGENT` is not set to a true value; otherwise `skip`.
 
-Under nextest the policy is always `skip`. The `interactive` test option and the pauses that use the policy follow in [#85](https://github.com/sunsided/apitest/issues/85).
+Under nextest the policy is always `skip`.
+
+A test that needs a person is marked interactive: `#[apitest::test(interactive)]` or `TestOpts::interactive()` in Rust, `interactive: true` in Rhai and JavaScript, `@s.test(interactive=True)` in Python, and `@interactive` (or `@manual`) in Gherkin. Under `skip` such a test is reported as skipped with the reason `interactive (non-interactive run)`, in the console, JSON and JUnit; under `fail` it fails; under `ask` it runs. A suite whose selected tests are all held back runs no fixtures and no setup. Interactive tests are serial, so `parallel` together with `interactive` is an error, and `apitest load` refuses an interactive scenario. Pausing inside a test (`cx.pause`, `cx.confirm`, `cx.ask`) follows in [#85](https://github.com/sunsided/apitest/issues/85).
 
 ## CLI
 
