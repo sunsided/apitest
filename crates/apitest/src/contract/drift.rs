@@ -641,26 +641,44 @@ fn list(values: &[&Value]) -> String {
         .join(", ")
 }
 
-/// The `properties` of `schema`, or an empty map.
+/// The `properties` of `schema`, including those of its `allOf`, `oneOf` and
+/// `anyOf` members (a field any branch documents is documented), or an empty
+/// map. The schema's own declaration of a name wins over a member's.
 fn props(schema: &Value) -> Map<String, Value> {
-    schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+    let mut out = Map::new();
+    for member in composed(schema, &["allOf", "oneOf", "anyOf"]) {
+        for (name, s) in props(member) {
+            out.entry(name).or_insert(s);
+        }
+    }
+
+    if let Some(own) = schema.get("properties").and_then(Value::as_object) {
+        out.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    out
 }
 
-/// The string entries of `schema.required`, or an empty set.
+/// The member schemas of `schema` under the given composition keywords.
+fn composed<'a>(schema: &'a Value, keywords: &[&str]) -> impl Iterator<Item = &'a Value> {
+    keywords
+        .iter()
+        .filter_map(|k| schema.get(*k).and_then(Value::as_array))
+        .flatten()
+}
+
+/// The string entries of `schema.required` and of its `allOf` members (all of
+/// which apply), or an empty set. `oneOf`/`anyOf` branches are left out: what
+/// one branch requires, another may not.
 fn required(schema: &Value) -> BTreeSet<String> {
-    schema
+    let own = schema
         .get("required")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string));
+    own.chain(composed(schema, &["allOf"]).flat_map(required))
+        .collect()
 }
 
 /// The JSON Schema `type`s of `schema`, as a set. `number` implies `integer`,
@@ -689,4 +707,53 @@ fn display_types(s: &BTreeSet<String>) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::contract::{Contract, OpUsage, Spec};
+
+    /// A body composed with `allOf` documents the fields of all its members:
+    /// the same spec on both sides has no drift, with or without usage.
+    #[test]
+    fn fields_of_all_of_members_are_documented() {
+        let doc = json!({
+            "openapi": "3.1.0", "info": { "version": "1.0.0" },
+            "paths": { "/things": { "post": {
+                "operationId": "create_thing",
+                "requestBody": { "required": true, "content": { "application/json": {
+                    "schema": { "$ref": "#/components/schemas/CreateThing" } } } },
+                "responses": { "200": { "description": "ok" } }
+            } } },
+            "components": { "schemas": {
+                "ThingBase": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+                "CreateThing": { "allOf": [
+                    { "$ref": "#/components/schemas/ThingBase" },
+                    { "type": "object", "properties": { "code": { "type": "string" } } }
+                ] }
+            } }
+        });
+        let contract = Contract::from_spec("demo", Spec::from_value(&doc, String::new()).unwrap());
+        let live = Spec::from_value(&doc, String::new()).unwrap();
+        let usage = [OpUsage {
+            op: "create_thing".into(),
+            request_fields: ["code".into(), "name".into()].into(),
+            ..Default::default()
+        }];
+
+        let with_usage = contract.diff(&live, Some(&usage), "live").findings;
+        assert!(with_usage.is_empty(), "{with_usage:?}");
+        let without = contract.diff(&live, None, "live").findings;
+        assert!(without.is_empty(), "{without:?}");
+
+        // A field the live side drops from a member is still reported.
+        let mut changed = doc.clone();
+        changed["components"]["schemas"]["CreateThing"]["allOf"][1]["properties"] = json!({});
+        let live = Spec::from_value(&changed, String::new()).unwrap();
+        let findings = contract.diff(&live, Some(&usage), "live").findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].location, "request.code");
+    }
 }
