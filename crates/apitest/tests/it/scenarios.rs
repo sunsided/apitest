@@ -403,19 +403,15 @@ async fn serial_tests_run_alone_and_parallel_tests_overlap() {
     let mut c = RunConfig::new("http://127.0.0.1:9");
     c.max_parallel = 8;
 
-    let started = Instant::now();
     let report = run_suite(&suite, &c).await;
     report.assert_passed();
 
+    // The gauges prove the schedule; no wall-clock bound, which fails on a
+    // loaded machine without saying anything about scheduling.
     assert_eq!(
         g.max_seen.load(Ordering::SeqCst),
         4,
         "parallel tests should overlap"
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(550),
-        "took {:?}",
-        started.elapsed()
     );
     assert_eq!(
         g.serial_saw_others.load(Ordering::SeqCst),
