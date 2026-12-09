@@ -173,3 +173,22 @@ def test_interactive_option_is_checked():
         assert report["passed"], report
     with pytest.raises(ValueError, match="maybe"):
         s.run("http://127.0.0.1:9", quiet=True, interactive="maybe")
+
+
+def test_interactive_tests_follow_the_policy():
+    s = apitest.Suite("manual")
+
+    @s.test(interactive=True)
+    def look_at_the_inbox(cx):
+        pass
+
+    skipped = s.run("http://127.0.0.1:9", quiet=True, interactive="skip")
+    assert skipped["passed"], skipped
+    assert skipped["tests"][0]["outcome"] == {
+        "status": "skipped",
+        "reason": "interactive (non-interactive run)",
+    }
+    failed = s.run("http://127.0.0.1:9", quiet=True, interactive="fail")
+    assert failed["tests"][0]["outcome"]["status"] == "failed", failed
+    with pytest.raises(ValueError, match="parallel"):
+        s.test(lambda cx: None, name="both", parallel=True, interactive=True)

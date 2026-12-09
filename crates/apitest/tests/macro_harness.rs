@@ -145,6 +145,16 @@ mod billing {
         Ok(())
     }
 
+    /// Needs a person: skipped unless the run may ask (a terminal outside CI).
+    #[apitest::test(interactive)]
+    #[expect(
+        clippy::unused_async,
+        reason = "the test macro only accepts `async fn`"
+    )]
+    async fn checked_by_a_person(_cx: Ctx) -> Result<()> {
+        Ok(())
+    }
+
     /// A serial test sees exactly the two EUR invoices it created, nothing from other tests.
     #[apitest::test(serial)]
     async fn listing_sees_exactly_what_this_test_created(cx: Ctx) -> Result<()> {

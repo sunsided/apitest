@@ -16,6 +16,7 @@ mod demo;
 mod diagnostics;
 #[cfg(all(feature = "axum", feature = "rhai", feature = "js"))]
 mod headers;
+mod interactive;
 mod props;
 #[cfg(all(feature = "axum", feature = "load", feature = "rhai", feature = "js"))]
 mod scenarios;
