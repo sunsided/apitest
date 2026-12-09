@@ -37,6 +37,7 @@ pub mod digest;
 pub mod dotenv;
 pub mod dsl;
 pub mod http;
+pub mod interactive;
 pub mod lifecycle;
 pub mod redact;
 pub mod report;

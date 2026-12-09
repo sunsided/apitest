@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.4
+@schema apitest-config@0.2.5
 @root Config
 
 record Config:
@@ -44,6 +44,10 @@ record Config:
   # What a run does when an earlier run was aborted before its teardown:
   # run that teardown first (default), ignore it, or fail.
   stale?: Stale
+  # Tests that need a person: ask at the terminal, skip them, or fail them.
+  # Default: ask with a terminal and no CI or coding agent, else skip.
+  # --interactive / --skip-interactive and APITEST_INTERACTIVE win.
+  interactive?: Interactive
 
 # One step of `setup:` or `teardown:`: exactly one of the two fields.
 record RunStep:
@@ -54,6 +58,8 @@ record RunStep:
   suite?: string @len(1..)
 
 enum Stale = teardown | ignore | fail
+
+enum Interactive = ask | skip | fail
 
 record Drift:
   # Targets checked by default: `live` (each contract's live spec), names from

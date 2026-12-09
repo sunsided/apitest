@@ -21,6 +21,7 @@ use clap::{Args, ColorChoice, Parser, Subcommand};
 use apitest::config::ProjectConfig;
 use apitest::contract::{Contract, DriftReport, Spec};
 use apitest::diagnostic;
+use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
 use apitest::report::junit_xml;
@@ -82,9 +83,37 @@ struct Common {
     /// Suppress `cx.log()` output.
     #[arg(long, short = 'q')]
     quiet: bool,
+    /// What to do with tests that need a person.
+    #[command(flatten)]
+    interactive: InteractiveFlags,
     /// Variables, redaction, User-Agent and tracing.
     #[command(flatten)]
     request: RequestFlags,
+}
+
+/// `--interactive` / `--skip-interactive`.
+#[derive(Args, Clone)]
+struct InteractiveFlags {
+    /// Ask at the terminal in tests that need a person, even where a run
+    /// would skip them (CI, coding agent). Fails without a terminal.
+    #[arg(long, conflicts_with = "skip_interactive")]
+    interactive: bool,
+    /// Skip tests that need a person instead of asking.
+    #[arg(long, visible_alias = "non-interactive")]
+    skip_interactive: bool,
+}
+
+impl InteractiveFlags {
+    /// The policy the flags force, if any.
+    fn policy(&self) -> Option<InteractivePolicy> {
+        if self.interactive {
+            Some(InteractivePolicy::Ask)
+        } else if self.skip_interactive {
+            Some(InteractivePolicy::Skip)
+        } else {
+            None
+        }
+    }
 }
 
 /// Request-level options shared by every subcommand that sends requests.
@@ -397,6 +426,10 @@ fn run_config(
     cfg.check_drift = !common.no_drift_check;
     common.drift.apply(&mut cfg)?;
     cfg.quiet = common.quiet;
+    cfg.interactive = InteractivePolicy::from_process(
+        common.interactive.policy(),
+        project.and_then(|p| p.interactive),
+    )?;
     common.request.apply(&mut cfg, project)?;
 
     Ok(cfg)
