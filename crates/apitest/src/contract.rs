@@ -226,7 +226,8 @@ fn server_path(doc: &Value) -> String {
         }
     }
 
-    // `scheme://host/path` and protocol-relative `//host/path` both carry a host.
+    // `scheme://host/path` and protocol-relative `//host/path` carry a host
+    // before the path; any other URL (`/api`, `api`) is all path.
     let authority = url
         .split_once("://")
         .map(|(_, rest)| rest)
