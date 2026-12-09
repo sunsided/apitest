@@ -441,7 +441,16 @@ signing_keys:
     key: "${WEBHOOK_SIGNING_SECRET}"  # the shared secret in base64, here from a variable
 ```
 
-Then `r.verify_signature()` (Rhai, Python), `r.verifySignature()` (JavaScript) or `resp.verify_signature_with_run_keys()?` (Rust) reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components and verifies each signature with the key its `keyid` names. Python passes the keys as `s.run(base_url, signing_keys={"webhooks": {"alg": "hmac-sha256", "key": "${WEBHOOK_SIGNING_SECRET}"}})`, and Rust code with keys at hand calls `resp.verify_signature(&keys)?` with an `apitest::signature::SigningKeys` map. `${NAME}` in a key is resolved like in actors: a run whose keys name an unset variable stops before the first test, and an `hmac-sha256` secret is masked in logs and reports.
+Keys a service publishes as a JSON Web Key Set go into `signing_jwks:`, a list of URLs (`${NAME}` allowed). A signature's `keyid` is looked up in `signing_keys:` first, then in each JWKS by `kid`:
+
+```yaml
+signing_jwks:
+  - "${IDP_URL}/.well-known/jwks.json"
+```
+
+Each JWKS is fetched once per run, when a signature first needs a key, and a failed fetch fails every verification of the run with its URL (without the query) and the reason. The algorithm follows from the JWK: `OKP`/`Ed25519` is `ed25519`, `EC` with `P-256` or `P-384` is `ecdsa-p256-sha256` or `ecdsa-p384-sha384`, `RSA` with `alg: PS512` or `RS256` is `rsa-pss-sha512` or `rsa-v1_5-sha256` (an RSA JWK without `alg` cannot be used, since the key does not say which padding it signs with), and `oct` is `hmac-sha256`, whose secret is then masked in logs and reports. ML-DSA has no finished JWK form yet, so ML-DSA keys go into `signing_keys:`. A `keyid` found nowhere is reported with the sources searched (`unknown keyid 'x': not in signing_keys or the JWKS at https://…`), and a JWK that cannot be used says why.
+
+Then `r.verify_signature()` (Rhai, Python), `r.verifySignature()` (JavaScript) or `resp.verify_signature_with_run_keys().await?` (Rust) reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components and verifies each signature with the key its `keyid` names. Python passes the keys as `s.run(base_url, signing_keys={"webhooks": {"alg": "hmac-sha256", "key": "${WEBHOOK_SIGNING_SECRET}"}}, signing_jwks=["https://idp.example/.well-known/jwks.json"])`, and Rust code with keys at hand calls `resp.verify_signature(&keys)?` with an `apitest::signature::SigningKeys` map. `${NAME}` in a key is resolved like in actors: a run whose keys name an unset variable stops before the first test, and an `hmac-sha256` secret is masked in logs and reports.
 
 The covered components can be `@status`, header fields of the response, header fields of the request with `;req`, and the request's `@method`, `@scheme`, `@authority`, `@path`, `@query`, `@query-param;name=..`, `@target-uri` and `@request-target`. Request components are accepted with or without `;req`, since some services leave it out. The query is the one the request was sent with; it is recorded in `r.request.query` (`Response::request.query`) and, as before, never shown in reports or error messages.
 

@@ -106,6 +106,10 @@ pub struct RunConfig {
     /// and an HMAC secret registered with [`RunConfig::redactor`], when the
     /// keys are used ([`crate::Ctx::signing_keys`]).
     pub signing_keys: crate::signature::SigningKeys,
+    /// URLs of JSON Web Key Sets (`signing_jwks:` in `apitest.nova`) whose keys
+    /// verify signatures by `kid` after [`RunConfig::signing_keys`]; fetched
+    /// once per run when first needed. `${NAME}` is resolved.
+    pub signing_jwks: Vec<String>,
     /// What the run does with tests that need a person. Defaults to `Skip`, so
     /// a run never blocks; the CLI, the harness and Python resolve it with
     /// [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process).
@@ -142,6 +146,7 @@ impl Default for RunConfig {
             auth: BTreeMap::new(),
             actors: BTreeMap::new(),
             signing_keys: BTreeMap::new(),
+            signing_jwks: vec![],
             interactive: crate::interactive::InteractivePolicy::Skip,
             events: None,
         }
@@ -202,6 +207,13 @@ impl RunConfig {
             base_url: base_url.into(),
             ..Default::default()
         }
+    }
+
+    /// Adds JSON Web Key Set URLs to [`RunConfig::signing_jwks`].
+    #[must_use]
+    pub fn signing_jwks(mut self, urls: impl IntoIterator<Item = String>) -> Self {
+        self.signing_jwks.extend(urls);
+        self
     }
 
     /// Registers a named service, e.g. `.service("hub", hub_server.base_url())`.
@@ -375,6 +387,7 @@ pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>>
         trace_parent,
         contracts,
         validate_counter: AtomicU64::default(),
+        jwks: tokio::sync::OnceCell::new(),
     }))
 }
 

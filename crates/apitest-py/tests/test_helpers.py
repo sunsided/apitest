@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import http.server
+import json
 import threading
 import time
 
@@ -169,10 +170,19 @@ SIGNING_SECRET = b"a-shared-signing-secret"
 
 class _Signed(http.server.BaseHTTPRequestHandler):
     """Signs its responses (RFC 9421, hmac-sha256) over the status and the request's query;
-    correctly at /signed, with another key at /forged."""
+    correctly at /signed, with another key at /forged. /jwks.json publishes the key as an oct JWK."""
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
+        if path == "/jwks.json":
+            k = base64.urlsafe_b64encode(SIGNING_SECRET).decode().rstrip("=")
+            body = json.dumps({"keys": [{"kty": "oct", "kid": "k", "k": k}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         params = '("@status" "@query";req);created=1700000000;keyid="k";alg="hmac-sha256"'
         base = f'"@status": 200\n"@query";req: ?{query}\n"@signature-params": {params}'
         key = SIGNING_SECRET if path == "/signed" else b"another-key"
@@ -252,3 +262,26 @@ def test_interactive_tests_follow_the_policy():
     assert failed["tests"][0]["outcome"]["status"] == "failed", failed
     with pytest.raises(ValueError, match="parallel"):
         s.test(lambda cx: None, name="both", parallel=True, interactive=True)
+
+
+def test_signing_keys_come_from_a_jwks():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Signed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s = apitest.Suite("jwks")
+
+    @s.test
+    def signed(cx):
+        cx.http("GET", "/signed").verify_signature()
+
+    @s.test
+    def forged(cx):
+        cx.http("GET", "/forged").verify_signature()
+
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        report = s.run(base, quiet=True, signing_jwks=[f"{base}/jwks.json"])
+    finally:
+        server.shutdown()
+    outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
+    assert outcomes["signed"]["status"] == "passed", outcomes
+    assert "is invalid over:" in outcomes["forged"]["message"], outcomes

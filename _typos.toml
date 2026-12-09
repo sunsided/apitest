@@ -9,8 +9,9 @@ extend-exclude = [
 ]
 
 [default]
-# Hex trace/span ids (`00f067aa0ba902b7`) are not words.
-extend-ignore-re = ["\\b[0-9a-f]{16,}\\b"]
+# Hex trace/span ids (`00f067aa0ba902b7`) are not words, and neither are
+# quoted base64url key material of 40+ characters (JWK members in tests).
+extend-ignore-re = ["\\b[0-9a-f]{16,}\\b", "\"[A-Za-z0-9_-]{40,}\""]
 
 [default.extend-words]
 # Project-specific words typos flags wrongly, e.g. `ser = "ser"`. Keep each entry justified.
