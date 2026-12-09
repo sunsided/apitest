@@ -93,6 +93,11 @@ pub struct RunConfig {
     /// Directory for caching drift-check results across processes of one run
     /// (set automatically by the harness under nextest, where every test is a process).
     pub drift_cache: Option<PathBuf>,
+    /// Keys response signatures are verified with, by `keyid`
+    /// (`signing_keys:` in `apitest.nova`). `${NAME}` in a key is resolved,
+    /// and an HMAC secret registered with [`RunConfig::redactor`], when the
+    /// keys are used ([`crate::Ctx::signing_keys`]).
+    pub signing_keys: crate::signature::SigningKeys,
 }
 
 impl Default for RunConfig {
@@ -120,6 +125,7 @@ impl Default for RunConfig {
             tracing: crate::trace::TracingConfig::default(),
             auth: BTreeMap::new(),
             actors: BTreeMap::new(),
+            signing_keys: BTreeMap::new(),
         }
     }
 }

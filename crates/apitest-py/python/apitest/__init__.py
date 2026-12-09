@@ -188,7 +188,8 @@ class Suite:
 
     def run(self, base_url: str, **kwargs: Any) -> dict:
         """Runs the suite; returns the report dict. kwargs: vars, lockfile, update_lock,
-        check_drift, only, max_parallel, junit, quiet."""
+        check_drift, only, max_parallel, junit, quiet, signing_keys (keyid -> {"alg", "key"},
+        as signing_keys: in apitest.nova)."""
         return self._native.run(base_url, **kwargs)
 
     def check(self, base_url: str, **kwargs: Any) -> dict:
@@ -200,7 +201,7 @@ class Suite:
 
     def load(self, test: str, base_url: str, **kwargs: Any) -> dict:
         """Runs one test as a load scenario. kwargs: vus, duration, iterations, stages,
-        thresholds, vars, validate_every."""
+        thresholds, vars, validate_every, signing_keys."""
         return self._native.load(test, base_url, **kwargs)
 
 

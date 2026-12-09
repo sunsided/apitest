@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.4
+@schema apitest-config@0.2.5
 @root Config
 
 record Config:
@@ -44,6 +44,18 @@ record Config:
   # What a run does when an earlier run was aborted before its teardown:
   # run that teardown first (default), ignore it, or fail.
   stale?: Stale
+  # Keys response signatures (RFC 9421) are verified with, by keyid:
+  # r.verify_signature() in scripts, verify_signature_with_run_keys() in Rust.
+  signing_keys?: map<string, SigningKey>
+
+record SigningKey:
+  # ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha512,
+  # rsa-v1_5-sha256, hmac-sha256, ml-dsa-44, ml-dsa-65 or ml-dsa-87.
+  alg: string @len(1..)
+  # PEM, or base64 of the DER SubjectPublicKeyInfo or the raw public key; for
+  # hmac-sha256 the shared secret in base64. May reference variables:
+  # "${SIGNING_SECRET}". An hmac-sha256 key is masked in logs and reports.
+  key: string @len(1..)
 
 # One step of `setup:` or `teardown:`: exactly one of the two fields.
 record RunStep:

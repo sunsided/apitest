@@ -88,6 +88,7 @@ function __resp([json, bytes]) {
   // Not enumerable, so JSON.stringify (cx.set, assertEq, return values) skips it.
   Object.defineProperty(r, "bytes", { value: bytes, enumerable: false });
   r.verifyDigest = () => __verifyDigest(JSON.stringify(r.headers), __latin1(bytes));
+  r.verifySignature = () => __verifySignature(JSON.stringify({ status: r.status, headers: r.headers, request: r.request }));
   r.expect = function (status, message) {
     if (r.status !== status) throw new Error(`${message == null ? "" : message + ": "}expected status ${status}, got ${r.status}: ${String(r.text).slice(0, 300)}`);
     return r;
@@ -501,8 +502,8 @@ fn arg_bytes(s: &str, is_bytes: bool) -> Vec<u8> {
     }
 }
 
-/// Installs the natives behind the prelude's `hash`, `hmac`, `hex`, `base64`
-/// and `response.verifyDigest()`.
+/// Installs the natives behind the prelude's `hash`, `hmac`, `hex` and
+/// `base64`.
 fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
     g.set(
@@ -549,7 +550,13 @@ fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |b: String, is_bytes: bool| {
             crate::digest::base64(&arg_bytes(&b, is_bytes))
         })?,
-    )?;
+    )
+}
+
+/// Installs the natives behind the prelude's `response.verifyDigest()` and
+/// `response.verifySignature()`.
+fn install_verify_globals(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    let g = ctx.globals();
     g.set(
         "__verifyDigest",
         Function::new(
@@ -560,6 +567,15 @@ fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                     .map_err(|e| throw(&ctx, &e))
             },
         )?,
+    )?;
+    g.set(
+        "__verifySignature",
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, parts: String| {
+            let parts = parse_json(&ctx, &parts)?;
+            super::signed_parts(&parts)
+                .and_then(|r| super::verify_signature(&r))
+                .map_err(|e| throw(&ctx, &e))
+        })?,
     )
 }
 
@@ -685,11 +701,9 @@ fn worker_main(
             continue;
         }
 
-        let result = super::with_cancel(
-            job.stop.clone(),
-            job.sync.cx.config().redactor.clone(),
-            || run_job(&context, &job, pool, idx),
-        );
+        let result = super::with_cancel(job.stop.clone(), job.sync.cx.clone(), || {
+            run_job(&context, &job, pool, idx)
+        });
         let _ = job.reply.send(result);
     }
 }
@@ -724,6 +738,7 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
             )
             .map_err(|e| js_error(&ctx, &e))?;
         install_digest_globals(&ctx).map_err(|e| js_error(&ctx, &e))?;
+        install_verify_globals(&ctx).map_err(|e| js_error(&ctx, &e))?;
         ctx.eval_with_options::<(), _>(PRELUDE, named(PRELUDE_NAME))
             .map_err(|e| js_error(&ctx, &e))
             .context("prelude")?;

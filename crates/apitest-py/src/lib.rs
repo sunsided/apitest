@@ -151,6 +151,13 @@ impl PyResponse {
             .map_err(|e| PyAssertionError::new_err(format!("{e:#}")))
     }
 
+    /// Verifies the response's HTTP message signatures (RFC 9421) with the
+    /// run's `signing_keys`; raises `AssertionError` with the reason.
+    fn verify_signature(&self) -> PyResult<()> {
+        apitest::script::verify_signature(&self.response)
+            .map_err(|e| PyAssertionError::new_err(format!("{e:#}")))
+    }
+
     /// Same as the `body` property, as a method for `requests`-style code.
     fn json<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.body(py)
@@ -416,15 +423,22 @@ fn runtime() -> PyResult<tokio::runtime::Runtime> {
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// A run configuration for `base_url` with the `vars` dict applied.
+/// A run configuration for `base_url` with the `vars` dict and the
+/// `signing_keys` dict (keyid -> `{"alg", "key"}`) applied.
 ///
 /// Non-string variable values are stored as their JSON text.
 fn base_config(
     py: Python<'_>,
     base_url: String,
     vars: Option<&Bound<'_, PyDict>>,
+    signing_keys: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<RunConfig> {
     let mut cfg = RunConfig::new(base_url);
+    if let Some(keys) = signing_keys {
+        cfg.signing_keys = serde_json::from_value(to_json(py, keys.as_any())?)
+            .map_err(|e| PyValueError::new_err(format!("signing_keys: {e}")))?;
+    }
+
     if let Some(v) = vars
         && let Value::Object(m) = to_json(py, v.as_any())?
     {
@@ -587,7 +601,7 @@ impl PySuite {
     }
 
     /// Runs the suite and returns the report as a dict (`report["passed"]`).
-    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false))]
+    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false, signing_keys=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.run"
@@ -604,8 +618,9 @@ impl PySuite {
         max_parallel: Option<usize>,
         junit: Option<String>,
         quiet: bool,
+        signing_keys: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = base_config(py, base_url, vars)?
+        let mut cfg = base_config(py, base_url, vars, signing_keys)?
             .quiet(quiet)
             .update_lock(update_lock);
         cfg.check_drift = check_drift;
@@ -638,7 +653,7 @@ impl PySuite {
 
     /// Runs one test as a load scenario.
     /// Either `duration` ("10s"), `iterations` (shared budget) or `stages` ([("10s", 20), ("5s", 0)]).
-    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100))]
+    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, signing_keys=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.load"
@@ -655,8 +670,9 @@ impl PySuite {
         thresholds: Option<Vec<String>>,
         vars: Option<&Bound<'py, PyDict>>,
         validate_every: u64,
+        signing_keys: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = base_config(py, base_url, vars)?.quiet(true);
+        let mut cfg = base_config(py, base_url, vars, signing_keys)?.quiet(true);
         cfg.validate_every = validate_every;
 
         let executor = load_executor(vus, duration, iterations, stages).map_err(|e| rt_err(&e))?;

@@ -429,19 +429,23 @@ actors:
 
 ### Response signatures
 
-Rust suites can check HTTP message signatures (RFC 9421) on responses. `resp.verify_signature(&keys)?` reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components (`@status`, header fields, `;req` header fields of the request, and `@method`, `@scheme`, `@authority` and `@path` of the request, with or without `;req`) and verifies each signature with the key its `keyid` names:
+Suites can check HTTP message signatures (RFC 9421) on responses. The keys go into `apitest.nova` by the `keyid` the service signs with:
 
-```rust
-use apitest::signature::{KeyAlgorithm, SigningKey, SigningKeys};
-
-let keys = SigningKeys::from([("5c99a490".to_string(), SigningKey {
-    alg: KeyAlgorithm::Ed25519,
-    key: "MCowBQYDK2VwAyEA…".into(), // PEM, or base64 of the SPKI DER or the raw key
-})]);
-resp.verify_signature(&keys)?;
+```yaml
+signing_keys:
+  5c99a490:
+    alg: ed25519
+    key: "MCowBQYDK2VwAyEA…"          # PEM, or base64 of the SPKI DER or the raw public key
+  webhooks:
+    alg: hmac-sha256
+    key: "${WEBHOOK_SIGNING_SECRET}"  # the shared secret in base64, here from a variable
 ```
 
-The algorithms are `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, `rsa-v1_5-sha256` and `hmac-sha256` (the key is the shared secret in base64, masked in reports), and the post-quantum ML-DSA (FIPS 204) as `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`, which are not in the RFC 9421 registry yet and so are named by the key. A signature whose `alg` differs from the key's, a `created` time in the future, a passed `expires` time, an unknown `keyid` and a missing covered header fail with the reason; an invalid signature fails with the signature base it was checked over. `@query`, `@query-param`, `@target-uri` and `@request-target` are refused, since the request's query string is not recorded. `nonce` is not checked, so a replayed response verifies. A signature only protects the body if it covers `content-digest`; check that digest as in [Response digests](#response-digests).
+Then `r.verify_signature()` (Rhai, Python), `r.verifySignature()` (JavaScript) or `resp.verify_signature_with_run_keys()?` (Rust) reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components and verifies each signature with the key its `keyid` names. Python passes the keys as `s.run(base_url, signing_keys={"webhooks": {"alg": "hmac-sha256", "key": "${WEBHOOK_SIGNING_SECRET}"}})`, and Rust code with keys at hand calls `resp.verify_signature(&keys)?` with an `apitest::signature::SigningKeys` map. `${NAME}` in a key is resolved like in actors: a run whose keys name an unset variable stops before the first test, and an `hmac-sha256` secret is masked in logs and reports.
+
+The covered components can be `@status`, header fields of the response, header fields of the request with `;req`, and the request's `@method`, `@scheme`, `@authority`, `@path`, `@query`, `@query-param;name=..`, `@target-uri` and `@request-target`. Request components are accepted with or without `;req`, since some services leave it out. The query is the one the request was sent with; it is recorded in `r.request.query` (`Response::request.query`) and, as before, never shown in reports or error messages.
+
+The algorithms are `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, `rsa-v1_5-sha256` and `hmac-sha256`, and the post-quantum ML-DSA (FIPS 204) as `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`, which are not in the RFC 9421 registry yet and so are named by the key. A signature whose `alg` differs from the key's, a `created` time in the future, a passed `expires` time, an unknown `keyid` and a missing covered header fail with the reason; an invalid signature fails with the signature base it was checked over. `nonce` is not checked, so a replayed response verifies. A signature only protects the body if it covers `content-digest`; check that digest as in [Response digests](#response-digests).
 
 ### Response digests
 

@@ -200,6 +200,9 @@ pub struct ProjectConfig {
     pub teardown: Vec<RunStep>,
     /// What to do about an aborted earlier run.
     pub stale: Stale,
+    /// Keys response signatures are verified with, by `keyid`; `${VAR}` in a
+    /// key is resolved when it is used.
+    pub signing_keys: crate::signature::SigningKeys,
     /// Directory the file was loaded from; relative paths resolve against it.
     #[serde(skip)]
     pub root: PathBuf,
@@ -308,7 +311,7 @@ impl ProjectConfig {
     /// Applies this config on top of `base`. Set scalar fields replace the
     /// base value; maps (`services`, `auth`, `actors`, and `vars` into
     /// [`RunConfig::var_defaults`]) are merged, with this config winning on
-    /// equal keys. Drift targets are merged per contract, and a non-empty
+    /// equal keys; `signing_keys` merges the same way. Drift targets are merged per contract, and a non-empty
     /// `drift.against` replaces the base selection. `redact:` patterns are added
     /// to the base's redactor. `.env` files are not read here (see
     /// [`ProjectConfig::env_files`] and [`RunConfig::load_env_file`]).
@@ -356,6 +359,7 @@ impl ProjectConfig {
 
         base.auth.extend(self.auth.clone());
         base.actors.extend(self.actors.clone());
+        base.signing_keys.extend(self.signing_keys.clone());
         self.apply_drift(&mut base);
 
         Ok(base)
@@ -636,8 +640,33 @@ auth:
     }
 
     #[test]
+    fn signing_keys_in_config() {
+        let cfg = ProjectConfig::parse(
+            "signing_keys:\n  k1:\n    alg: ml-dsa-65\n    key: \"${PUB}\"\n  k2:\n    alg: hmac-sha256\n    key: c2VjcmV0\n",
+            "apitest.nova",
+        )
+        .unwrap();
+        let run = cfg.apply(RunConfig::default()).unwrap();
+        assert_eq!(
+            run.signing_keys["k1"].alg,
+            crate::signature::KeyAlgorithm::MlDsa65
+        );
+        assert_eq!(run.signing_keys["k1"].key, "${PUB}");
+
+        let err = ProjectConfig::parse(
+            "signing_keys:\n  k:\n    alg: rsa-v1_5-sha1\n    key: x\n",
+            "apitest.nova",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown signature algorithm"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn older_schema_versions_still_load() {
-        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3"] {
+        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4"] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");
