@@ -1123,6 +1123,118 @@ async fn redirects_to_another_host_carry_no_credentials() {
         .assert_passed();
 }
 
+/// A server for the digest tests: RFC 9530's example body with its right
+/// `Content-Digest` at `/doc`, with a wrong one at `/bad`, and three bytes that
+/// are not UTF-8 at `/bin`.
+async fn digest_server() -> TestServer {
+    use axum::routing::get;
+
+    const DOC: &str = r#"{"hello": "world"}"#;
+    let sha256 = "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:";
+    let wrong = "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:";
+    TestServer::axum(
+        axum::Router::new()
+            .route(
+                "/doc",
+                get(move || async move { ([("content-digest", sha256)], DOC) }),
+            )
+            .route(
+                "/bad",
+                get(move || async move { ([("content-digest", wrong)], DOC) }),
+            )
+            .route("/bin", get(|| async { vec![0_u8, 255, 128] })),
+    )
+    .await
+    .unwrap()
+}
+
+/// The JavaScript half of [`scripts_hash_the_body_bytes_and_verify_digests`].
+const DIGEST_JS: &str = r#"
+        const s = suite("js");
+        s.test("bytes", (cx) => {
+            const r = cx.http("GET", "/doc").expect(200);
+            assert(r.bytes instanceof Uint8Array && r.bytes.length === 18);
+            assertEq(base64(hash("sha-256", r.bytes)), "X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=");
+            assertEq(base64(hash("SHA256", r.text)), base64(hash("sha-256", r.bytes)));
+            r.verifyDigest();
+            assert(!JSON.stringify(r).includes("bytes"));
+            cx.set("r", r);
+            const b = cx.http("GET", "/bin").bytes;
+            assertEq(Array.from(b), [0, 255, 128]);
+            assertEq(hex(b), "00ff80");
+            assertEq(base64(b), "AP+A");
+            const rfc4231 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+            assertEq(hex(hmac("sha-256", "Jefe", "what do ya want for nothing?")), rfc4231);
+            assertEq(hex(hmac("sha-256", new Uint8Array([74, 101, 102, 101]), "what do ya want for nothing?")), rfc4231);
+        });
+        s.test("mismatch", (cx) => { cx.http("GET", "/bad").verifyDigest(); });
+        s.test("unknown", () => { hash("md6", "x"); });
+        s.test("leak", () => { hmac("sha-256", "hmac-key-12345", "x"); throw new Error("key was hmac-key-12345"); });
+    "#;
+
+/// The Rhai half of [`scripts_hash_the_body_bytes_and_verify_digests`].
+const DIGEST_RHAI: &str = r#"
+        let s = suite("rhai");
+        s.test("bytes", |cx| {
+            let r = cx.http("GET", "/doc").expect(200);
+            assert(type_of(r.bytes) == "blob" && r.bytes.len() == 18);
+            assert_eq(base64(hash("sha-256", r.bytes)), "X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=");
+            assert_eq(base64(hash("SHA256", r.text)), base64(hash("sha-256", r.bytes)));
+            r.verify_digest();
+            cx.set("r", r);
+            let b = cx.http("GET", "/bin").bytes;
+            assert_eq(hex(b), "00ff80");
+            assert_eq(base64(b), "AP+A");
+            let rfc4231 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+            assert_eq(hex(hmac("sha-256", "Jefe", "what do ya want for nothing?")), rfc4231);
+            assert_eq(hex(hmac("sha-256", "Jefe".to_blob(), "what do ya want for nothing?")), rfc4231);
+        });
+        s.test("mismatch", |cx| { cx.http("GET", "/bad").verify_digest(); });
+        s.test("unknown", |cx| { hash("md6", "x"); });
+        s.test("leak", |cx| { hmac("sha-256", "hmac-key-12345", "x"); throw "key was hmac-key-12345"; });
+        s
+    "#;
+
+/// Scripts see the body bytes natively and hash, HMAC and encode them, check
+/// a response's digest, and get HMAC keys masked.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_hash_the_body_bytes_and_verify_digests() {
+    let srv = digest_server().await;
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(DIGEST_JS, here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(DIGEST_RHAI, here).unwrap());
+
+    let c = RunConfig::new(srv.base_url()).quiet(true);
+    for s in &suites {
+        let report = run_suite(s, &c).await;
+        let failure = |i: usize| match &report.tests[i].outcome {
+            Outcome::Failed { message, .. } => message.clone(),
+            o => panic!("{}: test {i} did not fail: {o:?}", s.name),
+        };
+        assert_eq!(
+            report.tests[0].outcome,
+            Outcome::Passed,
+            "{}",
+            report.render()
+        );
+        assert!(
+            failure(1).contains("Content-Digest sha-256 mismatch"),
+            "{}",
+            failure(1)
+        );
+        assert!(
+            failure(2).contains("unknown hash algorithm 'md6'"),
+            "{}",
+            failure(2)
+        );
+        assert!(
+            failure(3).contains("key was ***") && !failure(3).contains("hmac-key-12345"),
+            "{}",
+            failure(3)
+        );
+    }
+}
+
 /// A fresh directory under the system temp dir for Rhai suite files, unique to `name`.
 fn rhai_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("apitest-rhai-{name}-{}", std::process::id()));

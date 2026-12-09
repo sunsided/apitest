@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use rquickjs::context::EvalOptions;
-use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime};
+use rquickjs::convert::List;
+use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, TypedArray};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -82,7 +83,11 @@ globalThis.suite = function (name) {
   };
   return api;
 };
-function __resp(r) {
+function __resp([json, bytes]) {
+  const r = JSON.parse(json);
+  // Not enumerable, so JSON.stringify (cx.set, assertEq, return values) skips it.
+  Object.defineProperty(r, "bytes", { value: bytes, enumerable: false });
+  r.verifyDigest = () => __verifyDigest(JSON.stringify(r.headers), __latin1(bytes));
   r.expect = function (status, message) {
     if (r.status !== status) throw new Error(`${message == null ? "" : message + ": "}expected status ${status}, got ${r.status}: ${String(r.text).slice(0, 300)}`);
     return r;
@@ -103,9 +108,9 @@ function __cx(n) {
     totp: (secret, opts) => n.totp(String(secret), JSON.stringify(opts ?? null)),
     totpUri: (uri) => n.totpUri(String(uri)),
     auth: (a) => n.auth(JSON.stringify(a)),
-    http: (m, p, o) => __resp(JSON.parse(n.http(m, p, JSON.stringify(o ?? {})))),
-    call: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
-    op: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
+    http: (m, p, o) => __resp(n.http(m, p, JSON.stringify(o ?? {}))),
+    call: (c, op, o) => __resp(n.call(c, op, JSON.stringify(o ?? {}))),
+    op: (c, op, o) => __resp(n.call(c, op, JSON.stringify(o ?? {}))),
     sleep: (ms) => __sleep(Number(ms)),
     defer: (f) => { if (typeof f !== "function") throw new TypeError("defer: expected a function"); const id = __nextDyn++; __dyn.set(id, f); n.defer(id); },
   };
@@ -129,6 +134,22 @@ globalThis.assertEq = (a, b, m) => {
 globalThis.unique = (prefix) => __unique(String(prefix));
 globalThis.uniqueEmail = (prefix) => `${__unique(String(prefix))}@example.test`;
 globalThis.sleep = (ms) => __sleep(Number(ms));
+// Bytes cross into native code as a string of char codes 0-255: QuickJS gives
+// native code no safe view of a Uint8Array.
+const __latin1 = (b) => {
+  let s = "";
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+  return s;
+};
+const __bytes = (x, what) => {
+  if (typeof x === "string") return [x, false];
+  if (x instanceof Uint8Array) return [__latin1(x), true];
+  throw new TypeError(`${what} must be a string or a Uint8Array`);
+};
+globalThis.hash = (alg, data) => __hash(String(alg), ...__bytes(data, "hash: data"));
+globalThis.hmac = (alg, key, data) => __hmac(String(alg), ...__bytes(key, "hmac: key"), ...__bytes(data, "hmac: data"));
+globalThis.hex = (b) => __hex(...__bytes(b, "hex"));
+globalThis.base64 = (b) => __base64(...__bytes(b, "base64"));
 globalThis.eventually = (f, opts) => {
   if (typeof f !== "function") throw new TypeError("eventually: expected a function");
   const timeout = opts?.timeoutMs ?? 10000, fixed = opts?.intervalMs;
@@ -460,8 +481,91 @@ fn install_totp_natives<'js>(
     )
 }
 
+/// A response as it crosses to the prelude: its JSON value and its body bytes.
+type Response<'js> = List<(String, TypedArray<'js, u8>)>;
+
+/// `r` as the prelude's `__resp` takes it.
+fn response<'js>(ctx: &Ctx<'js>, r: &crate::http::Response) -> rquickjs::Result<Response<'js>> {
+    let bytes = TypedArray::new_copy(ctx.clone(), &r.bytes)?;
+    Ok(List((r.to_value().to_string(), bytes)))
+}
+
+/// The bytes of a `hash`/`hmac`/`hex`/`base64` argument from the prelude's
+/// `__bytes`: a string as UTF-8, or (`is_bytes`) a `Uint8Array` as a string
+/// of char codes 0 to 255.
+fn arg_bytes(s: &str, is_bytes: bool) -> Vec<u8> {
+    if is_bytes {
+        s.chars().filter_map(|c| u8::try_from(c).ok()).collect()
+    } else {
+        s.as_bytes().to_vec()
+    }
+}
+
+/// Installs the natives behind the prelude's `hash`, `hmac`, `hex`, `base64`
+/// and `response.verifyDigest()`.
+fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    let g = ctx.globals();
+    g.set(
+        "__hash",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             alg: String,
+             data: String,
+             is_bytes: bool|
+             -> rquickjs::Result<TypedArray<'js, u8>> {
+                let sum = super::hash(&alg, &arg_bytes(&data, is_bytes))
+                    .map_err(|e| throw(&ctx, &e.context("hash")))?;
+                TypedArray::<u8>::new(ctx, sum)
+            },
+        )?,
+    )?;
+    g.set(
+        "__hmac",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             alg: String,
+             key: String,
+             key_bytes: bool,
+             data: String,
+             data_bytes: bool|
+             -> rquickjs::Result<TypedArray<'js, u8>> {
+                let key = arg_bytes(&key, key_bytes);
+                let mac = super::hmac(&alg, &key, &arg_bytes(&data, data_bytes))
+                    .map_err(|e| throw(&ctx, &e.context("hmac")))?;
+                TypedArray::<u8>::new(ctx, mac)
+            },
+        )?,
+    )?;
+    g.set(
+        "__hex",
+        Function::new(ctx.clone(), |b: String, is_bytes: bool| {
+            crate::digest::hex(&arg_bytes(&b, is_bytes))
+        })?,
+    )?;
+    g.set(
+        "__base64",
+        Function::new(ctx.clone(), |b: String, is_bytes: bool| {
+            crate::digest::base64(&arg_bytes(&b, is_bytes))
+        })?,
+    )?;
+    g.set(
+        "__verifyDigest",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'_>, headers: String, bytes: String| {
+                let headers = parse_json(&ctx, &headers)?;
+                super::verify_digest(&headers, &arg_bytes(&bytes, true))
+                    .map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )
+}
+
 /// Installs the blocking request functions `http` and `call`; both return the
-/// response as a JSON string.
+/// response as `[JSON string, Uint8Array of the body]` for the prelude's
+/// `__resp`.
 fn install_request_natives<'js>(
     ctx: &Ctx<'js>,
     n: &Object<'js>,
@@ -472,11 +576,15 @@ fn install_request_natives<'js>(
         "http",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, m: String, p: String, o: String| -> rquickjs::Result<String> {
+            move |ctx: Ctx<'js>,
+                  m: String,
+                  p: String,
+                  o: String|
+                  -> rquickjs::Result<Response<'js>> {
                 let o = parse_json(&ctx, &o)?;
                 s.http(&m, &p, o)
-                    .map(|r| r.to_string())
                     .map_err(|e| throw(&ctx, &e))
+                    .and_then(|r| response(&ctx, &r))
             },
         )?,
     )?;
@@ -486,11 +594,15 @@ fn install_request_natives<'js>(
         "call",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, c: String, op: String, o: String| -> rquickjs::Result<String> {
+            move |ctx: Ctx<'js>,
+                  c: String,
+                  op: String,
+                  o: String|
+                  -> rquickjs::Result<Response<'js>> {
                 let o = parse_json(&ctx, &o)?;
                 s.call(&c, &op, o)
-                    .map(|r| r.to_string())
                     .map_err(|e| throw(&ctx, &e))
+                    .and_then(|r| response(&ctx, &r))
             },
         )?,
     )
@@ -573,7 +685,11 @@ fn worker_main(
             continue;
         }
 
-        let result = super::with_cancel(job.stop.clone(), || run_job(&context, &job, pool, idx));
+        let result = super::with_cancel(
+            job.stop.clone(),
+            job.sync.cx.config().redactor.clone(),
+            || run_job(&context, &job, pool, idx),
+        );
         let _ = job.reply.send(result);
     }
 }
@@ -607,6 +723,7 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
                 })?,
             )
             .map_err(|e| js_error(&ctx, &e))?;
+        install_digest_globals(&ctx).map_err(|e| js_error(&ctx, &e))?;
         ctx.eval_with_options::<(), _>(PRELUDE, named(PRELUDE_NAME))
             .map_err(|e| js_error(&ctx, &e))
             .context("prelude")?;
