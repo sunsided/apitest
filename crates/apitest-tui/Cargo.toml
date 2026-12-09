@@ -9,6 +9,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+# Not on crates.io yet: whether and when it is published is a release decision.
+publish = false
 
 [dependencies]
 apitest = { workspace = true, features = ["diagnostics"] }

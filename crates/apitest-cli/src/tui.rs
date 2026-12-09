@@ -43,8 +43,6 @@ pub(crate) struct Args {
 /// Fails without a terminal or under a coding agent, and on everything
 /// `apitest run` fails on before its first test.
 pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
-    // Before any work: a refusal shouldn't wait for suites to load.
-    apitest_tui::preflight()?;
     let project = project_or_below(&mut args.common, &args.files)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
