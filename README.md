@@ -171,6 +171,18 @@ They follow the same rules, with the state in `.apitest/` of the package (`Plan:
 
 Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
 
+**Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step, but the `finally` checks still run: the run setup they check against is in place.
+
+```rust,ignore
+#[apitest::fixture(scope = "run")]
+async fn admin_token() -> Result<String> { /* one login for all suites */ }
+```
+
+- With `cargo test` and `apitest run` the whole run is one process, so a run fixture runs once. Under nextest every test is a process of its own: each process sets up every run fixture of the binary once, and tears it down when it ends.
+- The value is kept in memory only and never written to `.apitest/`, so a token from a run fixture does not end up on disk.
+- Run fixtures see the run's services, variables and actors, but no contracts: they use raw requests or actors.
+- `run_suite` on its own counts as a run of one suite; `run_suites` sets the run fixtures up once for all its suites.
+
 ## Writing tests
 
 The regular case should read like the scenario it tests. Here is a multi-actor, multi-service flow, condensed from [`crates/apitest/tests/care_flow.rs`](https://github.com/sunsided/apitest/blob/main/crates/apitest/tests/care_flow.rs):
@@ -974,6 +986,7 @@ nextest runs every test in its own process (`--exact <id>`). The harness detects
 | suite-level failures (drift, setup, teardown) | own `[contract]` / `[setup]` / `[teardown]` entries | folded into every affected test's failure, since nextest only runs listed tests |
 | run setup (`Plan::setup`) | once, before the first suite | once per run: the first test process sets up, the others wait for it and reuse it |
 | run teardown (`Plan::teardown`) | once, after the last suite and the `finally` checks | at the start of the next run, or with `APITEST_PHASE=teardown cargo test --test <target>` |
+| run fixtures (`scope = "run"`) | once, before the first suite; torn down after the `finally` checks | once per test process (every run fixture of the binary), torn down when the process ends |
 
 No nextest process knows that it is the last one, which is why the run teardown waits. Two nextest runs of the same package at the same time can mistake each other's setup for a leftover; give them separate state directories with `Plan::state_dir`.
 
@@ -1146,7 +1159,6 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
   - Pointing into the OpenAPI document needs a position-preserving YAML parser.
 - **Ergonomics in Rhai, JS and Python.** Actors, `step`, `eventually`, `rollback` and partial JSON matching exist in Rust only so far. Scripts can already target other services with `{ service: "mail" }` in the request options.
 - **Schema normalisation.** OpenAPI 3.0 `nullable` next to `allOf`/`$ref` isn't rewritten yet; only `nullable` with a plain `type` is.
-- **Run-scoped fixtures.** [Run setup and teardown](#run-setup-and-teardown) prepare the world once per run, but hand no value to the tests. `Scope::Run` exists for that and isn't used yet: fixtures shared across suites (a login for all suites) would go there.
 
 - **Scripts are synchronous.** That's simple and k6-like, but a JS `async` API on rquickjs's async runtime would allow fan-out inside one test.
 - **Rhai `before_request` hooks** aren't possible yet: a hook would re-enter the worker that's blocked on the request. Default headers cover auth for now. A Rust-side `RequestHook` trait would be easy to add.

@@ -30,7 +30,7 @@ struct Args {
     name: Option<String>,
     /// `suite = "..."`: suite key, overriding the module path.
     suite: Option<String>,
-    /// `scope = "suite" | "vu" | "test"` of a fixture.
+    /// `scope = "run" | "suite" | "vu" | "test"` of a fixture.
     scope: Option<String>,
     /// `teardown = path`: async fn run when a fixture's scope ends.
     teardown: Option<syn::Path>,
@@ -359,8 +359,14 @@ fn test_opts_fn(a: &Args, opts_fn: &syn::Ident) -> TokenStream2 {
 /// async fn logout(cx: Ctx) -> Result<()> { ... }
 /// ```
 ///
-/// Arguments: `scope = "suite" | "vu" | "test"` (default `test`), `teardown = path`,
-/// `name = "..."`, `suite = "..."`. Fixtures may take other fixtures as parameters.
+/// Arguments: `scope = "run" | "suite" | "vu" | "test"` (default `test`),
+/// `teardown = path`, `name = "..."`, `suite = "..."`. Fixtures may take other
+/// fixtures as parameters.
+///
+/// A `run` fixture is set up once per run, before the first suite, and every
+/// suite of the test binary sees its value; its teardown runs after the last
+/// suite. Under nextest, which runs each test in a process of its own, that
+/// is once per process. The value is never written to disk.
 #[proc_macro_attribute]
 pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
     let f = parse_macro_input!(item as ItemFn);
@@ -380,10 +386,10 @@ fn expand_fixture(attr: TokenStream, f: &ItemFn) -> syn::Result<TokenStream2> {
     let ident = &f.sig.ident;
     let fname = a.name.clone().unwrap_or_else(|| ident.to_string());
     let scope = a.scope.clone().unwrap_or_else(|| "test".into());
-    if !["suite", "vu", "test"].contains(&scope.as_str()) {
+    if !["run", "suite", "vu", "test"].contains(&scope.as_str()) {
         return Err(syn::Error::new(
             Span::call_site(),
-            "scope must be \"suite\", \"vu\" or \"test\"",
+            "scope must be \"run\", \"suite\", \"vu\" or \"test\"",
         ));
     }
 

@@ -11,7 +11,7 @@
 
 declare namespace apitest {
   /** Lifetime of a fixture value. */
-  type Scope = "suite" | "vu" | "test";
+  type Scope = "run" | "suite" | "vu" | "test";
 
   type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 

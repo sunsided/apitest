@@ -1283,3 +1283,51 @@ async fn scripts_retry_with_eventually() {
         assert!(message.contains("flag still off"), "{message}");
     }
 }
+
+/// A run fixture is set up once for all suites of `run_suites`, every suite
+/// sees its value on the run frame, and its teardown runs once after the last
+/// suite. `run_suite` on its own is a run of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_fixtures_are_set_up_once_per_run() {
+    let setups = Arc::new(AtomicUsize::new(0));
+    let teardowns = Arc::new(AtomicUsize::new(0));
+    let (s, t) = (setups.clone(), teardowns.clone());
+    let declaring = Suite::new("declaring")
+        .fixture_with_teardown(
+            "run_token",
+            Scope::Run,
+            move |_| {
+                let n = s.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { Ok(format!("token-{n}")) }
+            },
+            move |_| {
+                t.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .test("sees it", |cx| async move {
+            ensure!(cx.get("run_token") == Some(json!("token-1")));
+            Ok(())
+        });
+    let other = Suite::new("other").test("sees it too", |cx| async move {
+        ensure!(cx.get("run_token") == Some(json!("token-1")));
+        Ok(())
+    });
+    let cfg = RunConfig::default().quiet(true);
+
+    for report in apitest::run_suites(&[declaring.clone(), other], &cfg).await {
+        report.assert_passed();
+    }
+    assert_eq!(setups.load(Ordering::SeqCst), 1);
+    assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+
+    // A run of its own sets the fixture up again, so the value is token-2.
+    assert!(!run_suite(&declaring, &cfg).await.passed());
+    assert_eq!(
+        (
+            setups.load(Ordering::SeqCst),
+            teardowns.load(Ordering::SeqCst)
+        ),
+        (2, 2)
+    );
+}
