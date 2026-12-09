@@ -105,7 +105,7 @@ declare namespace apitest {
     set(key: string, value: unknown): void;
     /** A variable (`--var`, the environment, `.env` files, then `vars:`); throws if missing and no default is given. */
     env(key: string, defaultValue?: string): string;
-    /** Default header for every request from this scope and its children. */
+    /** Default header for every request from this scope and its children that goes to a configured service or the base URL. Requests to other hosts do not carry it. */
     header(name: string, value: string | number): void;
     log(...args: unknown[]): void;
     /** Virtual-user index (0 in functional runs). */
@@ -116,6 +116,13 @@ declare namespace apitest {
     bearer(token: string): void;
     /** HTTP Basic auth for the rest of this scope. */
     basic(username: string, password: string): void;
+    /**
+     * The current TOTP code (RFC 6238) for a base32 secret, as a string with leading zeros.
+     * Defaults: 6 digits, 30 s period, SHA1, now. The secret is masked in the run's output.
+     */
+    totp(secret: string, opts?: { digits?: number; period?: number; algorithm?: "SHA1" | "SHA256" | "SHA512"; time?: number }): string;
+    /** The current TOTP code for an `otpauth://totp/…?secret=…` enrollment URI. */
+    totpUri(uri: string): string;
     /** Any credentials for the rest of this scope. */
     auth(auth: Auth): void;
     /** Raw request. Relative paths are resolved against the base URL. */
@@ -126,11 +133,15 @@ declare namespace apitest {
     op<T = any>(contract: string, operationId: string, opts?: RequestOpts): Response<T>;
     /** Runs `fn` when the current scope ends (LIFO), even if the test failed. */
     defer(fn: (cx: Ctx) => unknown): void;
+    /** Blocks the script for `ms` milliseconds; the same as the global `sleep`. */
+    sleep(ms: number): void;
   }
 
   interface ContractOpts {
-    /** URL or path (relative to the base URL) of the service's current spec. */
+    /** URL of the service's current spec, or a reference resolved against the service's base URL like a link: `/openapi.json` is relative to its origin, `openapi.json` to its path. */
     liveSpec?: string;
+    /** Service the contract's operations are sent to. Default: the service named like the contract if one is configured, else the base URL. */
+    service?: string;
     /** `tolerant` (default): additive changes are fine. `strict`: any change to the used surface is breaking. */
     mode?: "tolerant" | "strict";
   }
@@ -171,6 +182,14 @@ declare namespace apitest {
 
 /** Declares a suite. A file may declare several. */
 declare function suite(name: string): apitest.SuiteBuilder;
+/** Blocks the script for `ms` milliseconds. */
+declare function sleep(ms: number): void;
+/**
+ * Calls `fn` until it returns without throwing and passes its value on. By default it tries for 10 s
+ * and waits 50 ms, growing by 1.5× up to 1 s, between attempts; `intervalMs` waits a fixed time instead.
+ * When the time is up it throws the last error (as `cause`) with the number of attempts.
+ */
+declare function eventually<T>(fn: () => T, opts?: { timeoutMs?: number; intervalMs?: number }): T;
 declare function assert(condition: unknown, message?: string): asserts condition;
 /** A value unique across this run and concurrent runs: `"<prefix>-<run>-<n>"`. */
 declare function unique(prefix: string): string;

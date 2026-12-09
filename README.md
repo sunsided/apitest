@@ -113,6 +113,16 @@ run teardown                                      (LIFO)
 ```
 
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
+- A fixture setup that fails partway leaves no teardown, but it does not have to leave half-built state: a cleanup registered inside the setup (`cx.defer(..)`, `undo(..)`, a request's rollback) belongs to the fixture's scope and runs when that scope ends, also when a later step of the same setup fails. So register the cleanup of each thing right after creating it, and keep the fixture's teardown for what only makes sense once the whole setup stood.
+
+  ```rhai
+  s.fixture("account", "suite", |cx| {
+    let id = cx.http("POST", "/accounts", #{ json: #{ email: unique_email("a") } }).expect(201).body.id;
+    cx.defer(|cx| { cx.http("DELETE", `/accounts/${id}`).expect(204); });   // runs even if the next line fails
+    cx.http("POST", `/accounts/${id}/confirm`).expect(204);
+    id
+  });
+  ```
 - A failed cleanup fails the test (`passed with cleanup errors` is not a pass).
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
 - A suite in which a filter (`--only`, a libtest filter) selects no test does not run at all: no drift check, no fixtures, no hooks. The console says `no test selected, suite not run` instead of a verdict, and the JSON report marks the suite with `"not_run": true`. It still counts as passed, since a filter that leaves a suite out is not a failure.
@@ -383,6 +393,36 @@ actors:
       client_secret: "${REPORTING_SECRET}"
 ```
 
+### Response digests
+
+Rust suites can check the digest a service sends with its response. `resp.verify_digest()?` recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
+
+```text
+Content-Digest sha-512 mismatch: expected 37SFv8q3…, got WZDPaVn/…
+```
+
+For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. The script frontends do not have these yet.
+
+### Second factor: TOTP codes
+
+For accounts that sign in with an authenticator, `cx.totp(secret)` gives the current code for the base32 secret the enrollment returned (RFC 6238: 6 digits, 30 s, SHA-1 unless told otherwise):
+
+```rhai
+let challenge = cx.http("POST", "/auth/login", #{ json: #{ email: email, password: pw } }).expect(200).body;
+let session = cx.http("POST", "/auth/mfa", #{ json: #{
+    challenge_id: challenge.id,
+    code: cx.totp(cx.env("STAFF_TOTP_SECRET")),
+} }).expect(200).body;
+```
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `totp::code(secret, &Options::default())?` | `cx.totp(secret)` | `cx.totp(secret)` | `cx.totp(secret)` |
+| `Options { digits: 8, ..Options::default() }` | `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256" })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8)` |
+| `totp::from_uri(uri)?` | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
+
+`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI; other parameters (`issuer`, …) are ignored, and an `otpauth://hotp/…` URI, a URI without `secret` or a value that cannot be read is an error. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next.
+
 ### Variables, `.env` files and redaction
 
 `${NAME}` works in every auth field and actor header, and `env("NAME")` / `cx.env("NAME")` read the same variables. A name is looked up in this order, highest first:
@@ -457,6 +497,8 @@ Every request carries trace context unless you opt out. W3C Trace Context is the
 - **Parent traces:** `tracing: { parent: "00-…-01" }` makes every request join that trace. `inherit_env: true` uses `TRACEPARENT`/`TRACESTATE` from the environment (OpenTelemetry's environment-carrier convention). This is off by default because CI platforms often export a `TRACEPARENT` of their own, which would put every test into a single trace.
 - **Baggage:** static `baggage:` entries, and `test_baggage: true` adds `apitest.suite` and `apitest.test`, so a service's logs can name the test.
 
+**Scope headers stay home.** Headers set on a scope (`cx.header(..)` / `cx.default_header(..)`, `Suite::header`) often carry a tenant id or an API key. They are added only to requests that go to the origin (scheme, host and port) of `base_url` or of a configured service. A request to any other origin, such as an absolute URL in a Gherkin step, a link followed with `visit()` or an `Actor::anywhere()` request, goes without them, as it goes without the actor's credentials. A header given on the request itself is always sent.
+
 **User-Agent** defaults to `apitest/<version>`. Override it globally (`RunConfig::user_agent`, `user_agent:` in `apitest.nova`, `--user-agent`), per suite (`Suite::user_agent`), per scope (`cx.default_header("User-Agent", ..)`), per actor (`.user_agent(..)`) or per request (`.user_agent(..)`). The innermost one wins.
 
 ## The same suite in four languages
@@ -503,6 +545,12 @@ async fn create_invoice(user: Actor) -> Result<()> {
 ### Rhai suite
 
 `cx.op` instead of `cx.call`, because `call` is reserved in Rhai.
+
+Three things to know about Rhai suite files:
+
+- **Reserved words.** Rhai reserves more words than it uses, among them `call`, `case`, `match`, `new`, `default`, `public`, `static`, `go` and `spawn`. A variable named like one fails to compile (`'case' is a reserved keyword`).
+- **The file ends with its suite.** A suite file evaluates to its suite (the final `s`) or to an array of suites. Tests added after that line produce a load error, which names the file and position: `suites/patient.rhai:92:1: Expecting ';' to terminate this statement`, with a hint about the final expression.
+- **Imports.** `import "lib/signup" as signup;` looks for `lib/signup.rhai` next to the suite file, whatever directory apitest runs from; imports inside a module are relative to the suite file's directory too. A module imported at the top of the file can be used inside the suite's tests, fixtures and hooks. For that, write the import on its own unindented line with an alias, as above.
 
 ```rhai
 let s = suite("billing");
@@ -552,6 +600,14 @@ s.test("create invoice", { parallel: true }, (cx) => {
   cx.defer(() => cx.call("billing", "deleteInvoice",
     { path: { id: inv.id } }).expect(204));
 });
+```
+
+A failing test reports the suite file's own lines, innermost call first; apitest's runtime frames are left out:
+
+```text
+GET http://localhost:8080/profile failed: error sending request
+    at fetchProfile (suites/account.js:3:13)
+    at <anonymous> (suites/account.js:6:3)
 ```
 
 ### Python suite
@@ -608,6 +664,42 @@ The failure then reads `unconfirmed sign-in must be refused: expected status 401
 - The capture helpers return the first capture group of the first match (the whole match if the pattern has no group), and nothing (`None`, `()`) without a match.
 - Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
 - JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
+
+### Contracts for several services
+
+A suite can pin one contract per service. A contract's calls go to the service with the contract's name if `services:` has one, and to `base_url` otherwise. The `service` option names another one:
+
+```rhai
+let s = suite("signup");
+s.contract("auth", "../docs/openapi-auth.json");                     // → services.auth
+s.contract("api", "../docs/openapi.json", #{ service: "backend" });  // → services.backend
+
+s.test("sign up and read the profile", |cx| {
+    let token = cx.op("auth", "login", #{ json: #{ email: "a@b.test", password: "pw" } }).expect(200).body.token;
+    cx.op("api", "get_profile", #{ bearer: token }).expect(200);
+});
+s
+```
+
+JavaScript takes `{ service: "backend" }`, Python `service="backend"`, Rust `Contract::pinned(..)?.service("backend")`. Calls to both services are validated against their own spec and recorded in the lockfile.
+
+### Waiting for something to happen
+
+For effects that arrive later (a mail in a mailbox, a flag a background job sets), retry a block until it passes instead of sleeping for a guessed time:
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `eventually!(within: Duration::from_secs(30), { .. })?` | `eventually(#{ timeout_ms: 30000 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000 })` | `apitest.eventually(fn, timeout=30)` |
+
+```js
+const profile = eventually(() => {
+  const p = cx.http("GET", "/v1/profile").expect(200).body;
+  assert(p.verified, "not verified yet");
+  return p;
+}, { timeoutMs: 30000 });
+```
+
+The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`); Python has `time.sleep`.
 
 ### Per-test setup and teardown
 
@@ -701,6 +793,7 @@ suite billing-rust
   - create and fetch invoice [0 ms] (skipped: contract drift)
 ```
 
+- **Calls are checked before and after sending.** A contract call fails before it is sent when a required path, query or header parameter is missing (`missing required query parameter 'start_time' for get_events`), when a parameter value does not match its schema (`"5"` passes for an integer, since parameters travel as text), or when the JSON body does not match the request schema. The response status must be documented and its JSON body must match. Cookie parameters and array or object parameters are not checked. To send a request the spec forbids on purpose, use a raw request (`cx.request` / `cx.http`).
 - **Direction matters.** For requests, the live API must still accept what *we send*: new required fields are breaking, and so are narrowed types or removed enum values. For responses, the live API must not produce anything *we don't expect*: removed or no-longer-required properties are breaking, as are widened types (including newly `nullable`) and dropped statuses.
 - **Two modes.** `tolerant` (default) treats additive response changes (new optional properties, new operations) as info and new enum values as a warning. `strict` treats any change to the used surface as breaking.
 - **Lockfile.** `--update-lock` / `RunConfig::update_lock` records, per operation, the parameters, request fields and statuses the suites used. The drift check then only looks at that surface. If the pinned spec's hash changes, the recorded usage is discarded and every pinned operation is checked again.
@@ -721,10 +814,25 @@ suite billing-rust
   ```
 - **Only passing tests are recorded.** What a failed test called shows what went wrong, not what the suite depends on, so it stays out of the lockfile: a 500 from a misconfigured server does not become part of the recorded surface. Calls made by suite fixtures, hooks and suite-level cleanups are recorded when the suite's setup and teardown succeeded.
 - **Which directory a path is relative to.** A spec path in a script suite (`s.contract("api", "../docs/openapi.json")`) is relative to the suite file. Paths in `apitest.nova` (suites, lockfile, drift targets, reports, setup suites) are relative to the config. The `spec:` a lockfile records is relative to the lockfile's directory, so the same file can read `../../docs/openapi.json` in a suite and `../docs/openapi.json` in the lockfile. In Rust, `Contract::pinned` takes the path as it is, relative to the working directory, which under cargo is the package directory.
+- **The spec's server path is part of the call.** When the pinned spec's first server has a path (`servers: [{ url: "http://localhost:{port}/api" }]`), contract calls go to base URL + `/api` + operation path; server variables take their defaults. Scheme, host and port always come from the base URL, never from the spec. A base URL that already ends with that path is used as it is, so `/api` is not added twice. Raw requests are not affected, so `base_url` can stay at the server root and serve both.
+- **The live spec is a link.** `live_spec` is an absolute URL or a reference that is resolved against the base URL of the contract's service the way a browser resolves a link: with `http://localhost:8081/api` as base, `/api-docs/openapi.json` is fetched from `http://localhost:8081/api-docs/openapi.json` and `openapi.json` from `http://localhost:8081/api/openapi.json`. Suite files therefore need no host in them.
 - **A contract that is not compared says so.** Without a live spec (and without a spec in the selected drift targets) the suite header prints `! contract auth: pinned v1.18.0, no live spec (drift check skipped)`; the JSON report lists it under `notes`. With `--no-drift-check` (`RunConfig::check_drift = false`) a live spec that cannot be fetched becomes such a note as well, and the tests run.
+- **A response without a schema says so.** When a 2xx response comes with a JSON object or array but the pinned spec documents that status without a JSON schema (generated specs often give only an `example`), nothing can be validated. The suite prints `! contract api: response 200 of create_event has no schema; body not validated` once per operation and status, and the JSON report lists it under `notes`. It never fails the run.
 - **Runtime validation** still catches drift when the live spec lies or isn't published: `contract violation: response 200 of getInvoice does not match pinned 'billing' v1.0.0: /id: "2" is not of type "integer"`. Under load it is sampled (`validate_every`).
 - **utoipa:** pass the generated document directly, with no HTTP fetch: `Contract::pinned("api", "contracts/api-3.2.yaml")?.live_document(serde_json::to_value(ApiDoc::openapi())?)`.
 - **CI without a running service:** `apitest contract diff pinned.yaml candidate.yaml` exits 1 on breaking changes.
+- **Moving to a new spec without a running service.** Two commands cover it:
+
+  ```text
+  $ apitest check
+  suites/account.rhai:14  unknown operation 'login' in contract 'api' (did you mean 'login_password'?)
+  apitest.lock.nova  contract 'api': op 'register' records status 500, not documented in the pinned spec
+  FAILED: 2 problem(s)
+  ```
+
+  `apitest check` loads every suite file (syntax errors, unreadable specs), looks up the operations that Rhai and JavaScript suites call with literal names (`cx.op("api", "login", ..)`) in the pinned spec, and compares what the lockfile records as used (operations, parameters, request fields, statuses) with it. It exits 0, 1 (problems) or 2 (config error). Calls with computed names and Python or Rust suites are not scanned.
+
+  `apitest contract pin [CONTRACT]` rewrites `version` and `sha256` in the lockfile from the spec file, so the pin moves without `apitest run --update-lock` against a live service. The recorded usage stays. If it names something the new spec no longer has, the command lists it and writes nothing; `--prune` drops those entries instead. It never adds usage: only test runs do.
 - **Comparison specs (drift targets).** The live spec is one target, `live`. Name others in `apitest.nova`, one spec per contract, as a file path (relative to the config) or an `http(s)://` URL:
 
   ```text
@@ -1011,7 +1119,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Source spans in diagnostics.** Failures render with miette on the terminal (see [Terminal diagnostics](#terminal-diagnostics)), but without source spans yet. In order of effort:
   - Rhai errors already carry line and column, so failures can point at the `cx.op(..)` call in the `.rhai` file.
   - NOVA config errors get spans through `novafile-text`'s `miette` feature.
-  - JS needs scripts evaluated with their file names.
+  - JS frames name the suite file and line, so the same is possible for `.js` files.
   - Rust tests need the caller's location recorded on the request.
   - Pointing into the OpenAPI document needs a position-preserving YAML parser.
 - **Ergonomics in Rhai, JS and Python.** Actors, `step`, `eventually`, `rollback` and partial JSON matching exist in Rust only so far. Scripts can already target other services with `{ service: "mail" }` in the request options.

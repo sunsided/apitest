@@ -33,6 +33,7 @@ pub mod context;
 pub mod contract;
 #[cfg(feature = "cucumber")]
 pub mod cucumber;
+pub mod digest;
 pub mod dotenv;
 pub mod dsl;
 pub mod http;
@@ -43,6 +44,7 @@ pub mod runner;
 pub mod script;
 pub mod serve;
 pub mod suite;
+pub mod totp;
 pub mod trace;
 
 #[cfg(feature = "diagnostics")]
