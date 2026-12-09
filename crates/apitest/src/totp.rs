@@ -47,7 +47,9 @@ impl TryFrom<String> for Algorithm {
     type Error = anyhow::Error;
 
     /// Reads `SHA1`, `SHA256` or `SHA512` in any case, with or without a dash,
-    /// through [`crate::digest::Algorithm`]'s parser.
+    /// through [`crate::digest::Algorithm`]'s parser, which also takes the bare
+    /// `SHA` for SHA-1. MD5, which that parser knows too, is refused: RFC 6238
+    /// allows only the SHA family.
     fn try_from(name: String) -> Result<Self> {
         match name.parse() {
             Ok(digest::Algorithm::Sha1) => Ok(Algorithm::Sha1),
@@ -297,5 +299,26 @@ mod tests {
         .unwrap();
         assert_eq!(code(&rfc_secret(64), &options).unwrap(), "90693936");
         assert!(serde_json::from_value::<Options>(serde_json::json!({ "digit": 8 })).is_err());
+    }
+
+    #[test]
+    fn algorithm_names_follow_the_digest_parser_without_md5() {
+        for (name, algorithm) in [
+            ("SHA1", Algorithm::Sha1),
+            ("sha", Algorithm::Sha1),
+            ("sha-256", Algorithm::Sha256),
+            ("Sha512", Algorithm::Sha512),
+        ] {
+            assert_eq!(
+                Algorithm::try_from(name.to_string()).unwrap(),
+                algorithm,
+                "{name}"
+            );
+        }
+
+        let e = Algorithm::try_from("md5".to_string())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "unknown TOTP algorithm 'md5' (SHA1, SHA256, SHA512)");
     }
 }
