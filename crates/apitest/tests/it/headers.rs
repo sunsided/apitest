@@ -16,7 +16,7 @@ use apitest::script::rhai::load_str as rhai_suites;
 use apitest::trace::SpanContext;
 
 use probe::{Probe, echo_record, futures_join};
-use service::{start, stats};
+use service::{MFA_SECRET, start, stats};
 
 /// A quiet run config with the service registered as `svc` and as the default base URL.
 fn cfg(srv: &TestServer) -> RunConfig {
@@ -382,6 +382,60 @@ async fn login_failures_say_who_and_where() {
         "{message}"
     );
     assert!(message.contains("bad credentials"), "{message}");
+}
+
+/// A login answered with a challenge id gets its token from the TOTP challenge
+/// endpoint, even though the challenge came with a `401`; a flow whose login
+/// response has no challenge id uses that response as before. The secret never
+/// shows up in the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_challenge_is_answered_with_a_totp_code() {
+    let (srv, _) = start().await;
+    let mfa = Mfa::totp("${MFA_TEST_SECRET}", "/mfa", "/challenge/id");
+    let c = cfg(&srv)
+        .service("plain", srv.base_url())
+        .login_flow("svc", LoginFlow::path("/mfa-login").mfa(mfa.clone()))
+        .login_flow("plain", LoginFlow::path("/login").mfa(mfa))
+        .var("MFA_TEST_SECRET", MFA_SECRET);
+    let suite = Suite::new("mfa").test("t", |_| async move {
+        let me = Actor::on("svc")
+            .login("staff", "pw")
+            .get("/me")
+            .expect(200)
+            .await?;
+        ensure!(
+            me["token"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("tok-mfa-c-staff-")
+        );
+        let me = Actor::on("plain")
+            .login("staff", "pw")
+            .get("/me")
+            .expect(200)
+            .await?;
+        ensure!(
+            me["token"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("tok-staff-")
+        );
+        let err = Actor::on("svc")
+            .login("mallory", "nope")
+            .get("/me")
+            .await
+            .unwrap_err();
+        ensure!(format!("{err:#}").contains("bad credentials"), "{err:#}");
+        Err(anyhow!("leak check {MFA_SECRET}"))
+    });
+    let report = run_suite(&suite, &c).await;
+    let Outcome::Failed { message, .. } = &report.tests[0].outcome else {
+        panic!(
+            "expected the deliberate failure, got {:?}",
+            report.tests[0].outcome
+        )
+    };
+    assert!(message.contains("leak check ***"), "{message}");
 }
 
 /// A client-credentials token is reused until shortly before it expires, then refreshed.

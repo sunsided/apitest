@@ -21,7 +21,12 @@ pub(super) struct Svc {
     logins: AtomicU64,
     /// Number of client-credentials tokens issued so far.
     cc_tokens: AtomicU64,
+    /// TOTP time steps `/mfa` has accepted, each only once.
+    mfa_steps: Mutex<HashSet<u64>>,
 }
+
+/// The TOTP secret `/mfa` checks codes against.
+pub(super) const MFA_SECRET: &str = "JBSWY3DPEHPK3PXP";
 
 /// Starts the service on an ephemeral port.
 ///
@@ -33,6 +38,8 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
     let app = Router::new()
         .route("/echo", get(echo))
         .route("/login", post(login))
+        .route("/mfa-login", post(mfa_login))
+        .route("/mfa", post(mfa))
         .route("/me", get(me))
         .route("/revoke-all", post(revoke_all))
         .route("/oauth/token", post(oauth))
@@ -90,6 +97,50 @@ async fn login(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse 
 
     let n = s.logins.fetch_add(1, Ordering::SeqCst) + 1;
     let token = format!("tok-{}-{n}", b["username"].as_str().unwrap_or("?"));
+    s.tokens.lock().unwrap().insert(token.clone());
+    Json(json!({ "token": token })).into_response()
+}
+
+/// `POST /mfa-login`: like `/login`, but a right password gets a `401` with a
+/// challenge (`{"challenge": {"id": "c-<user>"}}`) instead of a token.
+async fn mfa_login(Json(b): Json<Value>) -> AxumResponse {
+    let body = if b["password"] == "pw" {
+        json!({ "challenge": { "id": format!("c-{}", b["username"].as_str().unwrap_or("?")) } })
+    } else {
+        json!({ "error": "bad credentials" })
+    };
+
+    (StatusCode::UNAUTHORIZED, Json(body)).into_response()
+}
+
+/// `POST /mfa`: `{challenge_id, code}` → `{token}` when the code is that of
+/// [`MFA_SECRET`] for the current or the previous time step, and that step was
+/// not used before.
+async fn mfa(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 30;
+    let step = [now, now - 1].into_iter().find(|step| {
+        let options = apitest::totp::Options {
+            time: Some(step * 30),
+            ..Default::default()
+        };
+        b["code"] == apitest::totp::code(MFA_SECRET, &options).unwrap()
+    });
+    let Some(step) = step.filter(|step| s.mfa_steps.lock().unwrap().insert(*step)) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "bad code" })),
+        )
+            .into_response();
+    };
+
+    let token = format!(
+        "tok-mfa-{}-{step}",
+        b["challenge_id"].as_str().unwrap_or("?")
+    );
     s.tokens.lock().unwrap().insert(token.clone());
     Json(json!({ "token": token })).into_response()
 }
