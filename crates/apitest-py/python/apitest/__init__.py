@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 import time
 from typing import Any, Callable, Iterable, Optional
 
@@ -110,8 +111,14 @@ class Suite:
         """Pins an OpenAPI document. Calls go through ``cx.call(name, operationId)``.
 
         They are sent to ``service``; without it to the service named like the
-        contract if one is configured, else to the base URL.
+        contract if one is configured, else to the base URL. A relative ``path``
+        is resolved against the directory of the file that calls ``contract``,
+        as in the Rhai and JavaScript frontends; code without a file (a REPL)
+        keeps it relative to the working directory.
         """
+        caller = inspect.currentframe().f_back.f_globals.get("__file__")
+        if caller and not os.path.isabs(path):
+            path = os.path.join(os.path.dirname(os.path.abspath(caller)), path)
         self._native.contract(name, path, live_spec, mode, service)
         return self
 
