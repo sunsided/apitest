@@ -21,6 +21,10 @@ pub(super) struct Svc {
     logins: AtomicU64,
     /// Number of client-credentials tokens issued so far.
     cc_tokens: AtomicU64,
+    /// Users created through `POST /users`, who may sign in at `/strict-login`.
+    users: Mutex<HashSet<String>>,
+    /// Number of `POST /users` calls so far.
+    users_created: AtomicU64,
 }
 
 /// Starts the service on an ephemeral port.
@@ -33,6 +37,8 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
     let app = Router::new()
         .route("/echo", get(echo))
         .route("/login", post(login))
+        .route("/strict-login", post(strict_login))
+        .route("/users", post(create_user))
         .route("/me", get(me))
         .route("/revoke-all", post(revoke_all))
         .route("/oauth/token", post(oauth))
@@ -42,7 +48,7 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
     (TestServer::axum(app).await.unwrap(), svc)
 }
 
-/// The login and token counters (`{"logins": n, "cc_tokens": n}`) of a running service.
+/// The counters (`{"logins": n, "cc_tokens": n, "users_created": n}`) of a running service.
 ///
 /// # Panics
 ///
@@ -94,6 +100,39 @@ async fn login(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse 
     Json(json!({ "token": token })).into_response()
 }
 
+/// `POST /strict-login`: like `/login`, but only for `admin` and for users
+/// created through `POST /users`.
+async fn strict_login(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse {
+    let user = b["username"].as_str().unwrap_or_default().to_string();
+    if user != "admin" && !s.users.lock().unwrap().contains(&user) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unknown user" })),
+        )
+            .into_response();
+    }
+
+    login(State(s), Json(b)).await
+}
+
+/// `POST /users`: `{username}` creates a user who may sign in at
+/// `/strict-login`; needs a valid bearer token.
+async fn create_user(State(s): State<Arc<Svc>>, h: HeaderMap, Json(b): Json<Value>) -> StatusCode {
+    let token = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !s.tokens.lock().unwrap().contains(token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    s.users_created.fetch_add(1, Ordering::SeqCst);
+    let user = b["username"].as_str().unwrap_or_default().to_string();
+    s.users.lock().unwrap().insert(user);
+    StatusCode::CREATED
+}
+
 /// `GET /me`: echoes the bearer token if it is valid, `401` otherwise.
 async fn me(State(s): State<Arc<Svc>>, h: HeaderMap) -> AxumResponse {
     let token = h
@@ -139,9 +178,11 @@ async fn oauth(State(s): State<Arc<Svc>>, Form(f): Form<BTreeMap<String, String>
     Json(json!({ "access_token": token, "token_type": "bearer", "expires_in": 3, "scope": f.get("scope") })).into_response()
 }
 
-/// `GET /stats`: the login and client-credentials counters.
+/// `GET /stats`: the login, client-credentials and user counters.
 async fn stats_handler(State(s): State<Arc<Svc>>) -> Json<Value> {
-    Json(
-        json!({ "logins": s.logins.load(Ordering::SeqCst), "cc_tokens": s.cc_tokens.load(Ordering::SeqCst) }),
-    )
+    Json(json!({
+        "logins": s.logins.load(Ordering::SeqCst),
+        "cc_tokens": s.cc_tokens.load(Ordering::SeqCst),
+        "users_created": s.users_created.load(Ordering::SeqCst),
+    }))
 }

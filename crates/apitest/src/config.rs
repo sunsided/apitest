@@ -487,6 +487,37 @@ actors:
     }
 
     #[test]
+    fn ensure_on_an_actor() {
+        let text = r#"
+actors:
+  staff:
+    service: hub
+    auth: { type: login, username: "${STAFF_EMAIL}", password: "${STAFF_PASSWORD}" }
+    ensure:
+      as: hub_admin
+      method: POST
+      path: /users
+      json: { email: "${STAFF_EMAIL}", password: "${STAFF_PASSWORD}", roles: [staff] }
+"#;
+        let cfg: ProjectConfig = from_nova(text, CONFIG_SCHEMA, "apitest.nova").unwrap();
+        let ensure = cfg.actors["staff"].ensure.as_ref().unwrap();
+        assert_eq!(ensure.as_actor.as_deref(), Some("hub_admin"));
+        assert_eq!(
+            (ensure.method.as_str(), ensure.path.as_str()),
+            ("POST", "/users")
+        );
+        assert_eq!(ensure.json.as_ref().unwrap()["roles"][0], "staff");
+
+        let err = from_nova::<ProjectConfig>(
+            "actors:\n  x:\n    ensure:\n      method: POST\n",
+            CONFIG_SCHEMA,
+            "x",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("path"), "{err:#}");
+    }
+
+    #[test]
     fn drift_targets_in_config() {
         let mut cfg = ProjectConfig::parse(
             "drift:\n  against: [prod, live]\n  targets:\n    prod:\n      billing: specs/billing-prod.yaml\n    dev:\n      billing: https://dev.example.test/openapi.json\n",
@@ -578,7 +609,7 @@ actors:
 
     #[test]
     fn older_schema_versions_still_load() {
-        for version in ["0.1.0", "0.2.0", "0.2.1"] {
+        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2"] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");

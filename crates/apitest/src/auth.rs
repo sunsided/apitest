@@ -349,6 +349,32 @@ pub struct ActorConfig {
     pub headers: BTreeMap<String, String>,
     /// `User-Agent` for the actor's requests (taken literally).
     pub user_agent: Option<String>,
+    /// A request that creates the actor's account, sent once when its first
+    /// login fails; the login is then tried once more.
+    pub ensure: Option<Ensure>,
+}
+
+/// The request of [`ActorConfig::ensure`]. `${NAME}` in the path, header
+/// values and every string of the body is resolved like other templates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ensure {
+    /// Named actor to send it as; without one it goes unauthenticated to the
+    /// ensured actor's service.
+    #[serde(rename = "as")]
+    pub as_actor: Option<String>,
+    /// HTTP method.
+    pub method: String,
+    /// Path on the service of `as` (or of the ensured actor without `as`).
+    pub path: String,
+    /// JSON body. Wins over `form` and `body`.
+    pub json: Option<Value>,
+    /// Form body, used when `json` is `None`.
+    pub form: Option<serde_json::Map<String, Value>>,
+    /// Raw body text, used when neither `json` nor `form` is set.
+    pub body: Option<String>,
+    /// Request headers.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ActorConfig {
@@ -603,11 +629,109 @@ async fn resolve_login(
         digest(&serde_json::to_string(&flow)?)
     );
 
-    cached(&key, stale, || {
-        login(cx, service, &flow, username, password)
+    cached(&key, stale, || async {
+        let first = login(cx, service, &flow, username, password).await;
+        // Only a first login: a re-login after a `401` had an account before.
+        let (Err(error), None) = (&first, stale) else {
+            return first;
+        };
+        let Some((actor, ensure)) = ensure_for(cx, service, username) else {
+            return first;
+        };
+        if !ensured().lock().unwrap().insert(format!("{key}|{actor}")) {
+            return first;
+        }
+
+        run_ensure(cx, actor, service, ensure)
+            .await
+            .with_context(|| format!("{error:#}\nthen `ensure` of actor '{actor}' failed"))?;
+        login(cx, service, &flow, username, password).await
     })
     .await
     .with_context(|| format!("login as '{username}' on '{service}' failed"))
+}
+
+/// Logins whose `ensure` request already ran in this process, by login cache
+/// key and actor name.
+fn ensured() -> &'static Mutex<std::collections::HashSet<String>> {
+    static E: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    E.get_or_init(Default::default)
+}
+
+/// The configured actor with an `ensure` that logs in as `username` on `service`.
+fn ensure_for<'c>(cx: &'c Ctx, service: &str, username: &str) -> Option<(&'c str, &'c Ensure)> {
+    cx.config().actors.iter().find_map(|(name, c)| {
+        let Auth::Login {
+            service: login_service,
+            username: template,
+            ..
+        } = &c.auth
+        else {
+            return None;
+        };
+        let ensure = c.ensure.as_ref()?;
+        let same_service = login_service.as_ref().or(c.service.as_ref())? == service;
+        (same_service && interpolate(template, cx).ok()? == username)
+            .then_some((name.as_str(), ensure))
+    })
+}
+
+/// Sends the `ensure` request of `actor`, whose login is on `service`, and
+/// requires a 2xx answer.
+async fn run_ensure(cx: &Ctx, actor: &str, service: &str, ensure: &Ensure) -> Result<()> {
+    if ensure.as_actor.as_deref() == Some(actor) {
+        bail!("`ensure` of actor '{actor}' is sent as '{actor}', who cannot sign in yet");
+    }
+
+    let headers = ensure
+        .headers
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), Value::String(interpolate(v, cx)?))))
+        .collect::<Result<_>>()?;
+    let form = match &ensure.form {
+        Some(f) => Some(interpolate_json(&Value::Object(f.clone()), cx)?),
+        None => None,
+    };
+    let opts = crate::http::RequestOpts {
+        headers,
+        json: ensure
+            .json
+            .as_ref()
+            .map(|v| interpolate_json(v, cx))
+            .transpose()?,
+        form: form.and_then(|f| f.as_object().cloned()),
+        body: ensure
+            .body
+            .as_deref()
+            .map(|b| interpolate(b, cx))
+            .transpose()?,
+        as_actor: ensure.as_actor.clone(),
+        service: ensure.as_actor.is_none().then(|| service.to_string()),
+        ..Default::default()
+    };
+    let path = interpolate(&ensure.path, cx)?;
+    let resp = Request::raw(Some(cx.clone()), &ensure.method, &path)
+        .opts(opts)
+        .await?;
+    ensure_success(resp).map(drop)
+}
+
+/// `value` with `${NAME}` resolved in every string.
+fn interpolate_json(value: &Value, cx: &Ctx) -> Result<Value> {
+    Ok(match value {
+        Value::String(s) => Value::String(interpolate(s, cx)?),
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|v| interpolate_json(v, cx))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| Ok((k.clone(), interpolate_json(v, cx)?)))
+                .collect::<Result<_>>()?,
+        ),
+        other => other.clone(),
+    })
 }
 
 /// Cache key of a client-credentials token: everything that decides which
