@@ -184,6 +184,21 @@ impl RunConfig {
         self
     }
 
+    /// Whether `url` is on the origin (scheme, host and port) of the base URL
+    /// or of a configured service. Only such requests carry the default
+    /// headers of a scope; a URL that does not parse is on no origin.
+    #[must_use]
+    pub fn is_service_origin(&self, url: &str) -> bool {
+        let origin = |u: &str| reqwest::Url::parse(u).ok().map(|u| u.origin());
+        let Some(target) = origin(url) else {
+            return false;
+        };
+
+        std::iter::once(&self.base_url)
+            .chain(self.services.values())
+            .any(|own| origin(own).as_ref() == Some(&target))
+    }
+
     /// Base URL for a service name. `None`, and any name while no services are
     /// configured at all (single-service setups), use `base_url`.
     ///

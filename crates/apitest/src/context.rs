@@ -387,7 +387,10 @@ impl Ctx {
         self.shared.config.lookup(key)
     }
 
-    /// Adds a header to every request made from this scope and its children.
+    /// Adds a header to every request made from this scope and its children,
+    /// as long as it goes to the origin of a configured service or the base
+    /// URL. A request to any other host (an absolute URL, a link from a mail)
+    /// is sent without it, since such a header often holds a key or tenant id.
     ///
     /// # Panics
     ///

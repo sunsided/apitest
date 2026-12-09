@@ -105,7 +105,7 @@ declare namespace apitest {
     set(key: string, value: unknown): void;
     /** A variable (`--var`, the environment, `.env` files, then `vars:`); throws if missing and no default is given. */
     env(key: string, defaultValue?: string): string;
-    /** Default header for every request from this scope and its children. */
+    /** Default header for every request from this scope and its children that goes to a configured service or the base URL. Requests to other hosts do not carry it. */
     header(name: string, value: string | number): void;
     log(...args: unknown[]): void;
     /** Virtual-user index (0 in functional runs). */
