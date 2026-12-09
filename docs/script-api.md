@@ -44,7 +44,7 @@ All script code is synchronous: a request blocks and returns the response. Every
 | Scope | Required argument. | Required argument. | Keyword `scope`, default `"test"`. |
 | Value | The value of the setup closure. | The return value of `setup` (`undefined` becomes `null`). | The yielded or returned value. |
 
-- Scopes are `"suite"` (set up once, shared by all tests and virtual users), `"vu"` (once per virtual user; a functional run has one) and `"test"` (once per test execution). `"iteration"` is accepted as another name for `"test"`. Scope names are not case sensitive.
+- Scopes are `"run"` (set up once per run before the first suite, its value visible to every suite of the run; not in load runs), `"suite"` (set up once, shared by all tests and virtual users), `"vu"` (once per virtual user; a functional run has one) and `"test"` (once per test execution). `"iteration"` is accepted as another name for `"test"`. Scope names are not case sensitive.
 - The fixture value must be JSON-like. Read it with `cx.get(name)`.
 - A teardown runs when the scope of the fixture ends.
 - In Python a generator fixture that yields more than once fails in its teardown.

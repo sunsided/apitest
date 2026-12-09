@@ -145,3 +145,35 @@ fn color_flag_overrides_the_environment() {
     assert!(!stdout(&never).contains('\x1b'), "{}", stdout(&never));
     assert!(stdout(&never).contains("✓"), "{}", stdout(&never));
 }
+
+/// A run fixture declared in one script suite is set up once and seen by
+/// every suite of the run; its teardown runs after the last one.
+#[test]
+fn run_fixtures_reach_every_suite() {
+    let p = project("run-fixture");
+    std::fs::write(
+        p.0.join("a.rhai"),
+        r#"
+        let s = suite("a");
+        s.fixture("shared", "run", |cx| { print("set up shared"); "v1" }, |cx| { print("tore down shared"); });
+        s.test("sees it", |cx| { assert_eq(cx.get("shared"), "v1"); });
+        s
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("b.rhai"),
+        r#"
+        let s = suite("b");
+        s.test("sees it too", |cx| { assert_eq(cx.get("shared"), "v1"); });
+        s
+        "#,
+    )
+    .unwrap();
+
+    let o = apitest_run(&p.0, &["a.rhai", "b.rhai", "--var", "KEY=k"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert_eq!(err.matches("set up shared").count(), 1, "{err}");
+    assert_eq!(err.matches("tore down shared").count(), 1, "{err}");
+}

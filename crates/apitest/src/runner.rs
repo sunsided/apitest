@@ -13,6 +13,7 @@
 //! ```
 
 mod drift;
+mod run_fixtures;
 mod vars;
 
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +33,8 @@ pub(crate) use drift::drift_failure;
 use crate::contract::{Contract, DriftReport, DriftTarget, Lockfile};
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
+
+pub use run_fixtures::RunFixtures;
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -542,8 +545,33 @@ fn elapsed_ms(started: Instant) -> f64 {
 /// [`SuiteReport::setup_error`]; teardown problems in [`SuiteReport::teardown_errors`].
 /// Suite teardown runs whenever the suite scope was created. A variable the
 /// configured actors use that does not resolve is a setup problem: no test runs.
+///
+/// The call is a run of its own: the suite's run fixtures ([`Scope::Run`]) are
+/// set up before it and torn down after it. To share them between suites, use
+/// [`run_suites`] or [`RunFixtures`] with [`run_suite_in`].
 pub async fn run_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
-    let mut report = run_suite_unmasked(suite, cfg).await;
+    let run = if selects_tests(suite, cfg) {
+        RunFixtures::setup(std::slice::from_ref(suite), cfg).await
+    } else {
+        Ok(RunFixtures::none())
+    };
+    let run = match run {
+        Ok(run) => run,
+        Err(e) => return skip_suite(suite, cfg, &e),
+    };
+
+    let mut report = run_suite_unmasked(suite, cfg, &run).await;
+    report.teardown_errors.extend(run.teardown().await);
+    report.redact(&cfg.redactor);
+    report
+}
+
+/// [`run_suite`] as part of a larger run whose run fixtures are set up in
+/// `run`: their values are on the suite's run frame, where `cx.get(name)` and
+/// fixture parameters find them. The suite's own run fixtures are not set up
+/// again.
+pub async fn run_suite_in(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
+    let mut report = run_suite_unmasked(suite, cfg, run).await;
     report.redact(&cfg.redactor);
     report
 }
@@ -584,8 +612,8 @@ async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut 
     }
 }
 
-/// [`run_suite`] before masking.
-async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
+/// [`run_suite_in`] before masking.
+async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
     let started = Instant::now();
     let suite = Arc::new(suite.clone());
     let selected = select_tests(&suite, cfg);
@@ -630,7 +658,11 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
         scx.default_header(n.clone(), v.clone());
     }
 
-    match suite_setup(&suite, &scx).await {
+    let setup = match run.apply(&root) {
+        Ok(()) => suite_setup(&suite, &scx).await,
+        Err(e) => Err(e),
+    };
+    match setup {
         Err(e) => {
             report.set_setup_error(&e);
             report.tests = skipped_reports(&suite, &selected, "suite setup failed");
@@ -914,11 +946,29 @@ fn resource_locks(
         .collect()
 }
 
-/// Runs several suites one after another.
+/// Runs several suites one after another, as one run: their run fixtures
+/// are set up once before the first suite and torn down after the last one,
+/// whose report also carries the teardown failures.
 pub async fn run_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
+    let run = if suites.iter().any(|s| selects_tests(s, cfg)) {
+        RunFixtures::setup(suites, cfg).await
+    } else {
+        Ok(RunFixtures::none())
+    };
+    let run = match run {
+        Ok(run) => run,
+        Err(e) => return suites.iter().map(|s| skip_suite(s, cfg, &e)).collect(),
+    };
+
     let mut out = vec![];
     for s in suites {
-        out.push(run_suite(s, cfg).await);
+        out.push(run_suite_in(s, cfg, &run).await);
+    }
+
+    let errors = run.teardown().await;
+    if let Some(last) = out.last_mut() {
+        last.teardown_errors
+            .extend(errors.iter().map(|e| cfg.redactor.redact(e)));
     }
 
     out

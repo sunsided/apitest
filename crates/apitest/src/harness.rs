@@ -50,7 +50,11 @@
 //!   itself, because nextest only runs the tests it listed;
 //! * the run setup ([`Plan::setup`]) runs in the first test process and the
 //!   others reuse it; the run teardown waits for the next run's start or
-//!   `APITEST_PHASE=teardown`.
+//!   `APITEST_PHASE=teardown`;
+//! * run fixtures (`#[apitest::fixture(scope = "run")]`) run once per process,
+//!   every one of the binary in each process, and are torn down when the
+//!   process ends. Their values stay in memory: they are never written to the
+//!   state directory, so a token returned by a run fixture is not either.
 
 mod hooks;
 
@@ -66,7 +70,7 @@ use tokio::runtime::Runtime;
 use crate::contract::DriftReport;
 use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
-use crate::runner::{RunConfig, run_suite, skip_suite};
+use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite};
 use crate::suite::Suite;
 
 /// What to run, plus resources (servers, temp dirs, ...) to keep alive meanwhile.
@@ -283,7 +287,7 @@ where
     let finally = std::mem::take(&mut plan.finally);
     let (reports, checks) = execute(
         &rt,
-        &suites,
+        (&plan.suites, &suites),
         &plan.config,
         &hooks,
         finally,
@@ -376,16 +380,21 @@ fn run_phase(rt: &Runtime, hooks: &hooks::Hooks, phase: &str) -> ! {
     }
 }
 
-/// Runs the run setup, the suites in order, the `finally` checks and the run
-/// teardown. Returns the suite reports and the named results of the checks
-/// and the teardown.
+/// Runs the run setup, the run fixtures, the selected suites in order, the
+/// `finally` checks, the run fixtures' teardowns and the run teardown. Returns
+/// the suite reports and the named results of the checks and the teardowns.
 ///
-/// A failed run setup skips every suite. Under nextest (`nextest_run`) every
-/// process runs only part of the suites, so "after everything" has no meaning
-/// there: no `finally` checks and no teardown.
+/// `suites` is every suite of the plan and the selected ones: run fixtures
+/// come from all of them, since under nextest the selected test's suite is
+/// rarely the one that declares them.
+///
+/// A failed run setup or run fixture skips every suite. Under nextest
+/// (`nextest_run`) every process runs only part of the suites, so "after
+/// everything" has no meaning there: no `finally` checks and no teardown, and
+/// run fixtures are torn down at the end of each process.
 fn execute(
     rt: &Runtime,
-    suites: &[Suite],
+    (all, suites): (&[Suite], &[Suite]),
     config: &RunConfig,
     hooks: &hooks::Hooks,
     finally: Vec<(String, Finally)>,
@@ -397,15 +406,23 @@ fn execute(
         } else {
             hooks.begin(nextest_run).await
         };
-        let (held, setup_error) = match begun {
+        let (held, mut setup_error) = match begun {
             Ok(held) => (held, None),
             Err(e) => (None, Some(e)),
         };
 
+        let mut run = RunFixtures::none();
+        if setup_error.is_none() && !suites.is_empty() {
+            match RunFixtures::setup(all, config).await {
+                Ok(r) => run = r,
+                Err(e) => setup_error = Some(e),
+            }
+        }
+
         let mut reports = vec![];
         for s in suites {
             reports.push(match &setup_error {
-                None => run_suite(s, config).await,
+                None => run_suite_in(s, config, &run).await,
                 Some(e) => skip_suite(s, config, e),
             });
         }
@@ -415,6 +432,19 @@ fn execute(
             for (name, f) in finally {
                 checks.push((format!("apitest::[finally] {name}"), f().await));
             }
+        }
+
+        let errors = run.teardown().await;
+        if !errors.is_empty() {
+            let message = config.redactor.redact(&errors.join("\n"));
+            if nextest_run.is_some() {
+                eprintln!("apitest: run fixture teardown failed: {message}");
+            }
+
+            checks.push((
+                "apitest::[teardown] run fixtures".to_string(),
+                Err(anyhow::anyhow!(message)),
+            ));
         }
 
         if let Some(held) = held {
