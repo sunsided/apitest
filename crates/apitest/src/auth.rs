@@ -707,6 +707,8 @@ async fn run_ensure(cx: &Ctx, actor: &str, service: &str, ensure: &Ensure) -> Re
             .transpose()?,
         as_actor: ensure.as_actor.clone(),
         service: ensure.as_actor.is_none().then(|| service.to_string()),
+        // Without `as`, no scope auth of the test that triggered the login either.
+        auth: ensure.as_actor.is_none().then_some(Auth::None),
         ..Default::default()
     };
     let path = interpolate(&ensure.path, cx)?;
