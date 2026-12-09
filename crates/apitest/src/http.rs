@@ -777,7 +777,12 @@ impl Ctx {
         let validate = self.should_validate(op.is_some());
         if let Some((c, id)) = &op {
             self.record_usage(c, OpUsage::of_request(id, &opts));
-            if validate && let Some(body) = &opts.json {
+        }
+
+        let mut headers = self.explicit_headers(&opts);
+        if validate && let Some((c, id)) = &op {
+            c.validate_params(id, &opts.path, &opts.query, &headers)?;
+            if let Some(body) = &opts.json {
                 c.validate_request(id, body)?;
             }
         }
@@ -785,7 +790,6 @@ impl Ctx {
         let url = render_url(path, &opts.path, base_url)?;
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
-        let mut headers = self.explicit_headers(&opts);
         let span = self.add_trace_headers(&mut headers, opts.trace);
         let sent = SentRequest {
             method: method.to_string(),

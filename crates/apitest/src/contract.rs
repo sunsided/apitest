@@ -667,6 +667,78 @@ impl Contract {
         }
     }
 
+    /// Checks what a call sends for operation `id`'s documented path, query
+    /// and header parameters: a required one must be there, and a given value
+    /// must match the parameter's schema. Cookie parameters are not checked,
+    /// nor are the header parameters [`UNCHECKED_HEADERS`], neither for
+    /// presence nor for their value.
+    pub(crate) fn validate_params(
+        &self,
+        id: &str,
+        path: &Map<String, Value>,
+        query: &Map<String, Value>,
+        headers: &[(String, String)],
+    ) -> Result<()> {
+        for p in &self.operation(id)?.params {
+            let given = match p.location.as_str() {
+                "path" => path.get(&p.name).cloned(),
+                "query" => query.get(&p.name).cloned(),
+                "header"
+                    if !UNCHECKED_HEADERS
+                        .iter()
+                        .any(|h| p.name.eq_ignore_ascii_case(h)) =>
+                {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&p.name))
+                        .map(|(_, v)| Value::String(v.clone()))
+                }
+                _ => continue,
+            };
+            match given {
+                Some(value) => self.check_param(id, p, &value)?,
+                None if p.required => bail!(
+                    "contract violation: missing required {} parameter '{}' for {id} (pinned '{}' v{})",
+                    p.location,
+                    p.name,
+                    self.name,
+                    self.pinned.version
+                ),
+                None => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validates one parameter value against its schema. A parameter travels
+    /// as text, so a value passes if either its JSON form or its text form
+    /// does (`"5"` for an integer, `5` for a string).
+    fn check_param(&self, id: &str, p: &Param, value: &Value) -> Result<()> {
+        // shortcut: array and object parameters are skipped, their wire form depends on
+        // `style`/`explode`; check them once the request side serialises those styles.
+        if value.is_array() || value.is_object() || is_compound(&p.schema) {
+            return Ok(());
+        }
+
+        let key = format!("{id}#{}:{}", p.location, p.name);
+        let other = match value {
+            Value::String(s) => serde_json::from_str(s)
+                .ok()
+                .filter(|v: &Value| !v.is_string()),
+            v => Some(Value::String(v.to_string())),
+        };
+        if other.is_some_and(|o| {
+            self.validator(key.clone(), &p.schema)
+                .is_ok_and(|v| v.is_valid(&o))
+        }) {
+            return Ok(());
+        }
+
+        let what = format!("{} parameter '{}' of {id}", p.location, p.name);
+        self.check(key, &what, &p.schema, value)
+    }
+
     /// Validates a response: `status` must be documented for operation `id`,
     /// and `body` must match its JSON schema if it has one.
     pub(crate) fn validate_response(&self, id: &str, status: u16, body: &Value) -> Result<()> {
@@ -702,6 +774,20 @@ impl Contract {
     }
 }
 
+/// Header parameters a spec may list but that `OpenAPI` tells tools to ignore
+/// (they are described by the security schemes and media types instead).
+const UNCHECKED_HEADERS: [&str; 3] = ["Accept", "Content-Type", "Authorization"];
+
+/// Whether `schema` has the type `array` or `object`, alone or in a type list.
+fn is_compound(schema: &Value) -> bool {
+    let compound = |t: &Value| matches!(t.as_str(), Some("array" | "object"));
+    match schema.get("type") {
+        Some(Value::Array(types)) => types.iter().any(compound),
+        Some(t) => compound(t),
+        None => false,
+    }
+}
+
 /// The usage entry of operation `id`, created empty on first use.
 fn usage_entry<'a>(usage: &'a mut BTreeMap<String, OpUsage>, id: &str) -> &'a mut OpUsage {
     usage.entry(id.to_string()).or_insert_with(|| OpUsage {
@@ -713,6 +799,61 @@ fn usage_entry<'a>(usage: &'a mut BTreeMap<String, OpUsage>, id: &str) -> &'a mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A contract around `doc`, for validation tests.
+    fn contract_of(doc: &Value) -> Contract {
+        Contract::from_spec("api", Spec::from_value(doc, String::new()).unwrap())
+    }
+
+    #[test]
+    fn parameters_are_checked_for_presence_and_schema() {
+        let c = contract_of(&json!({
+            "info": { "version": "1" },
+            "paths": { "/events/{id}": { "get": { "operationId": "getEvents", "responses": {}, "parameters": [
+                { "name": "id", "in": "path", "schema": { "type": "integer" } },
+                { "name": "start", "in": "query", "required": true, "schema": { "type": "string" } },
+                { "name": "dir", "in": "query", "schema": { "$ref": "#/components/schemas/Dir" } },
+                { "name": "tags", "in": "query", "schema": { "type": "array" } },
+                { "name": "labels", "in": "query", "schema": { "type": ["array", "null"] } },
+                { "name": "X-Tenant", "in": "header", "required": true },
+                { "name": "Authorization", "in": "header", "required": true }
+            ] } } },
+            "components": { "schemas": { "Dir": { "enum": ["forward", "backward"] } } }
+        }));
+        let map = |v: Value| v.as_object().unwrap().clone();
+        let tenant = [("x-tenant".to_string(), "t1".to_string())];
+        let check = |path: Value, query: Value, headers: &[(String, String)]| {
+            c.validate_params("getEvents", &map(path), &map(query), headers)
+                .map_err(|e| e.to_string())
+        };
+
+        // Text and JSON forms both pass; the array parameters are not judged.
+        let ok = json!({ "start": 5, "dir": "forward", "tags": "a,b", "labels": "x" });
+        assert_eq!(check(json!({ "id": "7" }), ok, &tenant), Ok(()));
+
+        let e = check(json!({ "id": 7 }), json!({}), &tenant).unwrap_err();
+        assert!(
+            e.contains("missing required query parameter 'start' for getEvents"),
+            "{e}"
+        );
+        let e = check(json!({ "id": 7 }), json!({ "start": "a" }), &[]).unwrap_err();
+        assert!(
+            e.contains("missing required header parameter 'X-Tenant'"),
+            "{e}"
+        );
+        let e = check(json!({ "id": "x" }), json!({ "start": "a" }), &tenant).unwrap_err();
+        assert!(e.contains("path parameter 'id' of getEvents"), "{e}");
+        let e = check(
+            json!({ "id": 7 }),
+            json!({ "start": "a", "dir": "next" }),
+            &tenant,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("query parameter 'dir' of getEvents") && e.contains("forward"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn the_first_server_gives_the_path_prefix() {
