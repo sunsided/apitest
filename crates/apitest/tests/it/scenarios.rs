@@ -834,6 +834,42 @@ async fn a_suite_without_selected_tests_does_not_run() {
     assert!(report.render().contains("PASSED"), "{}", report.render());
 }
 
+/// JavaScript `assertEq` compares JSON values: object members in any order,
+/// array elements in order, and the failure shows both sides as JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn js_assert_eq_ignores_member_order() {
+    let js = r#"
+        const s = suite("js");
+        s.test("same", () => {
+            assertEq({ id: 1, name: "a", tags: [{ x: 1, y: 2 }] }, { tags: [{ y: 2, x: 1 }], name: "a", id: 1 });
+        });
+        s.test("array order", () => { assertEq([1, 2], [2, 1], "order"); });
+        s.test("missing member", () => { assertEq({ id: 1 }, { id: 1, name: "a" }); });
+    "#;
+    let suites = apitest::script::js::load_str(js, std::path::Path::new("."), 1).unwrap();
+    // These tests send no request; nothing listens on the discard port.
+    let report = run_suite(
+        &suites[0],
+        &RunConfig::new("http://127.0.0.1:9").quiet(true),
+    )
+    .await;
+
+    assert!(
+        matches!(report.tests[0].outcome, Outcome::Passed),
+        "{:?}",
+        report.tests[0].outcome
+    );
+    for (i, expected) in [
+        (1, "order: [1,2] !== [2,1]"),
+        (2, r#"assertEq failed: {"id":1} !== {"id":1,"name":"a"}"#),
+    ] {
+        let Outcome::Failed { message, .. } = &report.tests[i].outcome else {
+            panic!("test {i} should fail: {:?}", report.tests[i].outcome)
+        };
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
 /// `expect` and the equality assertion take a message that leads the failure,
 /// in Rhai and in JavaScript alike.
 #[tokio::test(flavor = "multi_thread")]

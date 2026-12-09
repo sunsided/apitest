@@ -225,7 +225,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Fail the test | `fail("message")` | `throw new Error("message")` | `raise AssertionError("message")` |
 | Check a status | `r.expect(status)` | `r.expect(status)` | `r.expect(status)` |
 
-- Rhai `assert_eq` compares both sides as JSON values. JavaScript `assertEq` compares the `JSON.stringify` text of both sides, so the key order of objects matters there ([issue 80](https://github.com/sunsided/apitest/issues/80)).
+- `assert_eq` and `assertEq` compare both sides as JSON values: object members in any order, array elements in order. `1` and `1.0` are equal in JavaScript, where they are the same number.
 - `eventually` retries while the block fails (throws, or a failing assertion or `expect`). The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, unless a fixed interval is given. When the time is up, the last error is reported with the number of attempts.
 - Rhai `assert` takes a boolean. JavaScript `assert` takes any value and checks that it is truthy.
 - `assert`, `assert_eq`, `assertEq` and `fail` are global functions provided by the frontend. Python uses its own `assert` statement.

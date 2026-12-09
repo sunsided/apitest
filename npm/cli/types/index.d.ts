@@ -195,7 +195,7 @@ declare function assert(condition: unknown, message?: string): asserts condition
 declare function unique(prefix: string): string;
 /** A unique e-mail address on the reserved `.test` TLD: `"<prefix>-<run>-<n>@example.test"`. */
 declare function uniqueEmail(prefix: string): string;
-/** Deep equality via JSON comparison. */
+/** Deep equality of the JSON values: object members in any order, array elements in order. */
 declare function assertEq(actual: unknown, expected: unknown, message?: string): void;
 
 // Same shape as lib.dom / @types/node, so these declarations merge instead of clashing.
