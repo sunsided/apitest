@@ -1,0 +1,385 @@
+//! The Run tab: the suite tree and the timeline on the left, the selected
+//! suite or test on the right.
+
+use std::time::{Duration, Instant};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+
+use apitest::diagnostic::render_chain;
+use apitest::events::{RequestEvent, Validation};
+
+use crate::app::App;
+use crate::run_tab::Focus;
+use crate::tree::{Failure, Row, Status, SuiteNode, TestNode, Tree};
+
+/// Spinner frames for running tests.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Width of the test names in the timeline.
+const LABEL: usize = 16;
+
+/// Draws the Run tab into `area`.
+pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, now: Instant) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(area);
+    let row = app.tab.current(&app.tree);
+    let suite = row.map(|(Row::Suite(s) | Row::Test(s, _))| s);
+    let shown = suite.map_or(0, |s| app.tree.suite_ids(s, &app.tab.filter).len());
+    let height = u16::try_from(shown + 2)
+        .unwrap_or(u16::MAX)
+        .clamp(3, (left.height / 3).max(3));
+    let [tree, timeline] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(height)]).areas(left);
+
+    draw_tree(f, tree, app, row, now);
+    draw_timeline(f, timeline, app, suite, now);
+    draw_detail(f, right, app, row, now);
+}
+
+/// The suite tree, scrolled so that `row` is visible.
+fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instant) {
+    let width = usize::from(area.width.saturating_sub(2));
+    let mut lines = vec![];
+    let mut at = 0;
+    for r in app.tree.rows(&app.tab.filter) {
+        let mut line = match r {
+            Row::Suite(s) => suite_line(&app.tree.suites[s], width),
+            Row::Test(s, t) => test_line(&app.tree, &app.tree.suites[s].tests[t], width, now),
+        };
+        if Some(r) == row {
+            at = lines.len();
+            line = line.style(if app.tab.focus == Focus::Tree {
+                Style::new().reversed()
+            } else {
+                Style::new().bold()
+            });
+        }
+        lines.push(line);
+        if let Row::Suite(s) = r
+            && app.tree.suites[s].expanded
+        {
+            lines.extend(notes(&app.tree.suites[s]));
+        }
+    }
+
+    let title = if app.tab.typing || !app.tab.filter.is_empty() {
+        let cursor = if app.tab.typing { "▏" } else { "" };
+        format!(" Suites  /{}{cursor} ", app.tab.filter)
+    } else {
+        " Suites ".into()
+    };
+    let visible = usize::from(area.height.saturating_sub(2)).max(1);
+    let offset = u16::try_from(at.saturating_sub(visible - 1)).unwrap_or(0);
+    let block = Block::bordered().title(title);
+    f.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), area);
+}
+
+/// `▾ billing      6/7  4.1 s`.
+fn suite_line(s: &SuiteNode, width: usize) -> Line<'static> {
+    let fold = if s.expanded { '▾' } else { '▸' };
+    let passed = s
+        .tests
+        .iter()
+        .filter(|t| t.status == Status::Passed)
+        .count();
+    let mut right = format!("{passed}/{}", s.tests.len());
+    if let Some(ms) = s.ms {
+        right.push_str("  ");
+        right.push_str(&duration(ms));
+    }
+
+    let name = if s.setup.is_some() {
+        Span::styled(format!("{fold} ✗ {}", s.name), Style::new().red())
+    } else {
+        Span::raw(format!("{fold} {}", s.name))
+    };
+    padded(name, &right, width)
+}
+
+/// The `[contract]` and `[teardown]` lines under a suite.
+fn notes(s: &SuiteNode) -> Vec<Line<'static>> {
+    s.notes
+        .iter()
+        .map(|n| {
+            let (mark, style) = match (n.bad, n.text == "ok") {
+                (true, _) => ('✗', Style::new().red()),
+                (false, true) => ('✓', Style::new().green()),
+                (false, false) => ('⚠', Style::new().yellow()),
+            };
+            Line::from(vec![
+                Span::styled(format!("  {mark} {}", n.label), style),
+                Span::raw(format!("  {}", n.text)),
+            ])
+        })
+        .collect()
+}
+
+/// `  ✓ list_invoices    212 ms`, or a spinner and the elapsed time.
+fn test_line(tree: &Tree, t: &TestNode, width: usize, now: Instant) -> Line<'static> {
+    let (mark, style, right) = match &t.status {
+        Status::Queued => ('·', Style::new().dim(), "queued".to_string()),
+        Status::Waiting => ('◷', Style::new().yellow(), "waiting".into()),
+        Status::Running => {
+            let ms = tree.ms_at(now) - t.began_at.unwrap_or(0.0);
+            let tenths = Duration::from_secs_f64(ms.max(0.0) / 1000.0).as_millis() / 100;
+            let frame = usize::try_from(tenths % 10).unwrap_or(0);
+            (
+                SPINNER[frame],
+                Style::new().cyan(),
+                format!("{}…", duration(ms)),
+            )
+        }
+        Status::Passed => ('✓', Style::new().green(), ms(t.ms)),
+        Status::Failed => ('✗', Style::new().red(), ms(t.ms)),
+        Status::Skipped(_) => ('○', Style::new().dim(), "skipped".into()),
+        Status::Unfinished => ('?', Style::new().dim(), "unfinished".into()),
+    };
+    padded(
+        Span::styled(format!("  {mark} {}", t.name), style),
+        &right,
+        width,
+    )
+}
+
+/// The timeline of suite `s`: each shown test as a bar on a shared time
+/// axis, `▒` while it waits for locks, `█` while it runs.
+fn draw_timeline(f: &mut Frame, area: Rect, app: &App, s: Option<usize>, now: Instant) {
+    let block = Block::bordered().title(" Timeline ");
+    let Some(suite) = s.map(|s| &app.tree.suites[s]) else {
+        f.render_widget(block, area);
+        return;
+    };
+
+    let tests: Vec<&TestNode> = suite
+        .tests
+        .iter()
+        .filter(|t| t.name.contains(&app.tab.filter))
+        .collect();
+    let now_ms = app.tree.ms_at(now);
+    let end = |t: &TestNode| t.ended_at.or(t.began_at.map(|_| now_ms));
+    let start = tests
+        .iter()
+        .filter_map(|t| t.waiting_at.or(t.began_at))
+        .fold(f64::INFINITY, f64::min);
+    let stop = tests.iter().filter_map(|t| end(t)).fold(start, f64::max);
+    let width = usize::from(area.width.saturating_sub(2)).saturating_sub(LABEL + 1);
+    let span = (stop - start).max(1.0) / float(width.max(1));
+
+    let lines: Vec<Line> = tests
+        .iter()
+        .map(|t| {
+            let bar: String = (0..width)
+                .map(|i| {
+                    let at = start + (float(i) + 0.5) * span;
+                    let within = |a: Option<f64>, b: Option<f64>| {
+                        a.zip(b).is_some_and(|(a, b)| a <= at && at < b)
+                    };
+                    if within(t.began_at, end(t)) {
+                        '█'
+                    } else if within(t.waiting_at, t.began_at.or(Some(now_ms))) {
+                        '▒'
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            let label: String = t.name.chars().take(LABEL).collect();
+            Line::from(vec![
+                Span::raw(format!("{label:LABEL$} ")),
+                Span::styled(bar, status_style(&t.status)),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The detail pane: the selected test's steps, failure, requests and
+/// logs, or the selected suite's summary.
+fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instant) {
+    let (title, lines) = match row {
+        Some(Row::Test(s, t)) => {
+            let test = &app.tree.suites[s].tests[t];
+            (test.id.clone(), test_detail(&app.tree, test, now))
+        }
+        Some(Row::Suite(s)) => {
+            let suite = &app.tree.suites[s];
+            (suite.name.clone(), suite_detail(suite))
+        }
+        None => (String::new(), vec![Line::from("no tests yet").dim()]),
+    };
+
+    let mut block = Block::bordered().title(format!(" {title} "));
+    if app.tab.focus == Focus::Detail {
+        block = block.border_style(Style::new().cyan());
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .scroll((app.tab.scroll, 0)),
+        area,
+    );
+}
+
+/// The lines of a test's detail.
+fn test_detail(tree: &Tree, t: &TestNode, now: Instant) -> Vec<Line<'static>> {
+    let mut lines = vec![test_line(tree, t, 0, now)];
+    if let Status::Skipped(reason) = &t.status {
+        lines.push(Line::from(format!("skipped: {reason}")).dim());
+    }
+
+    if !t.steps.is_empty() {
+        lines.push(heading("Steps"));
+        lines.extend(t.steps.iter().map(|s| {
+            let (mark, style) = match (&s.ms, &s.error) {
+                (None, _) => ('…', Style::new().cyan()),
+                (Some(_), None) => ('✓', Style::new().green()),
+                (Some(_), Some(_)) => ('✗', Style::new().red()),
+            };
+            let indent = "  ".repeat(s.depth + 1);
+            Line::from(vec![
+                Span::styled(format!("{indent}{mark} {}", s.name), style),
+                Span::raw(format!("  {}", ms(s.ms))),
+            ])
+        }));
+    }
+
+    if let Some(failure) = &t.failure {
+        lines.push(Line::default());
+        lines.extend(diagnostic(failure));
+    }
+
+    for e in &t.teardown_errors {
+        lines.push(Line::from(format!("cleanup failed: {e}")).red());
+    }
+
+    if !t.requests.is_empty() {
+        lines.push(heading("Requests"));
+        lines.extend(t.requests.iter().map(request_line));
+    }
+
+    if !t.logs.is_empty() {
+        lines.push(heading("Logs"));
+        lines.extend(t.logs.iter().map(|l| Line::from(format!("  {l}"))));
+    }
+
+    lines
+}
+
+/// The lines of a suite's detail: its tests by status, its setup failure
+/// and its suite-level notes.
+fn suite_detail(s: &SuiteNode) -> Vec<Line<'static>> {
+    let count = |want: fn(&Status) -> bool| s.tests.iter().filter(|t| want(&t.status)).count();
+    let mut lines = vec![Line::from(format!(
+        "{} tests: {} passed, {} failed, {} skipped",
+        s.tests.len(),
+        count(|st| *st == Status::Passed),
+        count(|st| *st == Status::Failed),
+        count(|st| matches!(st, Status::Skipped(_))),
+    ))];
+    if let Some(failure) = &s.setup {
+        lines.push(heading("Setup"));
+        lines.extend(diagnostic(failure));
+    }
+
+    lines.extend(notes(s));
+    lines
+}
+
+/// `  POST /invoices/{id}  201  12 ms  billing:create  valid  trace 4bf9…`.
+fn request_line(r: &RequestEvent) -> Line<'static> {
+    let (status, style) = match r.status {
+        Some(code) if code < 400 => (code.to_string(), Style::new().green()),
+        Some(code) => (code.to_string(), Style::new().red()),
+        None => ("error".to_string(), Style::new().red()),
+    };
+    let mut spans = vec![
+        Span::raw(format!("  {} {}  ", r.method, r.path_template)),
+        Span::styled(status, style),
+        Span::raw(format!("  {}", duration(r.ms))),
+    ];
+    if let Some(op) = &r.operation {
+        spans.push(Span::raw(format!("  {op}")));
+    }
+
+    match &r.validation {
+        Validation::NotValidated => {}
+        Validation::Ok => spans.push(Span::styled("  valid", Style::new().green())),
+        Validation::Violation(v) => spans.push(Span::styled(format!("  {v}"), Style::new().red())),
+    }
+
+    if let Some(id) = &r.trace_id {
+        spans.push(Span::raw(format!("  trace {id}")).dim());
+    }
+
+    Line::from(spans)
+}
+
+/// A failure as the console shows it: a miette diagnostic, without colour.
+fn diagnostic(failure: &Failure) -> Vec<Line<'static>> {
+    // As `SuiteReport::render_terminal`: a chain that disagrees with the
+    // message would show other text than the reports, so it is left out.
+    let chain: &[String] = if failure.chain.join(": ") == failure.message {
+        &failure.chain
+    } else {
+        &[]
+    };
+    render_chain(&failure.message, chain, false)
+        .trim_end()
+        .lines()
+        .map(|l| Line::from(l.to_string()).red())
+        .collect()
+}
+
+/// A section heading in the detail pane.
+fn heading(text: &str) -> Line<'static> {
+    Line::from(text.to_string()).bold()
+}
+
+/// `left` and `right` on one line of `width`, `right` flush right.
+/// `left` is cut short with `…` where both don't fit; a `width` of 0
+/// means no limit.
+fn padded(mut left: Span<'static>, right: &str, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(right.chars().count() + 2);
+    if width > 0 && left.width() > room {
+        let cut: String = left.content.chars().take(room.saturating_sub(1)).collect();
+        left.content = format!("{cut}…").into();
+    }
+
+    let gap = width
+        .saturating_sub(left.width() + right.chars().count())
+        .max(2);
+    Line::from(vec![left, Span::raw(format!("{}{right}", " ".repeat(gap)))])
+}
+
+/// The colour of a timeline bar.
+fn status_style(s: &Status) -> Style {
+    match s {
+        Status::Failed => Style::new().fg(Color::Red),
+        Status::Passed => Style::new().fg(Color::Green),
+        _ => Style::new().fg(Color::Cyan),
+    }
+}
+
+/// A duration, or nothing if there is none.
+fn ms(ms: Option<f64>) -> String {
+    ms.map(duration).unwrap_or_default()
+}
+
+/// `212 ms` below a second, `1.92 s` above.
+fn duration(ms: f64) -> String {
+    if ms < 1000.0 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.0)
+    }
+}
+
+/// `n` as a float, for the timeline's few columns.
+fn float(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}

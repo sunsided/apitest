@@ -8,13 +8,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use apitest::events::RunOutcome;
 
 use crate::app::App;
 use crate::keys;
 use crate::model::RunInfo;
+
+mod run;
 
 /// Draws `app` as of `now` into `f`.
 pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
@@ -26,7 +28,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     .areas(f.area());
 
     draw_header(f, header, &app.run, now);
-    draw_run_tab(f, body, &app.run);
+    run::draw(f, body, app, now);
     draw_footer(f, footer, app);
     if app.help {
         draw_help(f, body);
@@ -65,25 +67,6 @@ fn run_status(run: &RunInfo, now: Instant) -> Vec<Span<'static>> {
         Span::styled(word, Style::new().fg(color).bold()),
         Span::raw(text),
     ]
-}
-
-/// The Run tab: how far the run got, and why it crashed if it did.
-fn draw_run_tab(f: &mut Frame, area: Rect, run: &RunInfo) {
-    let mut lines = vec![Line::from(format!(
-        "{} of {} tests finished, {} failed, {} skipped",
-        run.finished, run.planned, run.failed, run.skipped
-    ))];
-    if let Some((_, RunOutcome::Crashed { message })) = &run.ended {
-        lines.push(Line::from(format!("the run crashed: {message}")).red());
-    }
-
-    let block = Block::bordered().title(" Run ");
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
 }
 
 /// The key bar, and a notice on the right if there is one.
@@ -143,28 +126,67 @@ pub(crate) mod tests {
 
     #[test]
     fn shell_while_running_and_after() {
-        let mut app = App::new(Selection::All);
+        let mut app = App::new(Selection::All, std::collections::HashMap::new());
         let t0 = Instant::now();
         app.run_started(t0);
         let later = t0 + Duration::from_millis(1250);
+        let shown = screen(&app, later, 100, 12);
+        let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(
-            screen(&app, later, 60, 4),
-            [
-                " apitest  [Run]              run #1 · running · 0/0 · 1.2 s",
-                "┌ Run ─────────────────────────────────────────────────────┐",
-                "└──────────────────────────────────────────────────────────┘",
-                " a all · ? help · q quit",
-            ]
-            .join("\n")
+            lines[0],
+            " apitest  [Run]                                                      run #1 · running · 0/0 · 1.2 s"
+        );
+        assert_eq!(
+            lines[11],
+            " r rerun · f failed · a all · / filter · e edit · ? help · q quit"
         );
 
         app.on_event(&finished(RunOutcome::Passed), later);
         app.on_key(key('?'));
-        let shown = screen(&app, later + Duration::from_secs(9), 60, 12);
+        let shown = screen(&app, later + Duration::from_secs(9), 100, 16);
         assert!(shown.contains("run #1 · passed · 0/0 · 1.2 s"), "{shown}");
         assert!(
-            shown.contains("│q  Quit. During a run it waits for the run to finish│"),
+            shown.contains("│q          Quit. During a run it waits for the run to finish"),
             "{shown}"
         );
     }
+
+    #[test]
+    fn run_tab_of_a_sample_run() {
+        let t0 = Instant::now();
+        let mut app = crate::sample::app(t0);
+        for c in ['j', 'j'] {
+            app.on_key(key(c));
+        }
+        let shown = screen(&app, t0 + Duration::from_millis(2500), 100, 24);
+        assert_eq!(shown, SAMPLE.trim_matches('\n'));
+    }
+
+    /// The Run tab of the sample run at 2.5 s, `create_invoice` selected.
+    const SAMPLE: &str = r"
+ apitest  [Run]                                           run #1 · running · 2/4 · 1 failed · 2.5 s
+┌ Suites ───────────────────────────────────┐┌ billing::create_invoice ────────────────────────────┐
+│▾ billing                               1/4││  ✗ create_invoice  1.92 s                           │
+│  ✓ list_invoices                    212 ms││Steps                                                │
+│  ✗ create_invoice                   1.92 s││  ✓ create draft  240 ms                             │
+│  ⠹ void_invoice                    250 ms…││  ✗ finalize  1.49 s                                 │
+│  · refund                           queued││    ✗ post  1.44 s                                   │
+│                                           ││                                                     │
+│                                           ││  × step 'finalize' failed                           │
+│                                           ││  ╰─▶ expected 201, got 500                          │
+│                                           ││Requests                                             │
+│                                           ││  POST /invoices/{id}/finalize  500  1.43 s          │
+│                                           ││                                                     │
+│                                           ││                                                     │
+│                                           ││                                                     │
+│                                           ││                                                     │
+└───────────────────────────────────────────┘│                                                     │
+┌ Timeline ─────────────────────────────────┐│                                                     │
+│list_invoices    ██                        ││                                                     │
+│create_invoice      ████████████████████   ││                                                     │
+│void_invoice                            ███││                                                     │
+│refund                                     ││                                                     │
+└───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
+ r rerun · f failed · a all · / filter · e edit · ? help · q quit
+";
 }

@@ -17,6 +17,7 @@ mod targets;
 mod tui;
 mod vars;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -500,13 +501,15 @@ fn load_all(
 }
 
 /// [`load_all`] for a run, which also warns on stderr when `--tags` selected
-/// no scenario, or when no `.feature` file was there to apply it to.
+/// no scenario, or when no `.feature` file was there to apply it to. Also
+/// returns the file each suite came from, by suite name.
 fn load_tagged(
     files: &[PathBuf],
     project: Option<&ProjectConfig>,
     opts: &LoadOptions,
-) -> Result<Vec<Suite>> {
+) -> Result<(Vec<Suite>, HashMap<String, PathBuf>)> {
     let mut suites = vec![];
+    let mut origins = HashMap::new();
     // Scenarios selected from `.feature` files, once one was loaded.
     let mut scenarios = None;
     for f in suite_files(files, project)? {
@@ -514,6 +517,7 @@ fn load_tagged(
         if f.extension().is_some_and(|e| e == "feature") {
             *scenarios.get_or_insert(0) += loaded.iter().map(|s| s.tests.len()).sum::<usize>();
         }
+        origins.extend(loaded.iter().map(|s| (s.name.clone(), f.clone())));
         suites.extend(loaded);
     }
     match (&opts.tags, scenarios) {
@@ -524,7 +528,7 @@ fn load_tagged(
         _ => {}
     }
 
-    Ok(suites)
+    Ok((suites, origins))
 }
 
 /// The project whose other suites [`drift::check_targets`] must also look at:
@@ -625,7 +629,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
     };
-    let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
+    let (suites, _) = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     cancel_on_ctrl_c(cfg.cancel.clone());

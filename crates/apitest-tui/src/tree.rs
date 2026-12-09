@@ -1,0 +1,553 @@
+//! The suites and tests of the session, with what the latest run of each
+//! test did. A rerun of some tests resets only those; the others keep
+//! their last results.
+
+use std::time::Instant;
+
+use apitest::Outcome;
+use apitest::contract::DriftReport;
+use apitest::events::{Event, RequestEvent, StepId, SuitePlan};
+use apitest::report::{SuiteReport, TestReport};
+
+/// Every suite seen so far, in the order they first ran.
+#[derive(Debug, Default)]
+pub(crate) struct Tree {
+    /// The suites.
+    pub(crate) suites: Vec<SuiteNode>,
+    /// When the current or last run started; event times count from here.
+    started: Option<Instant>,
+}
+
+/// One suite.
+#[derive(Debug)]
+pub(crate) struct SuiteNode {
+    /// Suite name.
+    pub(crate) name: String,
+    /// Its tests, in declaration order.
+    pub(crate) tests: Vec<TestNode>,
+    /// Whether its tests are shown.
+    pub(crate) expanded: bool,
+    /// Why its setup failed, in its last run.
+    pub(crate) setup: Option<Failure>,
+    /// `[contract]` and `[teardown]` lines of its last run.
+    pub(crate) notes: Vec<Note>,
+    /// How long its last run took, once it finished.
+    pub(crate) ms: Option<f64>,
+}
+
+/// A suite-level line: a contract check or a failed teardown.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Note {
+    /// What it is about: `[contract] billing @ qa`, `[teardown]`.
+    pub(crate) label: String,
+    /// `ok`, `compatible`, `breaking`, or the error.
+    pub(crate) text: String,
+    /// Whether it fails the suite.
+    pub(crate) bad: bool,
+}
+
+/// One test, as of its latest run.
+#[derive(Debug)]
+pub(crate) struct TestNode {
+    /// Harness id.
+    pub(crate) id: String,
+    /// Test name.
+    pub(crate) name: String,
+    /// Where it is.
+    pub(crate) status: Status,
+    /// Its duration, once it finished.
+    pub(crate) ms: Option<f64>,
+    /// When it began waiting for locks, in ms since the run started.
+    pub(crate) waiting_at: Option<f64>,
+    /// When its body began, in ms since the run started.
+    pub(crate) began_at: Option<f64>,
+    /// When it finished, in ms since the run started.
+    pub(crate) ended_at: Option<f64>,
+    /// Its steps, in the order they started.
+    pub(crate) steps: Vec<StepNode>,
+    /// The requests it sent.
+    pub(crate) requests: Vec<RequestEvent>,
+    /// Its log lines.
+    pub(crate) logs: Vec<String>,
+    /// Why it failed.
+    pub(crate) failure: Option<Failure>,
+    /// Its failed cleanups.
+    pub(crate) teardown_errors: Vec<String>,
+}
+
+/// Where a test is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// Selected, not started.
+    Queued,
+    /// Waiting for resource locks or a slot.
+    Waiting,
+    /// Its body runs.
+    Running,
+    /// Passed, cleanups included.
+    Passed,
+    /// Failed, or a cleanup failed.
+    Failed,
+    /// Skipped, with the reason.
+    Skipped(String),
+    /// Its run ended without finishing it.
+    Unfinished,
+}
+
+/// One step of a test.
+#[derive(Debug)]
+pub(crate) struct StepNode {
+    /// Its id within the run.
+    pub(crate) id: StepId,
+    /// How deep it is nested: 0 for a top-level step.
+    pub(crate) depth: usize,
+    /// Step name.
+    pub(crate) name: String,
+    /// Its duration, once it ended.
+    pub(crate) ms: Option<f64>,
+    /// Its error.
+    pub(crate) error: Option<String>,
+}
+
+/// A failure with its cause chain, for miette.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Failure {
+    /// The error and its causes, joined.
+    pub(crate) message: String,
+    /// The error and its causes, outermost first.
+    pub(crate) chain: Vec<String>,
+}
+
+impl Tree {
+    /// A run started `at`.
+    pub(crate) fn start(&mut self, at: Instant) {
+        self.started = Some(at);
+    }
+
+    /// Milliseconds from the run's start to `at`.
+    pub(crate) fn ms_at(&self, at: Instant) -> f64 {
+        self.started.map_or(0.0, |s| {
+            at.saturating_duration_since(s).as_secs_f64() * 1000.0
+        })
+    }
+
+    /// Folds `event`, received `at`, in.
+    pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
+        let t = self.ms_at(at);
+        match event {
+            Event::RunStarted { suites, .. } => suites.iter().for_each(|p| self.plan(p)),
+            Event::DriftChecked { suite, reports } => {
+                self.suite(suite).notes = drift_notes(reports);
+            }
+            Event::TestWaiting { id, .. } => self.with_test(id, |n| {
+                n.status = Status::Waiting;
+                n.waiting_at = Some(t);
+            }),
+            Event::TestStarted { id } => self.with_test(id, |n| {
+                n.status = Status::Running;
+                n.began_at = Some(t);
+            }),
+            Event::StepStarted {
+                test,
+                step,
+                parent,
+                name,
+            } => self.with_test(test, |n| n.step_started(*step, *parent, name)),
+            Event::StepFinished {
+                test,
+                step,
+                ms,
+                error,
+            } => self.with_test(test, |n| {
+                if let Some(s) = n.steps.iter_mut().find(|s| s.id == *step) {
+                    s.ms = Some(*ms);
+                    s.error.clone_from(error);
+                }
+            }),
+            Event::Request(r) => {
+                if let Some(id) = &r.test {
+                    self.with_test(id, |n| n.requests.push(r.clone()));
+                }
+            }
+            Event::Log { scope, line } => self.log(scope, line),
+            Event::TestFinished { report, chain } => self.finished(report, chain, t),
+            Event::SuiteFinished {
+                report,
+                setup_chain,
+            } => self.suite_finished(report, setup_chain),
+            _ => {}
+        }
+    }
+
+    /// The run ended: tests it left queued, waiting or running stay so.
+    pub(crate) fn end(&mut self) {
+        for n in self.suites.iter_mut().flat_map(|s| &mut s.tests) {
+            if matches!(n.status, Status::Queued | Status::Waiting | Status::Running) {
+                n.status = Status::Unfinished;
+            }
+        }
+    }
+
+    /// Ids of the tests whose latest run failed.
+    pub(crate) fn failed(&self) -> Vec<String> {
+        self.suites
+            .iter()
+            .flat_map(|s| &s.tests)
+            .filter(|t| t.status == Status::Failed)
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Adds the suite and tests of `plan`, and resets the planned tests.
+    fn plan(&mut self, plan: &SuitePlan) {
+        let suite = self.suite(&plan.suite);
+        // A suite the run leaves out keeps what its last run found.
+        if !plan.tests.is_empty() {
+            suite.setup = None;
+            suite.notes.clear();
+            suite.ms = None;
+        }
+
+        for p in &plan.tests {
+            let fresh = TestNode::new(&p.id, &p.name);
+            match suite.tests.iter_mut().find(|t| t.id == p.id) {
+                Some(t) => *t = fresh,
+                None => suite.tests.push(fresh),
+            }
+        }
+    }
+
+    /// The suite `name`, added if it is new.
+    fn suite(&mut self, name: &str) -> &mut SuiteNode {
+        let i = self
+            .suites
+            .iter()
+            .position(|s| s.name == name)
+            .unwrap_or_else(|| {
+                self.suites.push(SuiteNode::new(name));
+                self.suites.len() - 1
+            });
+        &mut self.suites[i]
+    }
+
+    /// Applies `f` to the test `id`, if the tree has it.
+    fn with_test(&mut self, id: &str, f: impl FnOnce(&mut TestNode)) {
+        if let Some(n) = self
+            .suites
+            .iter_mut()
+            .flat_map(|s| &mut s.tests)
+            .find(|t| t.id == id)
+        {
+            f(n);
+        }
+    }
+
+    /// A log line of `scope` (`suite/…/test`): the test named by the
+    /// innermost matching segment gets it.
+    fn log(&mut self, scope: &str, line: &str) {
+        let mut parts = scope.split('/');
+        let Some(suite) = parts
+            .next()
+            .and_then(|s| self.suites.iter_mut().find(|n| n.name == s))
+        else {
+            return;
+        };
+        let names: Vec<&str> = parts.collect();
+        let test = names
+            .iter()
+            .rev()
+            .find_map(|seg| suite.tests.iter_mut().position(|t| t.name == *seg));
+        if let Some(i) = test {
+            suite.tests[i].logs.push(line.to_string());
+        }
+    }
+
+    /// Test `report` finished at `t`.
+    fn finished(&mut self, report: &TestReport, chain: &[String], t: f64) {
+        self.with_test(&report.id, |n| n.finish(report, chain, t));
+    }
+
+    /// A suite finished: its setup failure, teardown errors and the tests
+    /// only its report has (those the run's policy held back).
+    fn suite_finished(&mut self, report: &SuiteReport, setup_chain: &[String]) {
+        if report.not_run {
+            return;
+        }
+
+        let suite = self.suite(&report.suite);
+        suite.ms = Some(report.duration_ms);
+        suite.setup = report.setup_error.as_ref().map(|m| Failure {
+            message: m.clone(),
+            chain: setup_chain.to_vec(),
+        });
+        suite
+            .notes
+            .extend(report.teardown_errors.iter().map(|e| Note {
+                label: "[teardown]".into(),
+                text: e.clone(),
+                bad: true,
+            }));
+
+        for r in &report.tests {
+            let i = suite
+                .tests
+                .iter()
+                .position(|t| t.id == r.id)
+                .unwrap_or_else(|| {
+                    suite.tests.push(TestNode::new(&r.id, &r.name));
+                    suite.tests.len() - 1
+                });
+            let n = &mut suite.tests[i];
+            if n.ms.is_none() {
+                n.finish(r, &[], 0.0);
+            }
+        }
+    }
+}
+
+/// The `[contract]` lines of a suite's drift check.
+fn drift_notes(reports: &[DriftReport]) -> Vec<Note> {
+    reports
+        .iter()
+        .map(|d| {
+            let (text, bad) = match (d.findings.is_empty(), d.is_breaking()) {
+                (true, _) => ("ok", false),
+                (false, false) => ("compatible", false),
+                (false, true) => ("breaking", true),
+            };
+            Note {
+                label: format!("[contract] {}", d.label()),
+                text: text.into(),
+                bad,
+            }
+        })
+        .collect()
+}
+
+impl SuiteNode {
+    /// An empty, expanded suite.
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            tests: vec![],
+            expanded: true,
+            setup: None,
+            notes: vec![],
+            ms: None,
+        }
+    }
+}
+
+impl TestNode {
+    /// A queued test.
+    fn new(id: &str, name: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            status: Status::Queued,
+            ms: None,
+            waiting_at: None,
+            began_at: None,
+            ended_at: None,
+            steps: vec![],
+            requests: vec![],
+            logs: vec![],
+            failure: None,
+            teardown_errors: vec![],
+        }
+    }
+
+    /// Step `id` started inside `parent`.
+    fn step_started(&mut self, id: StepId, parent: Option<StepId>, name: &str) {
+        let depth = parent
+            .and_then(|p| self.steps.iter().find(|s| s.id == p))
+            .map_or(0, |p| p.depth + 1);
+        self.steps.push(StepNode {
+            id,
+            depth,
+            name: name.into(),
+            ms: None,
+            error: None,
+        });
+    }
+
+    /// The test ended at `t` with `report`; `chain` is its failure's.
+    fn finish(&mut self, report: &TestReport, chain: &[String], t: f64) {
+        self.ms = Some(report.duration_ms);
+        self.ended_at = Some(t);
+        self.teardown_errors.clone_from(&report.teardown_errors);
+        self.status = match &report.outcome {
+            Outcome::Skipped { reason } => Status::Skipped(reason.clone()),
+            _ if report.passed() => Status::Passed,
+            _ => Status::Failed,
+        };
+        if let Outcome::Failed { message, .. } = &report.outcome {
+            self.failure = Some(Failure {
+                message: message.clone(),
+                chain: chain.to_vec(),
+            });
+        }
+
+        // A report without step events (a test that never got a sink).
+        if self.steps.is_empty() {
+            self.steps = report
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| StepNode {
+                    id: s.id.unwrap_or(StepId(i as u64)),
+                    depth: 0,
+                    name: s.name.clone(),
+                    ms: Some(s.duration_ms),
+                    error: s.error.clone(),
+                })
+                .collect();
+        }
+    }
+}
+
+/// One visible line of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// The suite at this index.
+    Suite(usize),
+    /// The test at these suite and test indices.
+    Test(usize, usize),
+}
+
+impl Tree {
+    /// The visible rows: suites with a test whose name contains `filter`
+    /// (every suite for an empty one), and the matching tests of expanded
+    /// suites.
+    pub(crate) fn rows(&self, filter: &str) -> Vec<Row> {
+        let mut rows = vec![];
+        for (s, suite) in self.suites.iter().enumerate() {
+            let tests: Vec<usize> = (0..suite.tests.len())
+                .filter(|&t| suite.tests[t].name.contains(filter))
+                .collect();
+            if !filter.is_empty() && tests.is_empty() {
+                continue;
+            }
+
+            rows.push(Row::Suite(s));
+            if suite.expanded {
+                rows.extend(tests.into_iter().map(|t| Row::Test(s, t)));
+            }
+        }
+
+        rows
+    }
+
+    /// Ids of the tests of suite `s` whose name contains `filter`.
+    pub(crate) fn suite_ids(&self, s: usize, filter: &str) -> Vec<String> {
+        self.suites[s]
+            .tests
+            .iter()
+            .filter(|t| t.name.contains(filter))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::sample::{self, TESTS, id};
+
+    /// The status of sample test `name` in `tree`.
+    fn status(tree: &Tree, name: &str) -> Status {
+        let t = tree.suites[0].tests.iter().find(|t| t.name == name);
+        t.expect("in the tree").status.clone()
+    }
+
+    #[test]
+    fn events_build_statuses_steps_requests_and_logs() {
+        let t0 = Instant::now();
+        let app = sample::app(t0);
+        let tree = &app.tree;
+        let want = [
+            Status::Passed,
+            Status::Failed,
+            Status::Running,
+            Status::Queued,
+        ];
+        for (name, want) in TESTS.iter().zip(want) {
+            assert_eq!(status(tree, name), want, "{name}");
+        }
+
+        let create = &tree.suites[0].tests[1];
+        let depths: Vec<usize> = create.steps.iter().map(|s| s.depth).collect();
+        assert_eq!(depths, [0, 0, 1]);
+        assert_eq!(create.requests.len(), 1);
+        assert_eq!(create.failure.as_ref().unwrap().chain.len(), 2);
+        assert_eq!(create.began_at, Some(300.0));
+        assert_eq!(tree.suites[0].tests[2].logs, ["voiding 42"]);
+        assert_eq!(tree.failed(), [id(TESTS[1])]);
+    }
+
+    #[test]
+    fn a_rerun_resets_only_its_tests_and_the_end_marks_the_rest() {
+        let t0 = Instant::now();
+        let mut app = sample::app(t0);
+        app.tree.end();
+        assert_eq!(status(&app.tree, TESTS[3]), Status::Unfinished);
+
+        let Some((_, Event::RunStarted { mut suites, .. })) = sample::events().into_iter().next()
+        else {
+            unreachable!("the sample starts with RunStarted")
+        };
+        suites[0].tests.retain(|t| t.name == TESTS[1]);
+        let rerun = Event::RunStarted {
+            version: 1,
+            run: apitest::events::RunId("r2".into()),
+            fingerprint: String::new(),
+            fingerprint_inputs: vec![],
+            host: "h".into(),
+            suites,
+        };
+        app.run_started(t0 + Duration::from_secs(5));
+        app.on_event(&rerun, t0 + Duration::from_secs(5));
+        assert_eq!(status(&app.tree, TESTS[1]), Status::Queued);
+        assert!(app.tree.suites[0].tests[1].steps.is_empty());
+        assert_eq!(status(&app.tree, TESTS[0]), Status::Passed);
+    }
+
+    #[test]
+    fn held_back_tests_come_from_the_suite_report() {
+        let mut app = sample::app(Instant::now());
+        let held = TestReport {
+            name: "approve".into(),
+            id: id("approve"),
+            outcome: Outcome::Skipped {
+                reason: "interactive (non-interactive run)".into(),
+            },
+            duration_ms: 0.0,
+            teardown_errors: vec![],
+            steps: vec![],
+        };
+        let report = SuiteReport {
+            suite: "billing".into(),
+            tests: vec![held],
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec!["cleanup: 503".into()],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 2500.0,
+            not_run: false,
+        };
+        app.on_event(
+            &Event::SuiteFinished {
+                report,
+                setup_chain: vec![],
+            },
+            Instant::now(),
+        );
+        let suite = &app.tree.suites[0];
+        assert!(matches!(suite.tests[4].status, Status::Skipped(_)));
+        assert_eq!(suite.notes[0].label, "[teardown]");
+        assert_eq!(suite.ms, Some(2500.0));
+    }
+}

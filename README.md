@@ -1154,7 +1154,22 @@ cargo run -p apitest --example demo_server &
 cd demo && cargo run -p apitest-cli -- tui
 ```
 
-It takes the files, config, variable, drift and `--only`/`--tags` flags of `apitest run`, loads and checks the same way, starts a run and follows it through the event stream. The project's `setup:` steps run once before the UI opens and are torn down after it closes. `?` lists the keys. `q` quits, and during a run waits for it to finish first. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
+It takes the files, config, variable, drift and `--only`/`--tags` flags of `apitest run`, loads and checks the same way, starts a run and follows it through the event stream. The project's `setup:` steps run once before the UI opens and are torn down after it closes.
+
+The Run tab shows the suites as a live tree (queued, waiting, running with its elapsed time, passed, failed, skipped), with `[contract]` and `[teardown]` lines under each suite, and below it a timeline of the selected suite: each test as a bar on a shared time axis, `▒` while it waits for locks. The right pane shows the selected test's step trail with timings, its failure as the console renders it, its requests (method, path template, status, duration, operation, validation, trace id) and its log lines, or the selected suite's setup failure.
+
+| Key | Action |
+|---|---|
+| `r` | Rerun the selected test, or the shown tests of the selected suite |
+| `f` | Rerun the tests that failed in their latest run |
+| `a` | Run everything again |
+| `/` | Filter the tree by test name, like `--only` (Enter keeps it, Esc clears it) |
+| `e` | Open the selected suite's file in `$VISUAL` or `$EDITOR` |
+| `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or scroll the detail pane, switch panes, fold suites |
+| `?` | Help |
+| `q` | Quit; during a run it waits for the run to finish |
+
+A rerun is a fresh run of exactly the chosen tests (by harness id, so `create` doesn't also rerun `create_invoice_twice`), with suite fixtures, hooks and the drift check run again, as `apitest run` would. Not built yet: a stop key, history and baselines, timing views and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
 
 ### One-off requests: `apitest call`
 
@@ -1257,7 +1272,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** An optional `apitest tui`: a visual runner and rerunner with live timings, baselines from earlier runs and watch mode, plus views for `call`, contract drift, load and variables. It builds on a live event stream from the runner, which also gives `apitest run --events ndjson`. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab (see above). Still to come: stopping a run (needs a cancellation token in the runner), timing views, history with baselines, watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License
