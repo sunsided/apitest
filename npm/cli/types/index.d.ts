@@ -129,7 +129,7 @@ declare namespace apitest {
   }
 
   interface ContractOpts {
-    /** URL or path (relative to the base URL) of the service's current spec. */
+    /** URL of the service's current spec, or a reference resolved against the service's base URL like a link: `/openapi.json` is relative to its origin, `openapi.json` to its path. */
     liveSpec?: string;
     /** `tolerant` (default): additive changes are fine. `strict`: any change to the used surface is breaking. */
     mode?: "tolerant" | "strict";
