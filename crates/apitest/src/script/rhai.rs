@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext};
+use rhai::module_resolvers::FileModuleResolver;
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, Position};
 use serde_json::Value;
 
 use super::{SyncCtx, blocking_fn, resolve_relative};
@@ -119,8 +120,12 @@ fn from_dyn(d: &Dynamic) -> RResult<Value> {
 ///
 /// `print` and `debug` go to stderr, prefixed with `[rhai]`, with secrets
 /// masked (see [`crate::redact::console`]).
-fn build_engine() -> Engine {
+///
+/// `import` paths resolve against `base_dir`, the suite file's directory, in
+/// the file itself, in its closures and in the modules it imports.
+fn build_engine(base_dir: &Path) -> Engine {
     let mut engine = Engine::new();
+    engine.set_module_resolver(FileModuleResolver::new_with_path(base_dir));
     engine.set_max_expr_depths(128, 64);
     // A callback the runner gave up on (timeout) is terminated, loops included.
     engine.on_progress(|_| super::cancelled().then(|| "timed out".into()));
@@ -493,7 +498,75 @@ fn invoke(rt: &Arc<Runtime>, f: &FnPtr, sync: SyncCtx) -> Result<Value> {
 pub fn load(path: &Path) -> Result<Vec<Suite>> {
     let src =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    load_str(&src, path.parent().unwrap_or(Path::new(".")))
+    load_source(&src, path.parent().unwrap_or(Path::new(".")), Some(path))
+}
+
+/// `message` with its place: `file:line:column: message` for a suite file,
+/// else `what: message (line .., position ..)`.
+fn located(
+    file: Option<&Path>,
+    what: &str,
+    message: &dyn std::fmt::Display,
+    at: Position,
+) -> String {
+    match (file, at.line()) {
+        (Some(f), Some(line)) => {
+            let column = at.position().unwrap_or(1);
+            format!("{}:{line}:{column}: {message}", f.display())
+        }
+        (Some(f), None) => format!("{}: {message}", f.display()),
+        (None, Some(_)) => format!("{what}: {message} ({at})"),
+        (None, None) => format!("{what}: {message}"),
+    }
+}
+
+/// A hint for the most common way to break a suite file: code added after
+/// the bare `s` it ends with. Rhai then misses a `;` where the new code
+/// starts. Empty when the error is something else.
+fn trailing_suite_hint(src: &str, error: &rhai::ParseErrorType, at: Position) -> &'static str {
+    let missing_semicolon =
+        matches!(error, rhai::ParseErrorType::MissingToken(token, _) if token == ";");
+    let Some(line) = at.line().filter(|_| missing_semicolon) else {
+        return "";
+    };
+
+    let above = src.lines().take(line - 1).map(str::trim);
+    let last = above.filter(|l| !l.is_empty()).last().unwrap_or_default();
+    let bare_name = !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if bare_name {
+        "\n  hint: did you add code after the suite's final expression? The file must end with the suite"
+    } else {
+        ""
+    }
+}
+
+/// Makes the modules a suite file imports at its top level (`import "lib/x"
+/// as x;`) known to the whole engine. Rhai runs the file's closures later and
+/// outside the file's scope, where its imports are gone; a module registered
+/// with the engine is visible there too.
+///
+/// A module that does not load is skipped: evaluating the file reports it,
+/// with its position.
+fn share_top_level_imports(engine: &mut Engine, src: &str) {
+    // shortcut: finds imports by text (one per line, unindented, literal path, with an
+    // alias); read them from the AST instead if other forms need to reach closures.
+    let imports: Vec<(&str, &str)> = src
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("import \"")?
+                .trim_end()
+                .strip_suffix(';')?
+                .split_once("\" as ")
+        })
+        .collect();
+    for (path, alias) in imports {
+        let resolved = engine
+            .module_resolver()
+            .resolve(engine, None, path, Position::NONE);
+        if let Ok(module) = resolved {
+            engine.register_static_module(alias.trim(), module);
+        }
+    }
 }
 
 /// Evaluates Rhai source; relative contract paths resolve against `base_dir`.
@@ -504,13 +577,23 @@ pub fn load(path: &Path) -> Result<Vec<Suite>> {
 /// something other than a suite or an array of suites, or a suite is invalid
 /// (unreadable contract, unknown fixture scope or contract mode, bad test options).
 pub fn load_str(src: &str, base_dir: &Path) -> Result<Vec<Suite>> {
-    let engine = build_engine();
-    let ast = engine
-        .compile(src)
-        .map_err(|e| anyhow!("rhai compile error: {e}"))?;
-    let out: Dynamic = engine
-        .eval_ast(&ast)
-        .map_err(|e| anyhow!("rhai error: {e}"))?;
+    load_source(src, base_dir, None)
+}
+
+/// [`load_str`] for the source of `file`, which is named in compile and
+/// runtime errors as `file:line:column: message`.
+fn load_source(src: &str, base_dir: &Path, file: Option<&Path>) -> Result<Vec<Suite>> {
+    let mut engine = build_engine(base_dir);
+    let ast = engine.compile(src).map_err(|e| {
+        let hint = trailing_suite_hint(src, &e.0, e.1);
+        anyhow!("{}{hint}", located(file, "rhai compile error", &e.0, e.1))
+    })?;
+    share_top_level_imports(&mut engine, src);
+    let out: Dynamic = engine.eval_ast(&ast).map_err(|mut e| {
+        let at = e.position();
+        e.clear_position();
+        anyhow!("{}", located(file, "rhai error", &e, at))
+    })?;
     let defs = suite_defs(out)?;
 
     let rt = Arc::new(Runtime { engine, ast });
