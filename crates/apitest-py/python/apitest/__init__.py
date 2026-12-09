@@ -131,7 +131,7 @@ class Suite:
         scope: str = "test",
         teardown: Optional[Callable[[Ctx], Any]] = None,
     ):
-        """Registers a fixture (scope: ``suite``, ``vu`` or ``test``).
+        """Registers a fixture (scope: ``run``, ``suite``, ``vu`` or ``test``).
 
         Either ``yield`` the value (code after ``yield`` is the teardown), return it and pass
         ``teardown=``, or register cleanups with ``cx.defer``. The value is ``cx.get(name)``.
