@@ -116,7 +116,14 @@ impl InteractivePolicy {
         use std::io::IsTerminal as _;
 
         let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        let env = std::env::var(ENV_VAR).ok();
+        // Set but not UTF-8 is a bad value, not an unset one.
+        let env = match std::env::var(ENV_VAR) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("{ENV_VAR} is not valid UTF-8, expected ask, skip or fail")
+            }
+        };
         Self::resolve(flag, env.as_deref(), config, terminal, |n| {
             std::env::var(n).ok()
         })

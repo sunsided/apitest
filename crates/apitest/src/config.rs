@@ -202,8 +202,10 @@ pub struct ProjectConfig {
     /// What to do about an aborted earlier run.
     pub stale: Stale,
     /// Whether tests may pause for a person. Below the command-line flags and
-    /// `APITEST_INTERACTIVE`, so [`ProjectConfig::apply`] leaves it alone; see
-    /// [`InteractivePolicy::resolve`](crate::interactive::InteractivePolicy::resolve).
+    /// `APITEST_INTERACTIVE`, so [`ProjectConfig::apply`] leaves it alone.
+    /// Callers resolve it with the higher levels, for example
+    /// `run.interactive = InteractivePolicy::from_process(flag, project.interactive)?`
+    /// (see [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process)).
     pub interactive: Option<crate::interactive::InteractivePolicy>,
     /// Directory the file was loaded from; relative paths resolve against it.
     #[serde(skip)]
