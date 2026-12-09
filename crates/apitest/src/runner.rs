@@ -699,6 +699,10 @@ fn matches_only(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
             .any(|f| suite.tests[i].name.contains(f.as_str()))
 }
 
+/// The [`Outcome::Skipped`] reason of an interactive test the run's policy
+/// skips. The harness recognises it: under nextest such a skip passes.
+pub(crate) const INTERACTIVE_SKIP: &str = "interactive (non-interactive run)";
+
 /// Whether the run's [`InteractivePolicy`] keeps test `i` from running.
 fn held_back(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
     suite.tests[i].opts.interactive && cfg.interactive != InteractivePolicy::Ask
@@ -719,7 +723,7 @@ fn add_held_back(suite: &Suite, cfg: &RunConfig, report: &mut SuiteReport) {
     let outcome = match cfg.interactive {
         InteractivePolicy::Ask => return,
         InteractivePolicy::Skip => Outcome::Skipped {
-            reason: "interactive (non-interactive run)".into(),
+            reason: INTERACTIVE_SKIP.into(),
         },
         InteractivePolicy::Fail => Outcome::Failed {
             message: "the test needs a person, and the run's interactive policy is `fail`".into(),
