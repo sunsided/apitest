@@ -253,10 +253,16 @@ mod tests {
         touch(&root.join("web/e2e").join(CONFIG));
         let e = single_below(&root).unwrap_err().to_string();
         assert!(e.contains("several projects"), "{e}");
-        assert!(
-            e.contains("tests/apitest/apitest.nova") && e.contains("web/e2e/apitest.nova"),
-            "{e}"
-        );
+        for listed in [Path::new("tests/apitest"), Path::new("web/e2e")] {
+            let listed = listed.join(CONFIG);
+            // Compared component-wise: Windows lists them with backslashes.
+            let shown = listed
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(std::path::MAIN_SEPARATOR_STR);
+            assert!(e.contains(&shown), "{e}");
+        }
 
         let empty = tmp("below-empty");
         let e = single_below(&empty).unwrap_err().to_string();
