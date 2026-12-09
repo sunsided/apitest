@@ -91,9 +91,9 @@ Rhai and JavaScript files are run by the CLI. A Python suite is run from Python:
 
 | Call | Rhai | JavaScript | Python |
 |---|---|---|---|
-| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, signing_keys=None)` returns a dict; `report["passed"]` is the verdict |
+| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None)` returns a dict; `report["passed"]` is the verdict |
 | Run and raise on failure | not available | not available | `s.check(base_url, ..)` takes the same arguments and raises `apitest.SuiteFailed` (an `AssertionError`) unless everything passed |
-| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, signing_keys=None)`; `stages` wins over `iterations`, which wins over `duration` |
+| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None)`; `stages` wins over `iterations`, which wins over `duration` |
 | Suite name | not available | not available | `s.name` |
 | Test names in registration order | not available | not available | `s.tests` |
 

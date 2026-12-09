@@ -54,7 +54,12 @@
 //! * run fixtures (`#[apitest::fixture(scope = "run")]`) run once per process,
 //!   every one of the binary in each process, and are torn down when the
 //!   process ends. Their values stay in memory: they are never written to the
-//!   state directory, so a token returned by a run fixture is not either.
+//!   state directory, so a token returned by a run fixture is not either;
+//! * tests that need a person are skipped (no prompts in nextest processes).
+//!
+//! Outside nextest the harness picks the interactive policy from
+//! `APITEST_INTERACTIVE`, else asks only in a terminal outside CI (see
+//! [`InteractivePolicy::resolve`]).
 
 mod hooks;
 
@@ -68,6 +73,7 @@ use libtest_mimic::{Arguments, Failed, Trial};
 use tokio::runtime::Runtime;
 
 use crate::contract::DriftReport;
+use crate::interactive::InteractivePolicy;
 use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
 use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite};
@@ -257,7 +263,7 @@ where
         .build()
         .expect("tokio runtime");
 
-    let mut plan = match rt.block_on(setup()) {
+    let mut plan = match rt.block_on(setup()).and_then(with_interactive_policy) {
         Ok(p) => p,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -304,6 +310,18 @@ where
     };
 
     libtest_mimic::run(&args, trials).exit()
+}
+
+/// `plan` with its run's [`InteractivePolicy`] resolved from the process:
+/// `Skip` under nextest, else `APITEST_INTERACTIVE`, then detection. This
+/// replaces a policy set on the plan's [`RunConfig`].
+fn with_interactive_policy(mut plan: Plan) -> Result<Plan> {
+    plan.config.interactive = if std::env::var_os("NEXTEST_RUN_ID").is_some() {
+        InteractivePolicy::Skip
+    } else {
+        InteractivePolicy::from_process(None, None)?
+    };
+    Ok(plan)
 }
 
 /// One no-op trial per test, for `--list`.

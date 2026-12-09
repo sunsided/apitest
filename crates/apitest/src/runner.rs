@@ -98,6 +98,10 @@ pub struct RunConfig {
     /// and an HMAC secret registered with [`RunConfig::redactor`], when the
     /// keys are used ([`crate::Ctx::signing_keys`]).
     pub signing_keys: crate::signature::SigningKeys,
+    /// What the run does with tests that need a person. Defaults to `Skip`, so
+    /// a run never blocks; the CLI, the harness and Python resolve it with
+    /// [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process).
+    pub interactive: crate::interactive::InteractivePolicy,
 }
 
 impl Default for RunConfig {
@@ -126,6 +130,7 @@ impl Default for RunConfig {
             auth: BTreeMap::new(),
             actors: BTreeMap::new(),
             signing_keys: BTreeMap::new(),
+            interactive: crate::interactive::InteractivePolicy::Skip,
         }
     }
 }

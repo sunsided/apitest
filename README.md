@@ -1020,6 +1020,17 @@ No nextest process knows that it is the last one, which is why the run teardown 
 
 The locks live in `$TMPDIR/apitest-<run id>/`. `tests/nextest_locks.rs` checks the guarantees across processes. With `APITEST_NEXTEST_LOCKS=0` (escape hatch) the same tests fail, which shows that they really test the locks. With in-process servers, each nextest process has its own server and port, so each checks its own live spec. Against a shared service, the cache makes it one check per run.
 
+### Interactive runs
+
+Some checks need a person: reading an inbox, clicking a magic link, approving something. Each run has one interactive policy, `ask`, `skip` or `fail` (`RunConfig::interactive`), which says what happens to such tests. The first match wins:
+
+1. `--interactive` (forces `ask`, and fails without a terminal), or `--skip-interactive` / `--non-interactive`; `interactive="ask"|"skip"|"fail"` in Python's `Suite.run`.
+2. `APITEST_INTERACTIVE=ask|skip|fail`.
+3. `interactive:` in `apitest.nova`.
+4. Detection: `ask` only if stdin and stderr are terminals, no CI variable is set (`CI` other than empty, `0` or `false`, `GITHUB_ACTIONS`, `GITLAB_CI`, `BUILDKITE`, `JENKINS_URL`, `TF_BUILD`) and `APITEST_AGENT` is not set to a true value; otherwise `skip`.
+
+Under nextest the policy is always `skip`. The `interactive` test option and the pauses that use the policy follow in [#85](https://github.com/sunsided/apitest/issues/85).
+
 ## CLI
 
 Install with `cargo install --path crates/apitest-cli` (binary: `apitest`), or use `cargo run -p apitest-cli --` as below.

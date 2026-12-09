@@ -219,3 +219,17 @@ def test_responses_verify_signatures_with_the_run_keys():
     assert outcomes["signed"]["status"] == "passed", outcomes
     assert "is invalid over:" in outcomes["forged"]["message"], outcomes
     assert "secret ***" in outcomes["masked"]["message"] and secret not in outcomes["masked"]["message"], outcomes
+
+
+def test_interactive_option_is_checked():
+    s = apitest.Suite("policy")
+
+    @s.test
+    def noop(cx):
+        pass
+
+    for mode in ("skip", "fail", None):
+        report = s.run("http://127.0.0.1:9", quiet=True, interactive=mode)
+        assert report["passed"], report
+    with pytest.raises(ValueError, match="maybe"):
+        s.run("http://127.0.0.1:9", quiet=True, interactive="maybe")

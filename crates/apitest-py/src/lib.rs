@@ -15,6 +15,7 @@ use pyo3::types::{PyBytes, PyDict, PyTraceback};
 
 use apitest::contract::{Compat, Contract};
 use apitest::http::Response;
+use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::report::junit_xml;
 use apitest::script::{SyncCtx, blocking_fn};
@@ -424,13 +425,16 @@ fn runtime() -> PyResult<tokio::runtime::Runtime> {
 }
 
 /// A run configuration for `base_url` with the `vars` dict and the
-/// `signing_keys` dict (keyid -> `{"alg", "key"}`) applied.
+/// `signing_keys` dict (keyid -> `{"alg", "key"}`) applied and the
+/// interactive policy resolved (`interactive` is `"ask"`, `"skip"`, `"fail"` or
+/// `None` for `APITEST_INTERACTIVE`, then detection).
 ///
 /// Non-string variable values are stored as their JSON text.
 fn base_config(
     py: Python<'_>,
     base_url: String,
     vars: Option<&Bound<'_, PyDict>>,
+    interactive: Option<&str>,
     signing_keys: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<RunConfig> {
     let mut cfg = RunConfig::new(base_url);
@@ -438,6 +442,13 @@ fn base_config(
         cfg.signing_keys = serde_json::from_value(to_json(py, keys.as_any())?)
             .map_err(|e| PyValueError::new_err(format!("signing_keys: {e}")))?;
     }
+
+    let flag = interactive
+        .map(str::parse::<InteractivePolicy>)
+        .transpose()
+        .map_err(|e| PyValueError::new_err(format!("interactive: {e}")))?;
+    cfg.interactive = InteractivePolicy::from_process(flag, None)
+        .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
 
     if let Some(v) = vars
         && let Value::Object(m) = to_json(py, v.as_any())?
@@ -601,7 +612,7 @@ impl PySuite {
     }
 
     /// Runs the suite and returns the report as a dict (`report["passed"]`).
-    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false, signing_keys=None))]
+    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false, interactive=None, signing_keys=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.run"
@@ -618,9 +629,10 @@ impl PySuite {
         max_parallel: Option<usize>,
         junit: Option<String>,
         quiet: bool,
+        interactive: Option<&str>,
         signing_keys: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = base_config(py, base_url, vars, signing_keys)?
+        let mut cfg = base_config(py, base_url, vars, interactive, signing_keys)?
             .quiet(quiet)
             .update_lock(update_lock);
         cfg.check_drift = check_drift;
@@ -653,7 +665,7 @@ impl PySuite {
 
     /// Runs one test as a load scenario.
     /// Either `duration` ("10s"), `iterations` (shared budget) or `stages` ([("10s", 20), ("5s", 0)]).
-    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, signing_keys=None))]
+    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.load"
@@ -670,9 +682,10 @@ impl PySuite {
         thresholds: Option<Vec<String>>,
         vars: Option<&Bound<'py, PyDict>>,
         validate_every: u64,
+        interactive: Option<&str>,
         signing_keys: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = base_config(py, base_url, vars, signing_keys)?.quiet(true);
+        let mut cfg = base_config(py, base_url, vars, interactive, signing_keys)?.quiet(true);
         cfg.validate_every = validate_every;
 
         let executor = load_executor(vus, duration, iterations, stages).map_err(|e| rt_err(&e))?;
