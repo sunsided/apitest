@@ -555,3 +555,45 @@ async fn missing_variables_fail_before_any_test_runs() {
     );
     assert!(matches!(report.tests[0].outcome, Outcome::Skipped { .. }));
 }
+
+/// `cx.totp` gives the RFC 6238 code in Rhai and JavaScript, reads enrollment
+/// URIs, and keeps the secret out of the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_compute_totp_codes_and_mask_the_secret() {
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let rhai = format!(
+        r#"let s = suite("r");
+        s.test("codes", |cx| {{
+            assert_eq(cx.totp("{SECRET}", #{{ digits: 8, time: 59 }}), "94287082", "code");
+            assert_eq(cx.totp("{SECRET}").len(), 6, "default length");
+            assert_eq(cx.totp_uri("otpauth://totp/a?secret={SECRET}").len(), 6, "uri");
+        }});
+        s.test("leak", |cx| {{ cx.totp("{SECRET}"); throw "secret was {SECRET}"; }});
+        s"#
+    );
+    let js = format!(
+        r#"const s = suite("j");
+        s.test("codes", (cx) => {{
+            assertEq(cx.totp("{SECRET}", {{ digits: 8, time: 59 }}), "94287082", "code");
+            assertEq(cx.totp("{SECRET}").length, 6, "default length");
+            assertEq(cx.totpUri("otpauth://totp/a?secret={SECRET}").length, 6, "uri");
+        }});
+        s.test("leak", (cx) => {{ cx.totp("{SECRET}"); throw new Error("secret was {SECRET}"); }});
+        s"#
+    );
+    let dir = std::path::Path::new(".");
+    let mut suites = rhai_suites(&rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(&js, dir, 1).unwrap());
+
+    for s in suites {
+        let report = run_suite(&s, &RunConfig::new("http://127.0.0.1:9").quiet(true)).await;
+        assert!(
+            matches!(report.tests[0].outcome, Outcome::Passed),
+            "{report:?}"
+        );
+        let Outcome::Failed { message, .. } = &report.tests[1].outcome else {
+            panic!("{}: expected a failure", s.name)
+        };
+        assert!(message.contains("secret was ***"), "{message}");
+    }
+}

@@ -98,6 +98,8 @@ function __cx(n) {
     trace: () => JSON.parse(n.trace()),
     bearer: (t) => n.bearer(String(t)),
     basic: (u, p) => n.basic(String(u), String(p)),
+    totp: (secret, opts) => n.totp(String(secret), JSON.stringify(opts ?? null)),
+    totpUri: (uri) => n.totpUri(String(uri)),
     auth: (a) => n.auth(JSON.stringify(a)),
     http: (m, p, o) => __resp(JSON.parse(n.http(m, p, JSON.stringify(o ?? {})))),
     call: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
@@ -357,6 +359,8 @@ fn install_scope_natives<'js>(
         Function::new(ctx.clone(), move |u: String, p: String| s.basic(&u, &p))?,
     )?;
 
+    install_totp_natives(ctx, n, sync)?;
+
     let s = sync.clone();
     n.set(
         "auth",
@@ -365,6 +369,36 @@ fn install_scope_natives<'js>(
             move |ctx: Ctx<'js>, a: String| -> rquickjs::Result<()> {
                 let v = parse_json(&ctx, &a)?;
                 s.auth(v).map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )
+}
+
+/// Installs `totp` (options as a JSON string) and `totpUri`.
+fn install_totp_natives<'js>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    sync: &SyncCtx,
+) -> rquickjs::Result<()> {
+    let s = sync.clone();
+    n.set(
+        "totp",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, secret: String, opts: String| -> rquickjs::Result<String> {
+                let opts = parse_json(&ctx, &opts)?;
+                s.totp(&secret, opts).map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )?;
+
+    let s = sync.clone();
+    n.set(
+        "totpUri",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, uri: String| -> rquickjs::Result<String> {
+                s.totp_uri(&uri).map_err(|e| throw(&ctx, &e))
             },
         )?,
     )

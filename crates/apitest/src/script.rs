@@ -158,6 +158,38 @@ impl SyncCtx {
         self.cx.bearer(token);
     }
 
+    /// The current TOTP code for the base32 `secret`; `opts` holds
+    /// [`crate::totp::Options`] (`null` for the defaults). The secret is
+    /// registered with the run's redactor. The code is not: it is short, and
+    /// worthless once used.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `opts` has an unknown or malformed option, and like
+    /// [`crate::totp::code`].
+    pub fn totp(&self, secret: &str, opts: Value) -> Result<String> {
+        self.cx.config().redactor.secret(secret);
+        let options = if opts.is_null() {
+            crate::totp::Options::default()
+        } else {
+            serde_json::from_value(opts)
+                .map_err(|e| anyhow::anyhow!("invalid TOTP options: {e}"))?
+        };
+        crate::totp::code(secret, &options)
+    }
+
+    /// The current TOTP code for an `otpauth://totp/…` enrollment URI, whose
+    /// secret is registered with the run's redactor.
+    ///
+    /// # Errors
+    ///
+    /// Like [`crate::totp::from_uri`] and [`crate::totp::code`].
+    pub fn totp_uri(&self, uri: &str) -> Result<String> {
+        let (secret, options) = crate::totp::from_uri(uri)?;
+        self.cx.config().redactor.secret(&secret);
+        crate::totp::code(&secret, &options)
+    }
+
     /// HTTP Basic credentials for the rest of the current scope.
     pub fn basic(&self, username: &str, password: &str) {
         self.cx.basic(username, password);

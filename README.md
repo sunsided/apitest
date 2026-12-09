@@ -383,6 +383,26 @@ actors:
       client_secret: "${REPORTING_SECRET}"
 ```
 
+### Second factor: TOTP codes
+
+For accounts that sign in with an authenticator, `cx.totp(secret)` gives the current code for the base32 secret the enrollment returned (RFC 6238: 6 digits, 30 s, SHA-1 unless told otherwise):
+
+```rhai
+let challenge = cx.http("POST", "/auth/login", #{ json: #{ email: email, password: pw } }).expect(200).body;
+let session = cx.http("POST", "/auth/mfa", #{ json: #{
+    challenge_id: challenge.id,
+    code: cx.totp(cx.env("STAFF_TOTP_SECRET")),
+} }).expect(200).body;
+```
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `totp::code(secret, &Options::default())?` | `cx.totp(secret)` | `cx.totp(secret)` | `cx.totp(secret)` |
+| `Options { digits: 8, ..Options::default() }` | `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256" })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8)` |
+| `totp::from_uri(uri)?` | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
+
+`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next.
+
 ### Variables, `.env` files and redaction
 
 `${NAME}` works in every auth field and actor header, and `env("NAME")` / `cx.env("NAME")` read the same variables. A name is looked up in this order, highest first:

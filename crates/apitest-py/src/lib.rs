@@ -248,6 +248,41 @@ impl PyCtx {
         self.sync.basic(username, password);
     }
 
+    /// The current TOTP code for the base32 `secret` (6 digits, 30 s, SHA-1
+    /// unless said otherwise; `time` is Unix seconds, default now). The secret
+    /// is registered with the run's redactor.
+    #[pyo3(signature = (secret, *, digits=None, period=None, algorithm=None, time=None))]
+    fn totp(
+        &self,
+        secret: &str,
+        digits: Option<u32>,
+        period: Option<u64>,
+        algorithm: Option<&str>,
+        time: Option<u64>,
+    ) -> PyResult<String> {
+        let mut opts = serde_json::Map::new();
+        let given = [
+            ("digits", digits.map(Value::from)),
+            ("period", period.map(Value::from)),
+            ("algorithm", algorithm.map(Value::from)),
+            ("time", time.map(Value::from)),
+        ];
+        for (key, value) in given {
+            if let Some(value) = value {
+                opts.insert(key.into(), value);
+            }
+        }
+
+        self.sync
+            .totp(secret, Value::Object(opts))
+            .map_err(|e| rt_err(&e))
+    }
+
+    /// The current TOTP code for an `otpauth://totp/...` enrollment URI.
+    fn totp_uri(&self, uri: &str) -> PyResult<String> {
+        self.sync.totp_uri(uri).map_err(|e| rt_err(&e))
+    }
+
     /// Any credentials for this scope, e.g. `{"type": "login", "service": "hub", "username": ..., "password": ...}`.
     fn auth(&self, py: Python<'_>, auth: &Bound<'_, PyAny>) -> PyResult<()> {
         self.sync.auth(to_json(py, auth)?).map_err(|e| rt_err(&e))
