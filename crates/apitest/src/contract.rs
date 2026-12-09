@@ -731,6 +731,12 @@ mod tests {
             "/api"
         );
         assert_eq!(prefix(json!([{ "url": "api" }])), "/api");
+        // Relative to where the spec is served: the variable is a path segment.
+        let version = json!({ "version": { "default": "v2" } });
+        assert_eq!(
+            prefix(json!([{ "url": "{version}/api", "variables": version }])),
+            "/v2/api"
+        );
         assert_eq!(prefix(json!([{ "url": "https://h.test" }])), "");
         assert_eq!(prefix(json!([{ "url": "/" }])), "");
         assert_eq!(prefix(json!([])), "");
