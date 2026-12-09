@@ -25,11 +25,14 @@ All script code is synchronous: a request blocks and returns the response. Every
 | With options | `s.contract(name, path, #{ live_spec: "/openapi.json", mode: "strict" })` | `s.contract(name, path, { liveSpec: "/openapi.json", mode: "strict" })` | `s.contract(name, path, live_spec="/openapi.json", mode="strict")` |
 | Live spec option | `live_spec` | `liveSpec` or `live_spec` | `live_spec` (keyword only) |
 | Mode option | `mode` | `mode` | `mode` (keyword only) |
+| Service option | `service` | `service` | `service` (keyword only) |
 | Relative `path` | Resolved against the directory of the suite file. | Resolved against the directory of the suite file. | Passed on unchanged, so it is relative to the working directory of the process. |
 
 - `name` is the contract name used in `cx.op` / `cx.call`.
 - `live_spec` is a URL, or a path relative to the base URL, of the spec the service serves now. It is compared with the pinned spec before the tests run.
 - `mode` is `"tolerant"` (default, additive changes are fine) or `"strict"` (any change to the used surface is breaking). Any other value is an error.
+- `service` names the service (`services:` in the configuration) the contract's calls go to. Without it they go to the service with the contract's name if there is one, and to the base URL otherwise.
+- When the pinned spec's first server URL has a path (`/api`), contract calls go to the base URL followed by that path, unless the base URL already ends with it.
 
 ### Fixtures
 
@@ -115,7 +118,7 @@ Every fixture, hook, test and cleanup receives `cx`.
 
 | Method | Rhai | JavaScript | Python |
 |---|---|---|---|
-| Default header for every request from this scope and its children | `cx.header(name, value)` | `cx.header(name, value)` (the value is converted to a string) | `cx.header(name, value)` |
+| Default header for every request from this scope and its children that goes to the base URL or a configured service; requests to other hosts do not carry it | `cx.header(name, value)` | `cx.header(name, value)` (the value is converted to a string) | `cx.header(name, value)` |
 | `Authorization: Bearer <token>` for the rest of this scope | `cx.bearer(token)` | `cx.bearer(token)` | `cx.bearer(token)` |
 | HTTP Basic credentials for the rest of this scope | `cx.basic(username, password)` | `cx.basic(username, password)` | `cx.basic(username, password)` |
 | Any credentials for the rest of this scope | `cx.auth(#{ type: "login", .. })` | `cx.auth({ type: "login", .. })` | `cx.auth({"type": "login", ..})` |
@@ -151,12 +154,15 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 | Run a callback when the current scope ends, last registered first, even if the test failed | `cx.defer(\|cx\| { .. })` | `cx.defer((cx) => { .. })` | `cx.defer(lambda cx: ..)` |
 | Add a line to the log of the current test | `cx.log(value)` (any value, printed as text) | `cx.log(...values)` (strings as they are, other values as JSON, joined with spaces) | `cx.log(msg)` (a string) |
 | Trace context of the current test | `cx.trace()` | `cx.trace()` | `cx.trace()` |
-| Index of the virtual user, 0 in functional runs | `cx.vu()`, `-1` if there is none | `cx.vu()`, `-1` if there is none | `cx.vu()`, `None` if there is none |
+| Index of the virtual user, 0 in functional runs | `cx.vu()`, `-1` outside a virtual user (suite fixtures and suite hooks) | `cx.vu()`, `-1` outside a virtual user | `cx.vu()`, `None` outside a virtual user |
+| Wait, in milliseconds | `cx.sleep(ms)` or `sleep(ms)` | `cx.sleep(ms)` or `sleep(ms)` | not available (use `time.sleep(seconds)`) |
+| Current TOTP code (RFC 6238) for a base32 secret | `cx.totp(secret)` or `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256", time: 59 })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8, period=None, algorithm=None, time=None)` |
+| TOTP code from an `otpauth://totp/..` URI | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
 | Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
 
 `cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.
 
-Secrets are masked in `cx.log` output.
+Secrets are masked in `cx.log` output. The secret passed to `cx.totp` is registered as a secret too; the code itself is not masked.
 
 ## Request options
 
@@ -215,10 +221,12 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Check a condition with a message | `assert(cond, "message")` | `assert(cond, "message")` | `assert cond, "message"` |
 | Check equality | `assert_eq(a, b)` | `assertEq(a, b)` | `assert a == b` |
 | Check equality with a message | `assert_eq(a, b, "ids differ")` | `assertEq(a, b, "ids differ")` | `assert a == b, "ids differ"` |
+| Retry a block until it passes, return its value | `eventually(\|\| { .. })` or `eventually(#{ timeout_ms: 30000, interval_ms: 500 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000, intervalMs: 500 })` | `apitest.eventually(fn, timeout=10.0, interval=None)` (seconds) |
 | Fail the test | `fail("message")` | `throw new Error("message")` | `raise AssertionError("message")` |
 | Check a status | `r.expect(status)` | `r.expect(status)` | `r.expect(status)` |
 
-- Rhai `assert_eq` compares both sides as JSON values. JavaScript `assertEq` compares the `JSON.stringify` text of both sides, so the key order of objects matters there.
+- Rhai `assert_eq` compares both sides as JSON values. JavaScript `assertEq` compares the `JSON.stringify` text of both sides, so the key order of objects matters there ([issue 80](https://github.com/sunsided/apitest/issues/80)).
+- `eventually` retries while the block fails (throws, or a failing assertion or `expect`). The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, unless a fixed interval is given. When the time is up, the last error is reported with the number of attempts.
 - Rhai `assert` takes a boolean. JavaScript `assert` takes any value and checks that it is truthy.
 - `assert`, `assert_eq`, `assertEq` and `fail` are global functions provided by the frontend. Python uses its own `assert` statement.
 
@@ -252,14 +260,13 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 
 These helpers exist in the Rust API but not in the script frontends:
 
-- `eventually!`, which retries a block until it passes or a timeout ends. Tracked in [issue 15](https://github.com/sunsided/apitest/issues/15).
 - Actors (`Actor`) with their own service, headers and credentials. Scripts can use the `as` and `service` request options instead.
 - `step`, which names, times and reports a part of a test.
 - `rollback` and `undo`, which register the request that reverts a call. Scripts use `cx.defer`.
 - Partial JSON matching: `expect_json`, `json_includes` and `assert_json!`.
 - Typed body access by JSON pointer: `Response::get`, `Response::pointer` and `Response::json`.
 - `Response::header`, the header lookup that ignores case.
-- The raw body bytes (`Response::bytes`).
+- The raw body bytes (`Response::bytes`), and with them `Response::verify_digest` and the hashes and HMACs of `apitest::digest`.
 - `links` and `link_containing`, which find `http(s)` links in a text, and `visit`, which fetches an absolute URL and follows redirects.
 
 Helpers that exist in some script frontends only:
@@ -277,6 +284,12 @@ Helpers that exist in some script frontends only:
 - Builder methods return nothing, so they cannot be chained.
 - A closure passed to `cx.defer` receives its own `cx` argument: `cx.defer(|cx| { .. })`.
 - A missing value reads as `()`, for example from `cx.get` or `re_capture`.
+- `import "lib/auth" as auth;` resolves the path against the directory of the suite file. An import at the top of the file (one per line, with `as`) is also visible inside test and fixture closures.
+- Load errors name the place in the file: `suites/billing.rhai:12:5: ..`.
+
+## JavaScript notes
+
+- A failing test's stack trace names the suite file and its lines; frames inside apitest are left out. Source given to `load_str` is named `inline.js`.
 
 ## Troubleshooting
 
