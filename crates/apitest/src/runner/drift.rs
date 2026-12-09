@@ -214,7 +214,7 @@ fn target_source(c: &Contract, target: &str, cfg: &RunConfig) -> Result<Option<S
 
     Ok(match &c.live_spec {
         None => None,
-        Some(LiveSpec::Url(u)) => Some(SpecSource::Url(live_url(u, cfg.contract_url(c)?))),
+        Some(LiveSpec::Url(u)) => Some(SpecSource::Url(live_url(u, cfg.contract_url(c)?)?)),
         Some(LiveSpec::Document(d)) => Some(SpecSource::Document(d.clone())),
     })
 }
@@ -379,13 +379,21 @@ fn is_yaml_url(url: &str) -> bool {
         .is_some_and(|(_, ext)| ext == "yaml" || ext == "yml")
 }
 
-/// Absolute URL of a live spec: `u` itself if absolute, else `u` appended to `base`.
-fn live_url(u: &str, base: &str) -> String {
-    if u.starts_with("http://") || u.starts_with("https://") {
-        u.to_string()
-    } else {
-        format!("{}{}", base.trim_end_matches('/'), u)
+/// Absolute URL of a live spec: `u` resolved against `base` as an RFC 3986
+/// reference. `/x` is relative to the origin of `base`, `x` to its path (which
+/// counts as a directory, with or without a trailing slash), and an absolute
+/// URL stands for itself.
+fn live_url(u: &str, base: &str) -> Result<String> {
+    let mut dir = reqwest::Url::parse(base)
+        .with_context(|| format!("base URL '{base}' of live spec '{u}'"))?;
+    if !dir.path().ends_with('/') {
+        dir.set_path(&format!("{}/", dir.path()));
     }
+
+    let url = dir
+        .join(u)
+        .with_context(|| format!("live spec '{u}' relative to '{base}'"))?;
+    Ok(url.into())
 }
 
 /// Everything that influences a drift result: contract, pin, mode, target,
@@ -455,6 +463,38 @@ pub(crate) fn drift_failure(reports: &[DriftReport]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_spec_resolves_like_a_link() {
+        let at = |u: &str, base: &str| live_url(u, base).unwrap();
+        let base = "http://h.test:8081/api";
+
+        assert_eq!(
+            at("/docs/openapi.json", base),
+            "http://h.test:8081/docs/openapi.json"
+        );
+        assert_eq!(
+            at("openapi.json", base),
+            "http://h.test:8081/api/openapi.json"
+        );
+        assert_eq!(
+            at("openapi.json", "http://h.test/api/"),
+            "http://h.test/api/openapi.json"
+        );
+        assert_eq!(
+            at("../openapi.json?v=1", base),
+            "http://h.test:8081/openapi.json?v=1"
+        );
+        assert_eq!(
+            at("/openapi.json", "http://h.test"),
+            "http://h.test/openapi.json"
+        );
+        assert_eq!(
+            at("https://other.test/o.json", base),
+            "https://other.test/o.json"
+        );
+        assert!(live_url("/o.json", "not a url").is_err());
+    }
 
     #[test]
     fn selection_expands_all_and_rejects_unknown_and_reserved_names() {

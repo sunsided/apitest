@@ -473,7 +473,9 @@ impl Contract {
     }
 
     /// Where to fetch the service's current spec from before the suite runs
-    /// (absolute URL or a path relative to the base URL).
+    /// (an absolute URL, or a reference resolved against the service's base URL
+    /// like a link: `/openapi.json` is relative to its origin, `openapi.json`
+    /// to its path).
     #[must_use]
     pub fn live_spec(mut self, url: impl Into<String>) -> Self {
         self.live_spec = Some(LiveSpec::Url(url.into()));
