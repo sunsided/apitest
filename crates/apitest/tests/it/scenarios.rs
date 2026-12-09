@@ -1029,3 +1029,57 @@ async fn redirects_to_another_host_carry_no_credentials() {
         .await
         .assert_passed();
 }
+
+/// `eventually` retries a failing block in Rhai and JavaScript, returns its
+/// value, and reports the last error once the time is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_retry_with_eventually() {
+    let rhai = r#"
+        let s = suite("r");
+        s.test("retries", |cx| {
+            let n = 0;
+            let v = eventually(#{ interval_ms: 1 }, || { n += 1; if n < 3 { throw "not yet"; } n });
+            assert_eq(v, 3, "value");
+            cx.sleep(1);
+            sleep(1);
+        });
+        s.test("gives up", |cx| {
+            eventually(#{ timeout_ms: 30, interval_ms: 5 }, || { throw "flag still off"; });
+        });
+        s
+    "#;
+    let js = r#"
+        const s = suite("j");
+        s.test("retries", (cx) => {
+            let n = 0;
+            const v = eventually(() => { n += 1; if (n < 3) throw new Error("not yet"); return n; }, { intervalMs: 1 });
+            assertEq(v, 3, "value");
+            cx.sleep(1);
+            sleep(1);
+        });
+        s.test("gives up", (cx) => {
+            eventually(() => { throw new Error("flag still off"); }, { timeoutMs: 30, intervalMs: 5 });
+        });
+        s
+    "#;
+    let dir = std::path::Path::new(".");
+    let mut suites = apitest::script::rhai::load_str(rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(js, dir, 1).unwrap());
+    let c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+
+    for s in suites {
+        let report = run_suite(&s, &c).await;
+        assert!(
+            matches!(report.tests[0].outcome, Outcome::Passed),
+            "{report:?}"
+        );
+        let Outcome::Failed { message, .. } = &report.tests[1].outcome else {
+            panic!(
+                "{}: expected a failure, got {:?}",
+                s.name, report.tests[1].outcome
+            )
+        };
+        assert!(message.contains("still failing after"), "{message}");
+        assert!(message.contains("flag still off"), "{message}");
+    }
+}
