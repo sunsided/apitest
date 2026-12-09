@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::auth::Auth;
 use crate::context::{Ctx, Scope};
-use crate::contract::{Contract, OpUsage};
+use crate::contract::{Contract, OpUsage, call_base};
 use crate::trace::SpanContext;
 
 /// Request options. This is the shape every frontend passes in
@@ -277,7 +277,7 @@ impl Target {
                 Ok(Endpoint {
                     method: o.method.clone(),
                     path: o.path.clone(),
-                    base: cx.config().contract_url(&c)?.to_string(),
+                    base: call_base(cx.config().contract_url(&c)?, &c.pinned.server_path),
                     op: Some((c.clone(), op)),
                 })
             }
