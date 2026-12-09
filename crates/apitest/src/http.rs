@@ -1095,6 +1095,15 @@ mod tests {
     use super::{decode_text, render_url, without_query};
 
     #[test]
+    fn tls_offers_the_hybrid_post_quantum_key_exchange_first() {
+        // reqwest uses this provider's default groups; the order decides which
+        // key share the ClientHello carries.
+        let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(groups[1].name(), rustls::NamedGroup::X25519);
+    }
+
+    #[test]
     fn path_values_stay_in_their_segment() {
         let params = |v: &str| Map::from_iter([("id".to_string(), Value::String(v.into()))]);
         let path = |v: &str| {

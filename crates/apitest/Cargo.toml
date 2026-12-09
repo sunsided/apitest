@@ -43,6 +43,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 reqwest = { version = "0.13", features = ["json", "form", "query"] }
+# Only for its feature: reqwest builds rustls without default features, which
+# would leave the hybrid post-quantum key exchange offered last.
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 bytes = "1"
 md-5 = "0.11"
 encoding_rs = "0.8"
