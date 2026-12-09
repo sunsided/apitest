@@ -383,6 +383,16 @@ actors:
       client_secret: "${REPORTING_SECRET}"
 ```
 
+### Response digests
+
+Rust suites can check the digest a service sends with its response. `resp.verify_digest()?` recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
+
+```text
+Content-Digest sha-512 mismatch: expected 37SFv8q3…, got WZDPaVn/…
+```
+
+For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. The script frontends do not have these yet.
+
 ### Variables, `.env` files and redaction
 
 `${NAME}` works in every auth field and actor header, and `env("NAME")` / `cx.env("NAME")` read the same variables. A name is looked up in this order, highest first:
