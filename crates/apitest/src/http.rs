@@ -89,6 +89,29 @@ impl SentRequest {
     }
 }
 
+/// Whether the run can pause, so a pause may want to show the last response:
+/// functional runs that ask a person.
+fn remembers_responses(cx: &Ctx) -> bool {
+    #[cfg(feature = "load")]
+    if cx.metrics().is_some() {
+        return false;
+    }
+
+    cx.config().interactive == crate::interactive::InteractivePolicy::Ask
+}
+
+/// `response` for the "last response" key of a pause: status line, then
+/// the body, cut after about 2000 characters.
+fn last_response(response: &Response) -> String {
+    let mut body: String = response.text.chars().take(2000).collect();
+    if body.len() < response.text.len() {
+        body.push('…');
+    }
+    let sent = &response.request;
+    let (method, url) = (&sent.method, without_query(&sent.url));
+    format!("   {method} {url} → {}\n{body}", response.status)
+}
+
 /// A fully received response.
 #[derive(Debug, Clone, Serialize)]
 pub struct Response {
@@ -575,6 +598,9 @@ impl<'a> Request<'a> {
         let endpoint = target.resolve(&cx, opts.service.as_deref())?;
         let auth = effective_auth(&cx, auth, &opts, &endpoint);
         let mut resp = send_authenticated(&cx, &endpoint, opts, auth.as_ref()).await?;
+        if remembers_responses(&cx) {
+            cx.pause_state().set_last_response(last_response(&resp));
+        }
 
         if let Some(status) = expect {
             resp = resp.expect(status)?;

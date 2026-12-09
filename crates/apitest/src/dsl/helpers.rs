@@ -109,6 +109,7 @@ where
             .as_ref()
             .and_then(|cx| crate::events::step_started(cx, &name));
         let started = Instant::now();
+        let work = crate::prompt::in_step(name.clone(), work);
         let result = match ids {
             Some((id, _)) => crate::events::in_step(id, work).await,
             None => work.await,
@@ -126,6 +127,7 @@ where
                 error,
                 id: ids.map(|(id, _)| id),
                 parent: ids.and_then(|(_, parent)| parent),
+                verdict: None,
             });
         }
 

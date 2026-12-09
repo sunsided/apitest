@@ -1031,7 +1031,15 @@ Some checks need a person: reading an inbox, clicking a magic link, approving so
 
 Under nextest the policy is always `skip`.
 
-A test that needs a person is marked interactive: `#[apitest::test(interactive)]` or `TestOpts::interactive()` in Rust, `interactive: true` in Rhai and JavaScript, `@s.test(interactive=True)` in Python, and `@interactive` (or `@manual`) in Gherkin. Under `skip` such a test is reported as skipped with the reason `interactive (non-interactive run)`, in the console, JSON and JUnit; under `fail` it fails; under `ask` it runs. A suite whose selected tests are all held back runs no fixtures and no setup. Interactive tests are serial, so `parallel` together with `interactive` is an error, and `apitest load` refuses an interactive scenario. Pausing inside a test (`cx.pause`, `cx.confirm`, `cx.ask`) follows in [#85](https://github.com/sunsided/apitest/issues/85).
+A test that needs a person is marked interactive: `#[apitest::test(interactive)]` or `TestOpts::interactive()` in Rust, `interactive: true` in Rhai and JavaScript, `@s.test(interactive=True)` in Python, and `@interactive` (or `@manual`) in Gherkin. Under `skip` such a test is reported as skipped with the reason `interactive (non-interactive run)`, in the console, JSON and JUnit; under `fail` it fails; under `ask` it runs. A suite whose selected tests are all held back runs no fixtures and no setup. Interactive tests are serial, so `parallel` together with `interactive` is an error, and `apitest load` refuses an interactive scenario. Inside an interactive test, `cx.pause("check the inbox")` waits for a person and `cx.confirm("invoice ok?")` asks a yes/no question:
+
+```text
+⏸  billing::refund_flow · step 'finalize'
+   Check the inbox for the refund mail.
+   [Enter] continue  [f] fail…  [s] skip  [r] re-ask  [l] last response  [a] abort run
+```
+
+The prompt goes to stderr, also with `--quiet`, and is redacted. Only one prompt is shown at a time. `f` (or `n` for a confirm) fails the test with an optional note, `s` ends it as skipped, `l` shows the last response the test received, and `a` fails the test for now (aborting the run needs [#127](https://github.com/sunsided/apitest/issues/127)). Cleanups run in every case. Time spent paused extends the test's timeout, and is reported as `paused_ms` next to `duration_ms`. Each pause is a step `pause: <message>` with its verdict. A pause can have its own `timeout_ms`, after which the test fails. In a run that does not ask, a pause fails with "mark the test interactive". A UI can replace the terminal prompt through `RunConfig::prompter`. `cx.ask` follows in [#85](https://github.com/sunsided/apitest/issues/85).
 
 ## CLI
 

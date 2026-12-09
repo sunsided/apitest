@@ -35,6 +35,7 @@ use tokio::sync::oneshot;
 use super::{SyncCtx, apply_test_opts, resolve_relative};
 use crate::context::Scope;
 use crate::contract::{Compat, Contract};
+use crate::prompt::PromptKind;
 use crate::suite::{BoxFut, CtxFn, HookKind, Suite, TestOpts};
 
 /// JS evaluated in every runtime before the user script.
@@ -108,6 +109,8 @@ function __cx(n) {
     basic: (u, p) => n.basic(String(u), String(p)),
     totp: (secret, opts) => n.totp(String(secret), JSON.stringify(opts ?? null)),
     totpUri: (uri) => n.totpUri(String(uri)),
+    pause: (m, o) => n.prompt("pause", String(m), JSON.stringify(o ?? {})),
+    confirm: (m, o) => n.prompt("confirm", String(m), JSON.stringify(o ?? {})),
     auth: (a) => n.auth(JSON.stringify(a)),
     http: (m, p, o) => __resp(n.http(m, p, JSON.stringify(o ?? {}))),
     call: (c, op, o) => __resp(n.call(c, op, JSON.stringify(o ?? {}))),
@@ -438,6 +441,23 @@ fn install_scope_natives<'js>(
     )?;
 
     install_totp_natives(ctx, n, sync)?;
+
+    let s = sync.clone();
+    n.set(
+        "prompt",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, kind: String, m: String, o: String| -> rquickjs::Result<()> {
+                let kind = if kind == "confirm" {
+                    PromptKind::Confirm
+                } else {
+                    PromptKind::Pause
+                };
+                let opts = parse_json(&ctx, &o)?;
+                s.prompt(kind, &m, &opts).map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )?;
 
     let s = sync.clone();
     n.set(

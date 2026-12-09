@@ -1,0 +1,247 @@
+//! `cx.pause` and `cx.confirm` driven by a scripted prompter: each verdict,
+//! paused time and the deadline it extends, timeouts, redaction and the
+//! script frontends.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use apitest::interactive::InteractivePolicy;
+use apitest::prompt::{Prompt, Prompter, Verdict};
+use apitest::suite::{BoxFut, Suite, TestOpts};
+use apitest::{Outcome, RunConfig, SuiteReport, TestReport, run_suite};
+
+/// Answers with scripted verdicts after `delay`; remembers every prompt.
+#[derive(Debug, Default)]
+struct Scripted {
+    /// Verdicts still to give, in order.
+    answers: Mutex<VecDeque<Verdict>>,
+    /// How long the "person" takes.
+    delay: Duration,
+    /// The prompts shown so far.
+    seen: Arc<Mutex<Vec<Prompt>>>,
+}
+
+impl Prompter for Scripted {
+    fn ask(&self, prompt: Prompt) -> BoxFut<Verdict> {
+        self.seen.lock().unwrap().push(prompt);
+        let answer = self.answers.lock().unwrap().pop_front();
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(answer.unwrap_or(Verdict::Continue))
+        })
+    }
+}
+
+/// A run that asks `answers` after `delay` each; returns the config and
+/// the prompts it will see.
+fn cfg(answers: Vec<Verdict>, delay: Duration) -> (RunConfig, Arc<Mutex<Vec<Prompt>>>) {
+    let seen = Arc::default();
+    let prompter = Scripted {
+        answers: Mutex::new(answers.into()),
+        delay,
+        seen: Arc::clone(&seen),
+    };
+    let cfg = RunConfig {
+        interactive: InteractivePolicy::Ask,
+        check_drift: false,
+        quiet: true,
+        ..RunConfig::new("http://127.0.0.1:9")
+    }
+    .prompter(prompter);
+    (cfg, seen)
+}
+
+/// A suite whose interactive test pauses with `message`, with a cleanup
+/// counted in `cleaned`.
+fn pausing(message: &'static str, cleaned: &Arc<AtomicUsize>, opts: TestOpts) -> Suite {
+    let cleaned = cleaned.clone();
+    Suite::new("people").test_with("check", opts, move |cx| {
+        let cleaned = cleaned.clone();
+        async move {
+            cx.defer("count", move |_| async move {
+                cleaned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            apitest::dsl::step("finalize", cx.pause(message)).await
+        }
+    })
+}
+
+/// The only test of `report`.
+fn only(report: &SuiteReport) -> &TestReport {
+    assert_eq!(report.tests.len(), 1, "{report:?}");
+    &report.tests[0]
+}
+
+#[tokio::test]
+async fn continue_passes_and_records_the_pause() {
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let (cfg, seen) = cfg(vec![Verdict::Continue], Duration::from_millis(50));
+    let suite = pausing("check the inbox", &cleaned, TestOpts::interactive());
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed);
+    assert!(t.paused_ms >= 50.0, "{}", t.paused_ms);
+    let pause = t
+        .steps
+        .iter()
+        .find(|s| s.name == "pause: check the inbox")
+        .unwrap();
+    assert_eq!(pause.verdict.as_deref(), Some("continue"));
+
+    let prompt = &seen.lock().unwrap()[0];
+    assert_eq!(prompt.step.as_deref(), Some("finalize"));
+    assert_eq!(prompt.test, "people::check");
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fail_skip_and_abort_end_the_test_and_cleanups_run() {
+    let cases = [
+        (
+            Verdict::Fail(Some("no mail".into())),
+            "failed at a pause: no mail",
+        ),
+        (Verdict::Abort, "#127"),
+        (Verdict::Skip, "skipped at a pause"),
+    ];
+    for (verdict, expected) in cases {
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let (cfg, _) = cfg(vec![verdict.clone()], Duration::ZERO);
+        let report = run_suite(&pausing("look", &cleaned, TestOpts::interactive()), &cfg).await;
+        let outcome = format!("{:?}", only(&report).outcome);
+        assert!(outcome.contains(expected), "{verdict:?}: {outcome}");
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1, "{verdict:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_caught_skip_still_skips() {
+    let (cfg, _) = cfg(vec![Verdict::Skip], Duration::ZERO);
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        let _ = cx.pause("look").await;
+        Ok(())
+    });
+    let report = run_suite(&suite, &cfg).await;
+    assert!(matches!(only(&report).outcome, Outcome::Skipped { .. }));
+    assert!(report.passed());
+}
+
+#[tokio::test]
+async fn confirm_no_fails_with_the_note() {
+    let (cfg, _) = cfg(
+        vec![Verdict::Fail(Some("total wrong".into()))],
+        Duration::ZERO,
+    );
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        cx.confirm("invoice ok?").await
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let Outcome::Failed { message, .. } = &only(&report).outcome else {
+        panic!("{report:?}");
+    };
+    assert!(message.contains("answered no: total wrong"), "{message}");
+}
+
+#[tokio::test]
+async fn paused_time_extends_the_deadline() {
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let (cfg, _) = cfg(vec![Verdict::Continue], Duration::from_millis(400));
+    let opts = TestOpts::interactive().timeout(Duration::from_millis(200));
+    let report = run_suite(&pausing("slow person", &cleaned, opts), &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    assert!(t.paused_ms >= 400.0, "{}", t.paused_ms);
+}
+
+#[tokio::test]
+async fn a_pause_timeout_fails_the_test() {
+    let (cfg, _) = cfg(vec![], Duration::from_secs(30));
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        let kind = apitest::prompt::PromptKind::Pause;
+        cx.prompt(kind, "anyone?".into(), Some(Duration::from_millis(100)))
+            .await
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    assert!(format!("{:?}", t.outcome).contains("no answer"), "{t:?}");
+    assert_eq!(t.steps[0].verdict.as_deref(), Some("timeout"));
+}
+
+#[tokio::test]
+async fn prompts_are_redacted() {
+    let (cfg, seen) = cfg(vec![Verdict::Continue], Duration::ZERO);
+    cfg.redactor.secret("hunter2-token");
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        cx.pause("type hunter2-token into the form").await
+    });
+    let report = run_suite(&suite, &cfg).await;
+    assert_eq!(only(&report).outcome, Outcome::Passed);
+    let shown = &seen.lock().unwrap()[0].message;
+    assert_eq!(shown, "type *** into the form");
+    assert!(!format!("{report:?}").contains("hunter2-token"));
+}
+
+#[tokio::test]
+async fn an_undeclared_pause_fails_in_a_run_that_does_not_ask() {
+    let (mut cfg, seen) = cfg(vec![], Duration::ZERO);
+    cfg.interactive = InteractivePolicy::Skip;
+    let suite = Suite::new("people").test("check", |cx| async move { cx.pause("look").await });
+    let report = run_suite(&suite, &cfg).await;
+    let outcome = format!("{:?}", only(&report).outcome);
+    assert!(outcome.contains("mark the test interactive"), "{outcome}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scripts_pause_and_confirm() {
+    let (cfg, seen) = cfg(vec![Verdict::Continue, Verdict::Fail(None)], Duration::ZERO);
+    let src = r#"
+        let s = suite("people");
+        s.test("check", #{ interactive: true }, |cx| {
+            cx.pause("look at the screen", #{ timeout_ms: 5000 });
+            cx.confirm("all fine?");
+        });
+        s
+    "#;
+    let suites = apitest::script::rhai::load_str(src, Path::new(".")).unwrap();
+    let report = run_suite(&suites[0], &cfg).await;
+    let outcome = format!("{:?}", only(&report).outcome);
+    assert!(outcome.contains("answered no"), "{outcome}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let (cfg, _) = cfg_with(vec![Verdict::Continue]);
+    let js = r#"
+        const s = suite("people");
+        s.test("check", { interactive: true }, (cx) => cx.pause("look", { timeoutMs: 5000 }));
+    "#;
+    let suites = apitest::script::js::load_str(js, Path::new("."), 1).unwrap();
+    let report = run_suite(&suites[0], &cfg).await;
+    assert_eq!(only(&report).outcome, Outcome::Passed);
+}
+
+/// [`cfg`] without a delay.
+fn cfg_with(answers: Vec<Verdict>) -> (RunConfig, Arc<Mutex<Vec<Prompt>>>) {
+    cfg(answers, Duration::ZERO)
+}
+
+#[tokio::test]
+async fn paused_time_extends_a_script_deadline() {
+    let (cfg, _) = cfg(vec![Verdict::Continue], Duration::from_millis(400));
+    let src = r#"
+        let s = suite("people");
+        s.test("check", #{ interactive: true, timeout_ms: 200 }, |cx| {
+            cx.pause("slow person");
+        });
+        s
+    "#;
+    let suites = apitest::script::rhai::load_str(src, Path::new(".")).unwrap();
+    let report = run_suite(&suites[0], &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    assert!(t.paused_ms >= 400.0, "{}", t.paused_ms);
+}

@@ -113,6 +113,9 @@ pub struct RunConfig {
     /// Receives run events as they happen (see [`crate::events`]). `None`
     /// (the default) costs nothing.
     pub events: Option<crate::events::EventSink>,
+    /// Asks a person at `cx.pause` and `cx.confirm` (default: the plain
+    /// terminal, [`crate::prompt::TerminalPrompter`]). A UI plugs in its own.
+    pub prompter: Arc<dyn crate::prompt::Prompter>,
 }
 
 impl Default for RunConfig {
@@ -144,6 +147,7 @@ impl Default for RunConfig {
             signing_keys: BTreeMap::new(),
             interactive: crate::interactive::InteractivePolicy::Skip,
             events: None,
+            prompter: Arc::new(crate::prompt::TerminalPrompter),
         }
     }
 }
@@ -155,6 +159,13 @@ pub fn default_user_agent() -> String {
 }
 
 impl RunConfig {
+    /// Asks a person through `prompter` instead of the terminal.
+    #[must_use]
+    pub fn prompter(mut self, prompter: impl crate::prompt::Prompter + 'static) -> Self {
+        self.prompter = Arc::new(prompter);
+        self
+    }
+
     /// Overrides the default `User-Agent` for the whole run.
     #[must_use]
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
@@ -486,8 +497,9 @@ pub(crate) async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<St
     errors
 }
 
-/// Executes one test inside a fresh test scope. Returns the body result, cleanup
-/// errors and the recorded steps.
+/// Executes one test inside a fresh test scope. Returns the body result
+/// (replaced by how a person ended the test at a pause, if they did), cleanup
+/// errors, the recorded steps and the time paused in milliseconds.
 ///
 /// The test's own teardown runs only if its fixtures succeeded and its setup was
 /// attempted (or it has none); `after_each` hooks run whenever fixtures succeeded.
@@ -495,7 +507,12 @@ pub(crate) async fn run_test(
     suite: &Suite,
     parent: &Ctx,
     test: &TestCase,
-) -> (Result<()>, Vec<String>, Vec<StepReport>) {
+) -> (
+    std::result::Result<(), Outcome>,
+    Vec<String>,
+    Vec<StepReport>,
+    f64,
+) {
     let cx = parent.child_test(test.name.clone(), suite.test_id(test));
     let cfg = cx.config().clone();
 
@@ -536,7 +553,12 @@ pub(crate) async fn run_test(
         cx.commit_usage();
     }
 
-    (result, teardown_errors, cx.take_steps())
+    let paused_ms = cx.pause_state().paused().as_secs_f64() * 1000.0;
+    let result = match (cx.pause_state().ended(), result) {
+        (Some(outcome), _) => Err(outcome),
+        (None, r) => r.map_err(|e| Outcome::failed(&e)),
+    };
+    (result, teardown_errors, cx.take_steps(), paused_ms)
 }
 
 /// Runs the test's own teardown (if `run_teardown`), then the `after_each` hooks.
@@ -572,17 +594,15 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
         id: suite.test_id(test),
     });
     let started = Instant::now();
-    let (result, teardown_errors, steps) = run_test(&suite, &vu, test).await;
+    let (result, teardown_errors, steps, paused_ms) = run_test(&suite, &vu, test).await;
 
     let report = TestReport {
         name: test.name.clone(),
         id: suite.test_id(test),
         steps,
-        outcome: match result {
-            Ok(()) => Outcome::Passed,
-            Err(e) => Outcome::failed(&e),
-        },
+        outcome: result.err().unwrap_or(Outcome::Passed),
         duration_ms: elapsed_ms(started),
+        paused_ms,
         teardown_errors,
     };
     cfg.emit(|| Event::TestFinished {
@@ -884,6 +904,7 @@ fn test_report(suite: &Suite, i: usize, outcome: Outcome) -> TestReport {
         steps: vec![],
         outcome,
         duration_ms: 0.0,
+        paused_ms: 0.0,
         teardown_errors: vec![],
     }
 }

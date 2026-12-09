@@ -272,6 +272,52 @@ impl SyncCtx {
         self.rt.block_on(f)
     }
 
+    /// `cx.pause` / `cx.confirm` of the scripts ([`Ctx::prompt`]), with
+    /// options `{ timeout_ms }` (`timeoutMs` is an alias). The prompt runs on
+    /// the runtime; this thread only waits for it and gives up as soon as the
+    /// callback is stopped, so it never reads stdin itself.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Ctx::prompt`], on an unknown option or a `timeout_ms`
+    /// that is not a non-negative integer, and when the callback is stopped.
+    pub fn prompt(
+        &self,
+        kind: crate::prompt::PromptKind,
+        message: &str,
+        opts: &Value,
+    ) -> Result<()> {
+        let mut timeout = None;
+        for (key, value) in opts.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "timeout_ms" | "timeoutMs" => {
+                    let ms = value.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("`timeout_ms` must be a positive integer")
+                    })?;
+                    timeout = Some(Duration::from_millis(ms));
+                }
+                other => bail!("{kind}: unknown option '{other}' (timeout_ms)"),
+            }
+        }
+
+        let (cx, message) = (self.cx.clone(), message.to_string());
+        let task = self
+            .rt
+            .spawn(async move { cx.prompt(kind, message, timeout).await });
+        loop {
+            if cancelled() {
+                task.abort();
+            }
+
+            ensure_running()?;
+            if task.is_finished() {
+                return self.rt.block_on(task)?;
+            }
+
+            std::thread::sleep(SLEEP_SLICE);
+        }
+    }
+
     /// Looks `key` up through the scope chain; a missing key reads as JSON `null`.
     #[must_use]
     pub fn get(&self, key: &str) -> Value {

@@ -109,6 +109,8 @@ pub(crate) struct Frame {
     /// the suite they belong to succeeded (see [`Ctx::record_usage`]); only
     /// filled on test and suite frames.
     usage: Mutex<Vec<(Arc<Contract>, OpUsage)>>,
+    /// Time paused in this scope, how a person ended it, and its last response.
+    pause: crate::prompt::PauseState,
     /// Load-test metrics sink, inherited by child frames.
     #[cfg(feature = "load")]
     metrics: Option<Arc<crate::load::Metrics>>,
@@ -158,6 +160,7 @@ impl Ctx {
                 trace: Mutex::default(),
                 auth: Mutex::default(),
                 usage: Mutex::default(),
+                pause: crate::prompt::PauseState::default(),
                 #[cfg(feature = "load")]
                 metrics: None,
             }),
@@ -211,6 +214,7 @@ impl Ctx {
                 trace: Mutex::default(),
                 auth: Mutex::default(),
                 usage: Mutex::default(),
+                pause: crate::prompt::PauseState::default(),
                 #[cfg(feature = "load")]
                 metrics: self.frame.metrics.clone(),
             }),
@@ -623,6 +627,16 @@ impl Ctx {
         }
     }
 
+    /// The pause bookkeeping of this context's own frame.
+    pub(crate) fn pause_state(&self) -> &crate::prompt::PauseState {
+        &self.frame.pause
+    }
+
+    /// The pause bookkeeping of this context's frame and all its ancestors.
+    pub(crate) fn pause_states(&self) -> impl Iterator<Item = &crate::prompt::PauseState> {
+        self.frames().map(|frame| &frame.pause)
+    }
+
     /// Removes and returns the steps recorded on this context's own frame.
     pub(crate) fn take_steps(&self) -> Vec<crate::report::StepReport> {
         std::mem::take(&mut *self.frame.steps.lock().unwrap())
@@ -640,7 +654,9 @@ where
 
 /// [`guarded`] for futures that produce a value (fixture setups).
 ///
-/// On timeout the task is aborted, so it stops at its next `.await`.
+/// On timeout the task is aborted, so it stops at its next `.await`. Time
+/// the scope spends paused for a person ([`crate::prompt`]) moves the
+/// timeout back.
 pub(crate) async fn guarded_value<T, F>(cx: &Ctx, fut: F, timeout: Duration) -> Result<T>
 where
     T: Send + 'static,
@@ -648,8 +664,8 @@ where
 {
     let handle = tokio::spawn(cx.enter(fut));
     let abort = handle.abort_handle();
-    match tokio::time::timeout(timeout, handle).await {
-        Err(_) => {
+    match crate::prompt::within(cx, timeout, handle).await.ok_or(()) {
+        Err(()) => {
             abort.abort();
             Err(anyhow!("timed out after {timeout:?}"))
         }

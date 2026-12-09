@@ -40,6 +40,7 @@ pub mod events;
 pub mod http;
 pub mod interactive;
 pub mod lifecycle;
+pub mod prompt;
 pub mod redact;
 pub mod report;
 pub mod runner;

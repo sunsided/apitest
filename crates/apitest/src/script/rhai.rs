@@ -37,6 +37,7 @@ use super::{SyncCtx, blocking_fn, resolve_relative};
 use crate::context::Scope;
 use crate::contract::{Compat, Contract};
 use crate::http::Response;
+use crate::prompt::PromptKind;
 use crate::suite::{HookKind, Suite, TestOpts};
 
 /// Result type of native functions registered with Rhai.
@@ -164,6 +165,7 @@ fn build_engine(base_dir: &Path) -> Engine {
     register_suite_api(&mut engine);
     register_hook_api(&mut engine);
     register_ctx_state_api(&mut engine);
+    register_prompt_api(&mut engine);
     register_ctx_request_api(&mut engine);
     register_assertion_api(&mut engine);
     register_data_api(&mut engine);
@@ -238,6 +240,35 @@ fn register_hook_api(engine: &mut Engine) {
         .register_fn("after_each", |s: &mut RSuite, f: FnPtr| {
             s.hooks.push((HookKind::AfterEach, f));
         });
+}
+
+/// Registers `cx.pause(msg[, opts])` and `cx.confirm(question[, opts])`.
+fn register_prompt_api(engine: &mut Engine) {
+    engine
+        .register_fn("pause", |cx: &mut RCx, msg: &str| -> RResult<()> {
+            cx.sync
+                .prompt(PromptKind::Pause, msg, &Value::Null)
+                .map_err(err)
+        })
+        .register_fn(
+            "pause",
+            |cx: &mut RCx, msg: &str, opts: Map| -> RResult<()> {
+                let opts = from_dyn(&Dynamic::from_map(opts))?;
+                cx.sync.prompt(PromptKind::Pause, msg, &opts).map_err(err)
+            },
+        )
+        .register_fn("confirm", |cx: &mut RCx, msg: &str| -> RResult<()> {
+            cx.sync
+                .prompt(PromptKind::Confirm, msg, &Value::Null)
+                .map_err(err)
+        })
+        .register_fn(
+            "confirm",
+            |cx: &mut RCx, msg: &str, opts: Map| -> RResult<()> {
+                let opts = from_dyn(&Dynamic::from_map(opts))?;
+                cx.sync.prompt(PromptKind::Confirm, msg, &opts).map_err(err)
+            },
+        );
 }
 
 /// Registers the `Ctx` type and its scope, variable, logging and auth methods.
