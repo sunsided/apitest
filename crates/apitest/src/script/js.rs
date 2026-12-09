@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime};
@@ -58,7 +59,7 @@ globalThis.suite = function (name) {
   const hook = (kind) => (f) => { def.hooks.push({ kind, id: __reg(f, kind) }); return api; };
   const api = {
     contract(name, path, opts = {}) {
-      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, mode: opts.mode ?? null });
+      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, service: opts.service ?? null, mode: opts.mode ?? null });
       return api;
     },
     fixture(name, scope, setup, teardown) {
@@ -102,6 +103,7 @@ function __cx(n) {
     http: (m, p, o) => __resp(JSON.parse(n.http(m, p, JSON.stringify(o ?? {})))),
     call: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
     op: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
+    sleep: (ms) => __sleep(Number(ms)),
     defer: (f) => { if (typeof f !== "function") throw new TypeError("defer: expected a function"); const id = __nextDyn++; __dyn.set(id, f); n.defer(id); },
   };
 }
@@ -118,6 +120,23 @@ globalThis.assertEq = (a, b, m) => {
 };
 globalThis.unique = (prefix) => __unique(String(prefix));
 globalThis.uniqueEmail = (prefix) => `${__unique(String(prefix))}@example.test`;
+globalThis.sleep = (ms) => __sleep(Number(ms));
+globalThis.eventually = (f, opts) => {
+  if (typeof f !== "function") throw new TypeError("eventually: expected a function");
+  const timeout = opts?.timeoutMs ?? 10000, fixed = opts?.intervalMs;
+  const started = Date.now();
+  let delay = fixed ?? 50;
+  for (let attempts = 1; ; attempts++) {
+    try { return f(); } catch (e) {
+      const elapsed = Date.now() - started;
+      if (elapsed + delay > timeout) {
+        throw new Error(`still failing after ${attempts} attempts in ${(elapsed / 1000).toFixed(1)}s: ${e?.message ?? e}`, { cause: e });
+      }
+    }
+    __sleep(delay);
+    if (fixed === undefined) delay = Math.min(delay * 1.5, 1000);
+  }
+};
 globalThis.console = { log: (...a) => __print(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")) };
 "#;
 
@@ -505,6 +524,18 @@ fn evaluate_script(context: &Context, src: &str) -> Result<String> {
                 Function::new(ctx.clone(), |prefix: String| crate::dsl::unique(&prefix))?,
             )
             .map_err(|e| js_error(&ctx, &e))?;
+        ctx.globals()
+            .set(
+                "__sleep",
+                Function::new(ctx.clone(), |ms: f64| {
+                    // Scripts run on their own worker threads, so blocking is fine;
+                    // NaN and negative values do not wait.
+                    std::thread::sleep(
+                        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default(),
+                    );
+                })?,
+            )
+            .map_err(|e| js_error(&ctx, &e))?;
         ctx.eval::<(), _>(PRELUDE)
             .map_err(|e| js_error(&ctx, &e))
             .context("prelude")?;
@@ -544,6 +575,8 @@ struct JsContract {
     path: String,
     /// URL or path of the live spec to compare against, if any.
     live_spec: Option<String>,
+    /// Service the contract's operations are sent to, if not the default.
+    service: Option<String>,
     /// Compatibility mode, parsed as [`Compat`].
     mode: Option<String>,
 }
@@ -677,6 +710,10 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
         let mut contract = Contract::pinned(&c.name, resolve_relative(base, &c.path))?;
         if let Some(u) = c.live_spec {
             contract = contract.live_spec(u);
+        }
+
+        if let Some(s) = c.service {
+            contract = contract.service(s);
         }
 
         if let Some(m) = c.mode {

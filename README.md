@@ -113,6 +113,16 @@ run teardown                                      (LIFO)
 ```
 
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
+- A fixture setup that fails partway leaves no teardown, but it does not have to leave half-built state: a cleanup registered inside the setup (`cx.defer(..)`, `undo(..)`, a request's rollback) belongs to the fixture's scope and runs when that scope ends, also when a later step of the same setup fails. So register the cleanup of each thing right after creating it, and keep the fixture's teardown for what only makes sense once the whole setup stood.
+
+  ```rhai
+  s.fixture("account", "suite", |cx| {
+    let id = cx.http("POST", "/accounts", #{ json: #{ email: unique_email("a") } }).expect(201).body.id;
+    cx.defer(|cx| { cx.http("DELETE", `/accounts/${id}`).expect(204); });   // runs even if the next line fails
+    cx.http("POST", `/accounts/${id}/confirm`).expect(204);
+    id
+  });
+  ```
 - A failed cleanup fails the test (`passed with cleanup errors` is not a pass).
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
 - A suite in which a filter (`--only`, a libtest filter) selects no test does not run at all: no drift check, no fixtures, no hooks. The console says `no test selected, suite not run` instead of a verdict, and the JSON report marks the suite with `"not_run": true`. It still counts as passed, since a filter that leaves a suite out is not a failure.
@@ -457,6 +467,8 @@ Every request carries trace context unless you opt out. W3C Trace Context is the
 - **Parent traces:** `tracing: { parent: "00-…-01" }` makes every request join that trace. `inherit_env: true` uses `TRACEPARENT`/`TRACESTATE` from the environment (OpenTelemetry's environment-carrier convention). This is off by default because CI platforms often export a `TRACEPARENT` of their own, which would put every test into a single trace.
 - **Baggage:** static `baggage:` entries, and `test_baggage: true` adds `apitest.suite` and `apitest.test`, so a service's logs can name the test.
 
+**Scope headers stay home.** Headers set on a scope (`cx.header(..)` / `cx.default_header(..)`, `Suite::header`) often carry a tenant id or an API key. They are added only to requests that go to the origin (scheme, host and port) of `base_url` or of a configured service. A request to any other origin, such as an absolute URL in a Gherkin step, a link followed with `visit()` or an `Actor::anywhere()` request, goes without them, as it goes without the actor's credentials. A header given on the request itself is always sent.
+
 **User-Agent** defaults to `apitest/<version>`. Override it globally (`RunConfig::user_agent`, `user_agent:` in `apitest.nova`, `--user-agent`), per suite (`Suite::user_agent`), per scope (`cx.default_header("User-Agent", ..)`), per actor (`.user_agent(..)`) or per request (`.user_agent(..)`). The innermost one wins.
 
 ## The same suite in four languages
@@ -613,6 +625,42 @@ The failure then reads `unconfirmed sign-in must be refused: expected status 401
 - Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
 - JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
 
+### Contracts for several services
+
+A suite can pin one contract per service. A contract's calls go to the service with the contract's name if `services:` has one, and to `base_url` otherwise. The `service` option names another one:
+
+```rhai
+let s = suite("signup");
+s.contract("auth", "../docs/openapi-auth.json");                     // → services.auth
+s.contract("api", "../docs/openapi.json", #{ service: "backend" });  // → services.backend
+
+s.test("sign up and read the profile", |cx| {
+    let token = cx.op("auth", "login", #{ json: #{ email: "a@b.test", password: "pw" } }).expect(200).body.token;
+    cx.op("api", "get_profile", #{ bearer: token }).expect(200);
+});
+s
+```
+
+JavaScript takes `{ service: "backend" }`, Python `service="backend"`, Rust `Contract::pinned(..)?.service("backend")`. Calls to both services are validated against their own spec and recorded in the lockfile.
+
+### Waiting for something to happen
+
+For effects that arrive later (a mail in a mailbox, a flag a background job sets), retry a block until it passes instead of sleeping for a guessed time:
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `eventually!(within: Duration::from_secs(30), { .. })?` | `eventually(#{ timeout_ms: 30000 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000 })` | `apitest.eventually(fn, timeout=30)` |
+
+```js
+const profile = eventually(() => {
+  const p = cx.http("GET", "/v1/profile").expect(200).body;
+  assert(p.verified, "not verified yet");
+  return p;
+}, { timeoutMs: 30000 });
+```
+
+The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`); Python has `time.sleep`.
+
 ### Per-test setup and teardown
 
 Per-test setup/teardown and resource locks look like this in Rhai (other languages are equivalent):
@@ -705,6 +753,7 @@ suite billing-rust
   - create and fetch invoice [0 ms] (skipped: contract drift)
 ```
 
+- **Calls are checked before and after sending.** A contract call fails before it is sent when a required path, query or header parameter is missing (`missing required query parameter 'start_time' for get_events`), when a parameter value does not match its schema (`"5"` passes for an integer, since parameters travel as text), or when the JSON body does not match the request schema. The response status must be documented and its JSON body must match. Cookie parameters and array or object parameters are not checked. To send a request the spec forbids on purpose, use a raw request (`cx.request` / `cx.http`).
 - **Direction matters.** For requests, the live API must still accept what *we send*: new required fields are breaking, and so are narrowed types or removed enum values. For responses, the live API must not produce anything *we don't expect*: removed or no-longer-required properties are breaking, as are widened types (including newly `nullable`) and dropped statuses.
 - **Two modes.** `tolerant` (default) treats additive response changes (new optional properties, new operations) as info and new enum values as a warning. `strict` treats any change to the used surface as breaking.
 - **Lockfile.** `--update-lock` / `RunConfig::update_lock` records, per operation, the parameters, request fields and statuses the suites used. The drift check then only looks at that surface. If the pinned spec's hash changes, the recorded usage is discarded and every pinned operation is checked again.
@@ -725,7 +774,10 @@ suite billing-rust
   ```
 - **Only passing tests are recorded.** What a failed test called shows what went wrong, not what the suite depends on, so it stays out of the lockfile: a 500 from a misconfigured server does not become part of the recorded surface. Calls made by suite fixtures, hooks and suite-level cleanups are recorded when the suite's setup and teardown succeeded.
 - **Which directory a path is relative to.** A spec path in a script suite (`s.contract("api", "../docs/openapi.json")`) is relative to the suite file. Paths in `apitest.nova` (suites, lockfile, drift targets, reports, setup suites) are relative to the config. The `spec:` a lockfile records is relative to the lockfile's directory, so the same file can read `../../docs/openapi.json` in a suite and `../docs/openapi.json` in the lockfile. In Rust, `Contract::pinned` takes the path as it is, relative to the working directory, which under cargo is the package directory.
+- **The spec's server path is part of the call.** When the pinned spec's first server has a path (`servers: [{ url: "http://localhost:{port}/api" }]`), contract calls go to base URL + `/api` + operation path; server variables take their defaults. Scheme, host and port always come from the base URL, never from the spec. A base URL that already ends with that path is used as it is, so `/api` is not added twice. Raw requests are not affected, so `base_url` can stay at the server root and serve both.
+- **The live spec is a link.** `live_spec` is an absolute URL or a reference that is resolved against the base URL of the contract's service the way a browser resolves a link: with `http://localhost:8081/api` as base, `/api-docs/openapi.json` is fetched from `http://localhost:8081/api-docs/openapi.json` and `openapi.json` from `http://localhost:8081/api/openapi.json`. Suite files therefore need no host in them.
 - **A contract that is not compared says so.** Without a live spec (and without a spec in the selected drift targets) the suite header prints `! contract auth: pinned v1.18.0, no live spec (drift check skipped)`; the JSON report lists it under `notes`. With `--no-drift-check` (`RunConfig::check_drift = false`) a live spec that cannot be fetched becomes such a note as well, and the tests run.
+- **A response without a schema says so.** When a 2xx response comes with a JSON object or array but the pinned spec documents that status without a JSON schema (generated specs often give only an `example`), nothing can be validated. The suite prints `! contract api: response 200 of create_event has no schema; body not validated` once per operation and status, and the JSON report lists it under `notes`. It never fails the run.
 - **Runtime validation** still catches drift when the live spec lies or isn't published: `contract violation: response 200 of getInvoice does not match pinned 'billing' v1.0.0: /id: "2" is not of type "integer"`. Under load it is sampled (`validate_every`).
 - **utoipa:** pass the generated document directly, with no HTTP fetch: `Contract::pinned("api", "contracts/api-3.2.yaml")?.live_document(serde_json::to_value(ApiDoc::openapi())?)`.
 - **CI without a running service:** `apitest contract diff pinned.yaml candidate.yaml` exits 1 on breaking changes.

@@ -172,6 +172,55 @@ async fn runtime_validation_catches_drift_when_drift_check_is_off() {
     assert_eq!(stats(&srv).await, json!({ "tokens": 0, "invoices": 0 }));
 }
 
+/// A cleanup registered inside a fixture's setup runs when that setup fails
+/// afterwards, at suite, VU and test scope, although the fixture's own
+/// teardown is never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanups_of_a_failing_fixture_setup_still_run() {
+    for scope in [Scope::Suite, Scope::Vu, Scope::Test] {
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let (c, t) = (cleaned.clone(), torn_down.clone());
+        let suite = Suite::new("half-built")
+            .fixture_with_teardown(
+                "account",
+                scope,
+                move |cx| {
+                    let c = c.clone();
+                    async move {
+                        cx.defer("delete account", move |_| async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        });
+                        Err::<(), _>(anyhow!("confirmation failed"))
+                    }
+                },
+                move |_| {
+                    let t = t.clone();
+                    async move {
+                        t.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .test("needs the account", |_| async move { Ok(()) });
+
+        let report = run_suite(&suite, &RunConfig::new("http://127.0.0.1:9").quiet(true)).await;
+
+        assert!(!report.passed(), "{scope}");
+        assert_eq!(
+            cleaned.load(Ordering::SeqCst),
+            1,
+            "{scope}: deferred cleanup"
+        );
+        assert_eq!(
+            torn_down.load(Ordering::SeqCst),
+            0,
+            "{scope}: fixture teardown"
+        );
+    }
+}
+
 /// Creates an invoice and defers its deletion, the cleanup the failing tests rely on.
 async fn create_invoice_with_cleanup(cx: Ctx) -> Result<()> {
     let inv = cx
@@ -1059,4 +1108,85 @@ fn rhai_load_errors_name_the_file() {
         e.starts_with(&format!("{file}:1:")) && e.contains("lib/nope"),
         "{e}"
     );
+}
+
+/// The `service` contract option of the script frontends reaches the contract.
+#[test]
+fn script_contracts_take_a_service() {
+    // Forward slashes: the path is written into script string literals,
+    // where a Windows backslash would start an escape sequence.
+    let spec = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../demo/specs/billing-1.0.yaml"
+    )
+    .replace('\\', "/");
+    let rhai = format!(
+        r#"let s = suite("r"); s.contract("billing", "{spec}", #{{ service: "pay" }}); s.contract("other", "{spec}"); s"#
+    );
+    let js = format!(
+        r#"const s = suite("j"); s.contract("billing", "{spec}", {{ service: "pay" }}); s.contract("other", "{spec}"); s"#
+    );
+    let dir = std::path::Path::new(".");
+    let mut suites = apitest::script::rhai::load_str(&rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(&js, dir, 1).unwrap());
+
+    assert_eq!(suites.len(), 2);
+    for s in suites {
+        assert_eq!(s.contracts[0].service.as_deref(), Some("pay"), "{}", s.name);
+        assert_eq!(s.contracts[1].service, None, "{}", s.name);
+    }
+}
+
+/// `eventually` retries a failing block in Rhai and JavaScript, returns its
+/// value, and reports the last error once the time is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_retry_with_eventually() {
+    let rhai = r#"
+        let s = suite("r");
+        s.test("retries", |cx| {
+            let n = 0;
+            let v = eventually(#{ interval_ms: 1 }, || { n += 1; if n < 3 { throw "not yet"; } n });
+            assert_eq(v, 3, "value");
+            cx.sleep(1);
+            sleep(1);
+        });
+        s.test("gives up", |cx| {
+            eventually(#{ timeout_ms: 30, interval_ms: 5 }, || { throw "flag still off"; });
+        });
+        s
+    "#;
+    let js = r#"
+        const s = suite("j");
+        s.test("retries", (cx) => {
+            let n = 0;
+            const v = eventually(() => { n += 1; if (n < 3) throw new Error("not yet"); return n; }, { intervalMs: 1 });
+            assertEq(v, 3, "value");
+            cx.sleep(1);
+            sleep(1);
+        });
+        s.test("gives up", (cx) => {
+            eventually(() => { throw new Error("flag still off"); }, { timeoutMs: 30, intervalMs: 5 });
+        });
+        s
+    "#;
+    let dir = std::path::Path::new(".");
+    let mut suites = apitest::script::rhai::load_str(rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(js, dir, 1).unwrap());
+    let c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+
+    for s in suites {
+        let report = run_suite(&s, &c).await;
+        assert!(
+            matches!(report.tests[0].outcome, Outcome::Passed),
+            "{report:?}"
+        );
+        let Outcome::Failed { message, .. } = &report.tests[1].outcome else {
+            panic!(
+                "{}: expected a failure, got {:?}",
+                s.name, report.tests[1].outcome
+            )
+        };
+        assert!(message.contains("still failing after"), "{message}");
+        assert!(message.contains("flag still off"), "{message}");
+    }
 }

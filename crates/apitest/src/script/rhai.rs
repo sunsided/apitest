@@ -24,10 +24,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use rhai::module_resolvers::FileModuleResolver;
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, Position};
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, Position};
 use serde_json::Value;
 
 use super::{SyncCtx, blocking_fn, resolve_relative};
@@ -142,6 +143,7 @@ fn build_engine(base_dir: &Path) -> Engine {
     register_ctx_request_api(&mut engine);
     register_assertion_api(&mut engine);
     register_data_api(&mut engine);
+    register_wait_api(&mut engine);
     engine
 }
 
@@ -277,6 +279,7 @@ fn register_ctx_request_api(engine: &mut Engine) {
                 to_dyn(&cx.sync.call(c, op, opts).map_err(err)?)
             },
         )
+        .register_fn("sleep", |_: &mut RCx, ms: i64| sleep_ms(ms))
         .register_fn("defer", |cx: &mut RCx, f: FnPtr| {
             let rt = cx.rt.clone();
             let call = blocking_fn(move |sync| invoke_unit(&rt, &f, sync));
@@ -394,6 +397,77 @@ fn register_data_api(engine: &mut Engine) {
 
             crate::dsl::date_add(when, seconds).map_err(|e| format!("date_add: {e:#}").into())
         });
+}
+
+/// Blocks the script for `ms` milliseconds; a negative value does not wait.
+/// Scripts run on their own blocking threads, so this holds up nothing else.
+fn sleep_ms(ms: i64) {
+    std::thread::sleep(Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
+}
+
+/// Registers `sleep(ms)` and `eventually([opts,] || ..)`.
+fn register_wait_api(engine: &mut Engine) {
+    engine
+        .register_fn("sleep", sleep_ms)
+        .register_fn("eventually", |ctx: NativeCallContext, f: FnPtr| {
+            eventually(&ctx, &Map::new(), &f)
+        })
+        .register_fn(
+            "eventually",
+            |ctx: NativeCallContext, opts: Map, f: FnPtr| eventually(&ctx, &opts, &f),
+        );
+}
+
+/// Calls `f` until it returns without an error and passes its value on. Like
+/// [`eventually!`](crate::eventually): up to 10 s, waiting 50 ms growing by
+/// 1.5× to 1 s between attempts. `opts.timeout_ms` changes the limit,
+/// `opts.interval_ms` waits a fixed time instead. When the time is up, the
+/// last error is returned with the number of attempts.
+fn eventually(ctx: &NativeCallContext, opts: &Map, f: &FnPtr) -> RResult<Dynamic> {
+    let millis = |key: &str| -> RResult<Option<Duration>> {
+        match opts.get(key) {
+            None => Ok(None),
+            Some(v) => match v.as_int().map(u64::try_from) {
+                Ok(Ok(ms)) => Ok(Some(Duration::from_millis(ms))),
+                _ => {
+                    Err(format!("eventually: {key} must be a whole number of milliseconds").into())
+                }
+            },
+        }
+    };
+    if let Some(unknown) = opts
+        .keys()
+        .find(|k| !["timeout_ms", "interval_ms"].contains(&k.as_str()))
+    {
+        return Err(
+            format!("eventually: unknown option '{unknown}' (timeout_ms, interval_ms)").into(),
+        );
+    }
+
+    let timeout = millis("timeout_ms")?.unwrap_or(Duration::from_secs(10));
+    let fixed = millis("interval_ms")?;
+    let mut delay = fixed.unwrap_or(Duration::from_millis(50));
+    let started = Instant::now();
+    let mut attempts = 0;
+    loop {
+        let error = match f.call_within_context::<Dynamic>(ctx, ()) {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        attempts += 1;
+        if started.elapsed() + delay > timeout {
+            return Err(format!(
+                "still failing after {attempts} attempts in {:.1}s: {error}",
+                started.elapsed().as_secs_f64()
+            )
+            .into());
+        }
+
+        std::thread::sleep(delay);
+        if fixed.is_none() {
+            delay = delay.mul_f32(1.5).min(Duration::from_secs(1));
+        }
+    }
 }
 
 /// The first `n` characters of `s` (not bytes, so multi-byte text never splits).
@@ -604,7 +678,7 @@ fn convert(d: RSuite, rt: &Arc<Runtime>, base: &Path) -> Result<Suite> {
 }
 
 /// Pins a contract from `path` (relative to `base`) with the optional
-/// `live_spec` URL and compatibility `mode` from `opts`.
+/// `live_spec` URL, target `service` and compatibility `mode` from `opts`.
 fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<Contract> {
     let mut c = Contract::pinned(name, resolve_relative(base, path))?;
     if let Some(u) = opts
@@ -612,6 +686,13 @@ fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<C
         .and_then(|v| v.clone().into_string().ok())
     {
         c = c.live_spec(u);
+    }
+
+    if let Some(s) = opts
+        .get("service")
+        .and_then(|v| v.clone().into_string().ok())
+    {
+        c = c.service(s);
     }
 
     if let Some(m) = opts.get("mode").and_then(|v| v.clone().into_string().ok()) {
