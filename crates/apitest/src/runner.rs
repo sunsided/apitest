@@ -546,6 +546,17 @@ async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut 
         scx.commit_usage();
     }
 
+    for c in &suite.contracts {
+        report
+            .notes
+            .extend(c.unvalidated().into_iter().map(|(op, status)| {
+                format!(
+                    "contract {}: response {status} of {op} has no schema; body not validated",
+                    c.name
+                )
+            }));
+    }
+
     if cfg.update_lock
         && let Some(path) = &cfg.lockfile
         && let Err(e) = update_lockfile(path, &suite.contracts)
