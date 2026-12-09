@@ -670,7 +670,8 @@ impl Contract {
     /// Checks what a call sends for operation `id`'s documented path, query
     /// and header parameters: a required one must be there, and a given value
     /// must match the parameter's schema. Cookie parameters are not checked,
-    /// nor are the header parameters [`UNCHECKED_HEADERS`].
+    /// nor are the header parameters [`UNCHECKED_HEADERS`], neither for
+    /// presence nor for their value.
     pub(crate) fn validate_params(
         &self,
         id: &str,
@@ -813,6 +814,7 @@ mod tests {
                 { "name": "start", "in": "query", "required": true, "schema": { "type": "string" } },
                 { "name": "dir", "in": "query", "schema": { "$ref": "#/components/schemas/Dir" } },
                 { "name": "tags", "in": "query", "schema": { "type": "array" } },
+                { "name": "labels", "in": "query", "schema": { "type": ["array", "null"] } },
                 { "name": "X-Tenant", "in": "header", "required": true },
                 { "name": "Authorization", "in": "header", "required": true }
             ] } } },
@@ -825,8 +827,8 @@ mod tests {
                 .map_err(|e| e.to_string())
         };
 
-        // Text and JSON forms both pass; the array parameter is not judged.
-        let ok = json!({ "start": 5, "dir": "forward", "tags": "a,b" });
+        // Text and JSON forms both pass; the array parameters are not judged.
+        let ok = json!({ "start": 5, "dir": "forward", "tags": "a,b", "labels": "x" });
         assert_eq!(check(json!({ "id": "7" }), ok, &tenant), Ok(()));
 
         let e = check(json!({ "id": 7 }), json!({}), &tenant).unwrap_err();
