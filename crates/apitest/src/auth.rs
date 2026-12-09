@@ -995,11 +995,12 @@ async fn login(
     let resp = send(login_request(cx, service, flow)?, body, flow.form).await?;
 
     let challenge = flow.mfa.as_ref().and_then(|mfa| {
+        // Read like the token pointer: a leading `/` may be left out.
         let id = resp
-            .body
-            .pointer(&mfa.challenge_id)
+            .get::<Value>(&mfa.challenge_id)
+            .ok()
             .filter(|v| !v.is_null());
-        id.map(|id| (mfa, id.clone()))
+        id.map(|id| (mfa, id))
     });
     let (resp, token_at) = match challenge {
         Some((mfa, id)) => (
