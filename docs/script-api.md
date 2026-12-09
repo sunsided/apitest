@@ -123,6 +123,8 @@ Every fixture, hook, test and cleanup receives `cx`.
 | HTTP Basic credentials for the rest of this scope | `cx.basic(username, password)` | `cx.basic(username, password)` | `cx.basic(username, password)` |
 | Any credentials for the rest of this scope | `cx.auth(#{ type: "login", .. })` | `cx.auth({ type: "login", .. })` | `cx.auth({"type": "login", ..})` |
 
+Like default headers, the credentials of a scope (`cx.bearer`, `cx.basic`, `cx.auth`) go only to the base URL and configured services. Credentials given on a request itself (`auth`, `bearer`, `as`) go wherever that request goes.
+
 The auth value has a `type` field and the fields of that type:
 
 | `type` | Other fields | Meaning |

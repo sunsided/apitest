@@ -521,6 +521,47 @@ async fn named_actors_from_config_with_variables() {
     }
 }
 
+/// Scope credentials reach the base URL but not another origin; a bearer
+/// given on the request itself goes wherever the request goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_auth_stays_on_configured_origins() {
+    let (own, _) = start().await;
+    let (foreign, _) = start().await;
+    let urls = [own.base_url(), foreign.base_url()].map(|u| format!("{u}/echo"));
+    let probe = Probe::default();
+    let p = probe.clone();
+    let suite = Suite::new("auth-origins").test("t", move |cx| {
+        let (p, urls) = (p.clone(), urls.clone());
+        async move {
+            cx.bearer("scope-token");
+            for url in &urls {
+                let r = cx.request("GET", url).send().await?;
+                p.push(r.body["authorization"].clone());
+            }
+            let r = cx
+                .request("GET", &urls[1])
+                .bearer("own-token")
+                .send()
+                .await?;
+            p.push(r.body["authorization"].clone());
+            Ok(())
+        }
+    });
+
+    run_suite(&suite, &RunConfig::new(own.base_url()).quiet(true))
+        .await
+        .assert_passed();
+
+    assert_eq!(
+        probe.all(),
+        [
+            json!("Bearer scope-token"),
+            json!(null),
+            json!("Bearer own-token")
+        ]
+    );
+}
+
 /// Default headers of a scope reach the base URL and configured services,
 /// but not another origin; a header given on the request itself still does.
 #[tokio::test(flavor = "multi_thread")]
