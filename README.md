@@ -411,7 +411,7 @@ let session = cx.http("POST", "/auth/mfa", #{ json: #{
 | `Options { digits: 8, ..Options::default() }` | `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256" })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8)` |
 | `totp::from_uri(uri)?` | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
 
-`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next.
+`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI; other parameters (`issuer`, …) are ignored, and an `otpauth://hotp/…` URI, a URI without `secret` or a value that cannot be read is an error. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next.
 
 ### Variables, `.env` files and redaction
 

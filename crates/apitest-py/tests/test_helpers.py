@@ -1,4 +1,4 @@
-"""The helpers that need no service: unique test data and retries."""
+"""The helpers that need no service: unique test data, retries and TOTP codes."""
 
 import apitest
 import pytest
@@ -36,3 +36,27 @@ def test_eventually_gives_up_with_the_last_error():
 
     with pytest.raises(AssertionError, match=r"still failing after \d+ attempts in .*flag still off"):
         apitest.eventually(never, timeout=0.05, interval=0.01)
+
+
+def test_totp_gives_rfc_6238_codes_and_masks_the_secret():
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    s = apitest.Suite("totp")
+
+    @s.test
+    def codes(cx):
+        assert cx.totp(secret, digits=8, time=59) == "94287082"
+        assert len(cx.totp(secret)) == 6
+        assert len(cx.totp_uri(f"otpauth://totp/a?secret={secret}")) == 6
+
+    @s.test
+    def leak(cx):
+        cx.totp(secret)
+        raise ValueError(f"secret was {secret}")
+
+    # Nothing listens on the discard port; these tests send no request.
+    report = s.run("http://127.0.0.1:9", quiet=True)
+    outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
+    assert outcomes["codes"]["status"] == "passed", outcomes
+    leak = outcomes["leak"]
+    assert leak["status"] == "failed", outcomes
+    assert "secret was ***" in leak["message"] and secret not in leak["message"]
