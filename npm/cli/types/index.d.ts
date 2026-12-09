@@ -116,6 +116,13 @@ declare namespace apitest {
     bearer(token: string): void;
     /** HTTP Basic auth for the rest of this scope. */
     basic(username: string, password: string): void;
+    /**
+     * The current TOTP code (RFC 6238) for a base32 secret, as a string with leading zeros.
+     * Defaults: 6 digits, 30 s period, SHA1, now. The secret is masked in the run's output.
+     */
+    totp(secret: string, opts?: { digits?: number; period?: number; algorithm?: "SHA1" | "SHA256" | "SHA512"; time?: number }): string;
+    /** The current TOTP code for an `otpauth://totp/…?secret=…` enrollment URI. */
+    totpUri(uri: string): string;
     /** Any credentials for the rest of this scope. */
     auth(auth: Auth): void;
     /** Raw request. Relative paths are resolved against the base URL. */

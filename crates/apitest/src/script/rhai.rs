@@ -243,6 +243,19 @@ fn register_ctx_state_api(engine: &mut Engine) {
         .register_fn("auth", |cx: &mut RCx, a: Map| -> RResult<()> {
             cx.sync.auth(from_dyn(&Dynamic::from_map(a))?).map_err(err)
         })
+        .register_fn("totp", |cx: &mut RCx, secret: &str| -> RResult<String> {
+            cx.sync.totp(secret, Value::Null).map_err(err)
+        })
+        .register_fn(
+            "totp",
+            |cx: &mut RCx, secret: &str, opts: Map| -> RResult<String> {
+                let opts = from_dyn(&Dynamic::from_map(opts))?;
+                cx.sync.totp(secret, opts).map_err(err)
+            },
+        )
+        .register_fn("totp_uri", |cx: &mut RCx, uri: &str| -> RResult<String> {
+            cx.sync.totp_uri(uri).map_err(err)
+        })
         .register_fn("vu", |cx: &mut RCx| {
             cx.sync
                 .vu()
