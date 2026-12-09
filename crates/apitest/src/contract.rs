@@ -75,6 +75,10 @@ pub struct Spec {
     /// Lowercase hex SHA-256 of the raw document bytes. Empty for documents
     /// built with [`Spec::from_value`] by callers that have no bytes.
     pub sha256: String,
+    /// The path of `servers[0].url` with its variables at their defaults and
+    /// without a trailing slash, e.g. `/api`. Empty when the spec names no
+    /// server or the server has no path. Operation paths are below it.
+    pub server_path: String,
     /// Operations keyed by [`Operation::id`].
     pub operations: BTreeMap<String, Operation>,
 }
@@ -183,6 +187,7 @@ impl Spec {
             title: str_field(&info, "title", ""),
             version: str_field(&info, "version", "?"),
             sha256,
+            server_path: server_path(&resolved),
             operations,
         })
     }
@@ -203,6 +208,51 @@ impl Operation {
                     .find(|k| k.eq_ignore_ascii_case(&range))
                     .map(String::as_str)
             })
+    }
+}
+
+/// The path of the document's first server URL; see [`Spec::server_path`].
+/// Scheme, host and port of the server are not used: they come from the
+/// configured base URL.
+fn server_path(doc: &Value) -> String {
+    let Some(server) = doc.pointer("/servers/0") else {
+        return String::new();
+    };
+
+    let mut url = str_field(server, "url", "");
+    if let Some(vars) = server.get("variables").and_then(Value::as_object) {
+        for (name, var) in vars {
+            url = url.replace(&format!("{{{name}}}"), &str_field(var, "default", ""));
+        }
+    }
+
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+        None => url.as_str(),
+    };
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_matches('/');
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!("/{path}")
+    }
+}
+
+/// The base URL of calls through a spec with [`Spec::server_path`]
+/// `server_path`: `base` followed by that path, unless `base` already ends
+/// with it (a base URL that was given with the prefix must not get it twice).
+pub(crate) fn call_base(base: &str, server_path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let base_path = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
+    if base_path.ends_with(server_path) {
+        base.to_string()
+    } else {
+        format!("{base}{server_path}")
     }
 }
 
@@ -429,6 +479,9 @@ pub struct Contract {
     /// Compiled validators keyed by `<op>#request` or `<op>#<status key>`, so
     /// each schema compiles once.
     validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
+    /// Operation id and status of the 2xx responses that came with a JSON object or array the
+    /// pinned spec has no schema for.
+    unvalidated: Mutex<BTreeSet<(String, u16)>>,
 }
 
 impl std::fmt::Debug for Contract {
@@ -469,11 +522,14 @@ impl Contract {
             mode: Compat::Tolerant,
             usage: Mutex::default(),
             validators: Mutex::default(),
+            unvalidated: Mutex::default(),
         }
     }
 
     /// Where to fetch the service's current spec from before the suite runs
-    /// (absolute URL or a path relative to the base URL).
+    /// (an absolute URL, or a reference resolved against the service's base URL
+    /// like a link: `/openapi.json` is relative to its origin, `openapi.json`
+    /// to its path).
     #[must_use]
     pub fn live_spec(mut self, url: impl Into<String>) -> Self {
         self.live_spec = Some(LiveSpec::Url(url.into()));
@@ -529,6 +585,19 @@ impl Contract {
     #[must_use]
     pub fn usage(&self) -> Vec<OpUsage> {
         self.usage.lock().unwrap().values().cloned().collect()
+    }
+
+    /// The 2xx responses that came with a JSON object or array the pinned spec gives no schema
+    /// for (often only an `example`), as operation id and status. Their bodies
+    /// were not validated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned, i.e. a thread panicked while
+    /// validating a response.
+    #[must_use]
+    pub fn unvalidated(&self) -> Vec<(String, u16)> {
+        self.unvalidated.lock().unwrap().iter().cloned().collect()
     }
 
     /// Adds `used` to the usage recorded for its operation.
@@ -683,15 +752,24 @@ impl Contract {
             );
         };
 
-        match op.responses.get(key).cloned().flatten() {
-            Some(schema) => self.check(
+        if let Some(schema) = op.responses.get(key).cloned().flatten() {
+            return self.check(
                 format!("{id}#{key}"),
                 &format!("response {status} of {id}"),
                 &schema,
                 body,
-            ),
-            None => Ok(()),
+            );
         }
+
+        // Error responses rarely carry a schema; only a JSON success body
+        // nobody checked is a gap worth reporting. Text that is not JSON (an
+        // HTML page, CSV) could not be held against a schema anyway.
+        if (200..300).contains(&status) && (body.is_object() || body.is_array()) {
+            let mut unvalidated = self.unvalidated.lock().unwrap();
+            unvalidated.insert((id.to_string(), status));
+        }
+
+        Ok(())
     }
 }
 
@@ -773,6 +851,86 @@ mod tests {
             e.contains("query parameter 'dir' of getEvents") && e.contains("forward"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn the_first_server_gives_the_path_prefix() {
+        let prefix = |servers: Value| {
+            let doc = json!({ "paths": {}, "servers": servers });
+            Spec::from_value(&doc, String::new()).unwrap().server_path
+        };
+
+        let port = json!({ "port": { "default": "8081" }, "base": { "default": "v2" } });
+        assert_eq!(
+            prefix(json!([{ "url": "http://localhost:{port}/api/{base}/", "variables": port }])),
+            "/api/v2"
+        );
+        assert_eq!(
+            prefix(json!([{ "url": "/api" }, { "url": "/other" }])),
+            "/api"
+        );
+        assert_eq!(prefix(json!([{ "url": "api" }])), "/api");
+        // Relative to where the spec is served: the variable is a path segment.
+        let version = json!({ "version": { "default": "v2" } });
+        assert_eq!(
+            prefix(json!([{ "url": "{version}/api", "variables": version }])),
+            "/v2/api"
+        );
+        assert_eq!(prefix(json!([{ "url": "https://h.test" }])), "");
+        assert_eq!(prefix(json!([{ "url": "/" }])), "");
+        assert_eq!(prefix(json!([])), "");
+    }
+
+    #[test]
+    fn the_prefix_is_added_to_the_base_url_once() {
+        assert_eq!(
+            call_base("http://h.test:8081", "/api"),
+            "http://h.test:8081/api"
+        );
+        assert_eq!(
+            call_base("http://h.test:8081/", "/api"),
+            "http://h.test:8081/api"
+        );
+        assert_eq!(
+            call_base("http://h.test:8081/api", "/api"),
+            "http://h.test:8081/api"
+        );
+        assert_eq!(
+            call_base("http://h.test/gw", "/api"),
+            "http://h.test/gw/api"
+        );
+        assert_eq!(call_base("http://h.test/gw/", ""), "http://h.test/gw");
+        // A host that happens to end like the prefix is not a prefix.
+        assert_eq!(call_base("http://my/api", "/api"), "http://my/api");
+        assert_eq!(
+            call_base("http://x.test/api", "/x.test/api"),
+            "http://x.test/api/x.test/api"
+        );
+    }
+
+    #[test]
+    fn a_success_body_without_a_schema_is_remembered_once() {
+        let doc = json!({
+            "info": { "version": "1" },
+            "paths": { "/e": { "post": { "operationId": "createEvent", "responses": {
+                "200": { "content": { "application/json": { "example": { "id": 1 } } } },
+                "204": { "description": "nothing" },
+                "404": { "description": "gone" }
+            } } } }
+        });
+        let c = Contract::from_spec("api", Spec::from_value(&doc, String::new()).unwrap());
+
+        for (status, body) in [(200, json!({ "id": 1 })), (200, json!({ "id": 2 }))] {
+            c.validate_response("createEvent", status, &body).unwrap();
+        }
+        c.validate_response("createEvent", 204, &json!("<html/>"))
+            .unwrap();
+        c.validate_response("createEvent", 204, &Value::Null)
+            .unwrap();
+        c.validate_response("createEvent", 404, &json!("gone"))
+            .unwrap();
+
+        assert_eq!(c.unvalidated(), [("createEvent".to_string(), 200)]);
     }
 
     #[test]
