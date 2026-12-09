@@ -116,8 +116,8 @@ fn from_dyn(d: &Dynamic) -> RResult<Value> {
         return Ok(Value::Null);
     }
 
-    // JSON has no byte strings: a value holding a Blob (`r.bytes`) is
-    // converted again with its Blobs as arrays of byte values.
+    // JSON has no byte strings: a Blob (`r.bytes`, a `hash()` result), alone
+    // or inside a map or array, becomes an array of byte values.
     rhai::serde::from_dynamic(d).or_else(|_| rhai::serde::from_dynamic(&blobs_as_arrays(d)))
 }
 
