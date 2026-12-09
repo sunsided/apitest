@@ -226,8 +226,14 @@ fn server_path(doc: &Value) -> String {
         }
     }
 
-    let path = match url.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+    // `scheme://host/path` and protocol-relative `//host/path` carry a host
+    // before the path; any other URL (`/api`, `api`) is all path.
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .or_else(|| url.strip_prefix("//"));
+    let path = match authority {
+        Some(rest) => rest.find('/').map_or("", |i| &rest[i..]),
         None => url.as_str(),
     };
     let path = path
@@ -626,18 +632,29 @@ impl Contract {
 
     /// Validates `instance` against `schema` (cached under `key`). `what`
     /// describes the instance in the error, which lists up to
-    /// [`MAX_REPORTED_VIOLATIONS`] violations with their JSON paths.
-    fn check(&self, key: String, what: &str, schema: &Value, instance: &Value) -> Result<()> {
+    /// [`MAX_REPORTED_VIOLATIONS`] violations with their JSON paths. With
+    /// `mask`, the violations name the broken rule but not the value, which
+    /// may be a secret (an API key in a header or query parameter).
+    fn check(
+        &self,
+        key: String,
+        what: &str,
+        schema: &Value,
+        instance: &Value,
+        mask: bool,
+    ) -> Result<()> {
         let v = self.validator(key, schema)?;
         let errors: Vec<String> = v
             .iter_errors(instance)
             .take(MAX_REPORTED_VIOLATIONS)
             .map(|e| {
                 let p = e.instance_path().to_string();
-                format!(
-                    "  - {}: {e}",
-                    if p.is_empty() { "<root>".into() } else { p }
-                )
+                let p = if p.is_empty() { "<root>".into() } else { p };
+                if mask {
+                    format!("  - {p}: {}", e.masked())
+                } else {
+                    format!("  - {p}: {e}")
+                }
             })
             .collect();
         if errors.is_empty() {
@@ -662,6 +679,7 @@ impl Contract {
                 &format!("request body of {id}"),
                 &b.schema,
                 body,
+                false,
             ),
             None => Ok(()),
         }
@@ -736,7 +754,7 @@ impl Contract {
         }
 
         let what = format!("{} parameter '{}' of {id}", p.location, p.name);
-        self.check(key, &what, &p.schema, value)
+        self.check(key, &what, &p.schema, value, true)
     }
 
     /// Validates a response: `status` must be documented for operation `id`,
@@ -759,6 +777,7 @@ impl Contract {
                 &format!("response {status} of {id}"),
                 &schema,
                 body,
+                false,
             );
         }
 
@@ -856,6 +875,29 @@ mod tests {
     }
 
     #[test]
+    fn parameter_violations_do_not_quote_the_value() {
+        let c = contract_of(&json!({
+            "info": { "version": "1" },
+            "paths": { "/me": { "get": { "operationId": "getMe", "responses": {}, "parameters": [
+                { "name": "X-Api-Key", "in": "header", "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }
+            ] } } }
+        }));
+        let headers = [("x-api-key".to_string(), "sk_live_s3cr3tvalue".to_string())];
+
+        let e = c
+            .validate_params("getMe", &Map::new(), &Map::new(), &headers)
+            .unwrap_err()
+            .to_string();
+
+        assert!(!e.contains("sk_live_s3cr3tvalue"), "{e}");
+        assert!(
+            e.contains("header parameter 'X-Api-Key' of getMe")
+                && e.contains("does not match \"^[a-f0-9]{32}$\""),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn the_first_server_gives_the_path_prefix() {
         let prefix = |servers: Value| {
             let doc = json!({ "paths": {}, "servers": servers });
@@ -872,6 +914,8 @@ mod tests {
             "/api"
         );
         assert_eq!(prefix(json!([{ "url": "api" }])), "/api");
+        assert_eq!(prefix(json!([{ "url": "//api.example.com/v1" }])), "/v1");
+        assert_eq!(prefix(json!([{ "url": "//api.example.com" }])), "");
         // Relative to where the spec is served: the variable is a path segment.
         let version = json!({ "version": { "default": "v2" } });
         assert_eq!(

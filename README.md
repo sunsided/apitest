@@ -515,7 +515,7 @@ Every request carries trace context unless you opt out. W3C Trace Context is the
 - **Parent traces:** `tracing: { parent: "00-…-01" }` makes every request join that trace. `inherit_env: true` uses `TRACEPARENT`/`TRACESTATE` from the environment (OpenTelemetry's environment-carrier convention). This is off by default because CI platforms often export a `TRACEPARENT` of their own, which would put every test into a single trace.
 - **Baggage:** static `baggage:` entries, and `test_baggage: true` adds `apitest.suite` and `apitest.test`, so a service's logs can name the test.
 
-**Scope headers stay home.** Headers set on a scope (`cx.header(..)` / `cx.default_header(..)`, `Suite::header`) often carry a tenant id or an API key. They are added only to requests that go to the origin (scheme, host and port) of `base_url` or of a configured service. A request to any other origin, such as an absolute URL in a Gherkin step, a link followed with `visit()` or an `Actor::anywhere()` request, goes without them, as it goes without the actor's credentials. A header given on the request itself is always sent.
+**Scope headers and credentials stay home.** Headers set on a scope (`cx.header(..)` / `cx.default_header(..)`, `Suite::header`) often carry a tenant id or an API key. They are added only to requests that go to the origin (scheme, host and port) of `base_url` or of a configured service. A request to any other origin, such as an absolute URL in a Gherkin step, a link followed with `visit()` or an `Actor::anywhere()` request, goes without them, as it goes without the actor's credentials. The same holds for a scope's credentials (`cx.bearer(..)`, `cx.basic(..)`, `cx.auth(..)`). A header or credentials given on the request itself are always sent.
 
 **User-Agent** defaults to `apitest/<version>`. Override it globally (`RunConfig::user_agent`, `user_agent:` in `apitest.nova`, `--user-agent`), per suite (`Suite::user_agent`), per scope (`cx.default_header("User-Agent", ..)`), per actor (`.user_agent(..)`) or per request (`.user_agent(..)`). The innermost one wins.
 
@@ -717,7 +717,7 @@ const profile = eventually(() => {
 }, { timeoutMs: 30000 });
 ```
 
-The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`); Python has `time.sleep`.
+The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`) and `apitest.sleep(seconds)` in Python. Both stop with an error, as `eventually` does, once the test times out.
 
 ### Per-test setup and teardown
 

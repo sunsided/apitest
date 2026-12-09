@@ -521,6 +521,116 @@ async fn named_actors_from_config_with_variables() {
     }
 }
 
+/// Scope credentials reach the base URL but not another origin; a bearer
+/// given on the request itself goes wherever the request goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_auth_stays_on_configured_origins() {
+    let (own, _) = start().await;
+    let (foreign, _) = start().await;
+    let urls = [own.base_url(), foreign.base_url()].map(|u| format!("{u}/echo"));
+    let probe = Probe::default();
+    let p = probe.clone();
+    let suite = Suite::new("auth-origins").test("t", move |cx| {
+        let (p, urls) = (p.clone(), urls.clone());
+        async move {
+            cx.bearer("scope-token");
+            for url in &urls {
+                let r = cx.request("GET", url).send().await?;
+                p.push(r.body["authorization"].clone());
+            }
+            let r = cx
+                .request("GET", &urls[1])
+                .bearer("own-token")
+                .send()
+                .await?;
+            p.push(r.body["authorization"].clone());
+            Ok(())
+        }
+    });
+
+    run_suite(&suite, &RunConfig::new(own.base_url()).quiet(true))
+        .await
+        .assert_passed();
+
+    assert_eq!(
+        probe.all(),
+        [
+            json!("Bearer scope-token"),
+            json!(null),
+            json!("Bearer own-token")
+        ]
+    );
+}
+
+/// The parameter check of a contract call sees the trace headers, so a spec
+/// that requires `traceparent` is satisfied when tracing is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_traceparent_parameter_is_satisfied_by_tracing() {
+    let (srv, _) = start().await;
+    let doc = json!({
+        "info": { "version": "1" },
+        "paths": { "/echo": { "get": {
+            "operationId": "echo",
+            "parameters": [{ "name": "traceparent", "in": "header", "required": true }],
+            "responses": { "200": { "description": "the request headers" } }
+        } } }
+    });
+    let spec = apitest::contract::Spec::from_value(&doc, String::new()).unwrap();
+    let suite = Suite::new("traced")
+        .contract(Contract::from_spec("api", spec))
+        .test("call", |cx| async move {
+            cx.call("api", "echo")?.expect(200).await?;
+            Ok(())
+        });
+
+    run_suite(&suite, &cfg(&srv)).await.assert_passed();
+}
+
+/// `traceparent` goes to every host; `tracestate` and `baggage` only to the
+/// base URL and configured services.
+#[tokio::test(flavor = "multi_thread")]
+async fn trace_context_stays_on_configured_origins() {
+    let (own, _) = start().await;
+    let (foreign, _) = start().await;
+    let urls = [own.base_url(), foreign.base_url()].map(|u| format!("{u}/echo"));
+    let probe = Probe::default();
+    let p = probe.clone();
+    let suite = Suite::new("trace-origins").test("t", move |cx| {
+        let (p, urls) = (p.clone(), urls.clone());
+        async move {
+            for url in &urls {
+                let r = cx.request("GET", url).send().await?;
+                p.push(json!([
+                    r.body["traceparent"].is_string(),
+                    r.body["tracestate"],
+                    r.body["baggage"]
+                ]));
+            }
+            Ok(())
+        }
+    });
+    let mut c = RunConfig::new(own.base_url()).quiet(true);
+    c.tracing = TracingConfig {
+        tracestate: Some("apitest=1".into()),
+        test_baggage: true,
+        ..Default::default()
+    };
+
+    run_suite(&suite, &c).await.assert_passed();
+
+    assert_eq!(
+        probe.all(),
+        [
+            json!([
+                true,
+                "apitest=1",
+                "apitest.suite=trace-origins,apitest.test=t"
+            ]),
+            json!([true, null, null]),
+        ]
+    );
+}
+
 /// Default headers of a scope reach the base URL and configured services,
 /// but not another origin; a header given on the request itself still does.
 #[tokio::test(flavor = "multi_thread")]

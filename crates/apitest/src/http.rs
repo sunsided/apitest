@@ -567,7 +567,7 @@ impl<'a> Request<'a> {
         }
 
         let endpoint = target.resolve(&cx, opts.service.as_deref())?;
-        let auth = effective_auth(&cx, auth, &opts);
+        let auth = effective_auth(&cx, auth, &opts, &endpoint);
         let mut resp = send_authenticated(&cx, &endpoint, opts, auth.as_ref()).await?;
 
         if let Some(status) = expect {
@@ -624,7 +624,11 @@ fn apply_named_actor(
 /// The credentials to apply: the request's own, else the scope's. `None` when
 /// there are none, or when the request sets `Authorization` / a bearer itself
 /// (explicit headers always win over configured auth).
-fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts) -> Option<Auth> {
+///
+/// The scope's credentials go only to the base URL and configured services,
+/// like scope default headers; credentials given on the request itself (`auth`,
+/// `bearer`, `as`) go wherever the request goes.
+fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts, ep: &Endpoint) -> Option<Auth> {
     let manual = opts.bearer.is_some()
         || opts
             .headers
@@ -634,7 +638,12 @@ fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts) -> Option<Au
         return None;
     }
 
-    auth.or_else(|| cx.scope_auth())
+    // A URL that does not render fails the request later with its own error.
+    let own_origin = || {
+        render_url(&ep.path, &opts.path, &ep.base)
+            .is_ok_and(|url| cx.shared.config.is_service_origin(&url))
+    };
+    auth.or_else(|| cx.scope_auth().filter(|_| own_origin()))
         .filter(|a| *a != Auth::None)
 }
 
@@ -779,10 +788,11 @@ impl Ctx {
             self.record_usage(c, OpUsage::of_request(id, &opts));
         }
 
-        // The scope's default headers depend on where the request goes, and
-        // the parameter check needs the headers, hence this order.
+        // Scope headers and trace headers depend on where the request goes,
+        // and the parameter check needs every header that goes out.
         let url = render_url(path, &opts.path, base_url)?;
         let mut headers = self.explicit_headers(&opts, &url);
+        let span = self.add_trace_headers(&mut headers, opts.trace, &url);
         if validate && let Some((c, id)) = &op {
             c.validate_params(id, &opts.path, &opts.query, &headers)?;
             if let Some(body) = &opts.json {
@@ -792,7 +802,6 @@ impl Ctx {
 
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
-        let span = self.add_trace_headers(&mut headers, opts.trace);
         let sent = SentRequest {
             method: method.to_string(),
             url: url.clone(),
@@ -873,20 +882,30 @@ impl Ctx {
     /// Appends trace headers for a new span unless tracing is off for this request
     /// (`trace` overrides the configured default). Trace headers never replace
     /// headers that were set explicitly. Returns the span, if one was sent.
+    ///
+    /// The ids go to every host, so a foreign service's spans can join the
+    /// trace. `tracestate` and `baggage`, which can name the suite and test and
+    /// carry configured entries, go only to the base URL and configured
+    /// services ([`RunConfig::is_service_origin`](crate::RunConfig::is_service_origin)).
     fn add_trace_headers(
         &self,
         headers: &mut Vec<(String, String)>,
         trace: Option<bool>,
+        url: &str,
     ) -> Option<SpanContext> {
         let cfg = &self.shared.config.tracing;
         if !trace.unwrap_or(cfg.enabled) {
             return None;
         }
 
+        let own = self.shared.config.is_service_origin(url);
         let trace = self.trace();
         let span = trace.span();
         for (n, v) in crate::trace::headers(&span, &trace, cfg, &self.trace_baggage()) {
-            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&n)) {
+            let context_only = ["tracestate", "baggage"]
+                .iter()
+                .any(|h| n.eq_ignore_ascii_case(h));
+            if (own || !context_only) && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&n)) {
                 headers.push((n, v));
             }
         }

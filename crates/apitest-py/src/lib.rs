@@ -745,6 +745,17 @@ fn base64(data: Data) -> String {
     apitest::digest::base64(&data.into_bytes())
 }
 
+/// `apitest.sleep(seconds)`: waits like `time.sleep`, but raises
+/// `RuntimeError` as soon as the test, fixture or hook it runs in timed out,
+/// so a cancelled callback does not keep its thread. NaN and negative values
+/// do not wait.
+#[pyfunction]
+fn sleep(py: Python<'_>, seconds: f64) -> PyResult<()> {
+    let duration = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    py.detach(|| apitest::script::sleep(duration))
+        .map_err(|e| rt_err(&e))
+}
+
 /// The `apitest._native` extension module.
 #[pymodule]
 #[pyo3(name = "_native")]
@@ -758,5 +769,6 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hmac, m)?)?;
     m.add_function(wrap_pyfunction!(hex, m)?)?;
     m.add_function(wrap_pyfunction!(base64, m)?)?;
+    m.add_function(wrap_pyfunction!(sleep, m)?)?;
     Ok(())
 }
