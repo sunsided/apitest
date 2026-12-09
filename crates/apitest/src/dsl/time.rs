@@ -12,7 +12,9 @@ use anyhow::{Context as _, Result, bail};
 const DAY: i64 = 86_400;
 
 /// The seconds in one of the units [`date_add`] is asked for by name in the
-/// script frontends: `days`, `hours`, `minutes`, `seconds`.
+/// script frontends: `days`, `hours`, `minutes`, `seconds`. Only the Rhai
+/// frontend asks by name.
+#[cfg(feature = "rhai")]
 pub(crate) fn unit_seconds(unit: &str) -> Option<i64> {
     match unit {
         "days" => Some(DAY),
