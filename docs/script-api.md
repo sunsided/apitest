@@ -1,0 +1,283 @@
+# Script API reference
+
+This page lists the API of the Rhai, JavaScript and Python frontends side by side. The JavaScript typings live in [`npm/cli/types/index.d.ts`](https://github.com/sunsided/apitest/blob/main/npm/cli/types/index.d.ts).
+
+All script code is synchronous: a request blocks and returns the response. Every value that crosses into the runner (fixture values, `cx.set` values, request options, responses) is JSON. A cell that says `not available` means the frontend has no such function.
+
+## Declaring a suite
+
+### Suite files
+
+| Topic | Rhai | JavaScript | Python |
+|---|---|---|---|
+| File | `.rhai`, run with `apitest run` | `.js` or `.mjs`, run with `apitest run` | A normal Python module that imports `apitest`. The CLI does not load it; the script (or pytest) calls `run`, `check` or `load` itself. |
+| Create a suite | `let s = suite("billing");` | `const s = suite("billing");` | `s = apitest.Suite("billing")` |
+| What the file must produce | The script must evaluate to a suite or an array of suites. End it with `s` or `[a, b]`. | Nothing is exported. Every `suite(..)` call registers a suite. A file with no `suite(..)` call is an error. | Nothing. The `Suite` object is used directly. |
+| Several suites per file | Yes, return an array. | Yes, call `suite(..)` several times. | Yes, create several `Suite` objects. |
+| Return value of builder methods | Nothing. Write one statement per call. | The builder, so calls can be chained. | `contract` returns the suite. Decorators return the decorated function. |
+| Runtime | One shared engine. | Embedded QuickJS, not Node.js. No `require`, no npm packages, no Node built-ins. Each worker evaluates the whole file once. | The CPython interpreter that imported `apitest`. HTTP calls release the GIL. |
+
+### Contracts
+
+| Topic | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Pin a spec | `s.contract(name, path)` | `s.contract(name, path)` | `s.contract(name, path)` |
+| With options | `s.contract(name, path, #{ live_spec: "/openapi.json", mode: "strict" })` | `s.contract(name, path, { liveSpec: "/openapi.json", mode: "strict" })` | `s.contract(name, path, live_spec="/openapi.json", mode="strict")` |
+| Live spec option | `live_spec` | `liveSpec` or `live_spec` | `live_spec` (keyword only) |
+| Mode option | `mode` | `mode` | `mode` (keyword only) |
+| Relative `path` | Resolved against the directory of the suite file. | Resolved against the directory of the suite file. | Passed on unchanged, so it is relative to the working directory of the process. |
+
+- `name` is the contract name used in `cx.op` / `cx.call`.
+- `live_spec` is a URL, or a path relative to the base URL, of the spec the service serves now. It is compared with the pinned spec before the tests run.
+- `mode` is `"tolerant"` (default, additive changes are fine) or `"strict"` (any change to the used surface is breaking). Any other value is an error.
+
+### Fixtures
+
+| Topic | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Register | `s.fixture(name, scope, \|cx\| value)` | `s.fixture(name, scope, (cx) => value)` | `@s.fixture` or `@s.fixture(name=None, scope="test", teardown=None)` on a function `f(cx)` |
+| With teardown | `s.fixture(name, scope, \|cx\| value, \|cx\| { .. })` | `s.fixture(name, scope, setup, teardown)` | `yield` the value and put the teardown after the `yield`, or return the value and pass `teardown=`, or use `cx.defer` |
+| Name | Required argument. | Required argument. | Defaults to the function name. |
+| Scope | Required argument. | Required argument. | Keyword `scope`, default `"test"`. |
+| Value | The value of the setup closure. | The return value of `setup` (`undefined` becomes `null`). | The yielded or returned value. |
+
+- Scopes are `"suite"` (set up once, shared by all tests and virtual users), `"vu"` (once per virtual user; a functional run has one) and `"test"` (once per test execution). `"iteration"` is accepted as another name for `"test"`. Scope names are not case sensitive.
+- The fixture value must be JSON-like. Read it with `cx.get(name)`.
+- A teardown runs when the scope of the fixture ends.
+- In Python a generator fixture that yields more than once fails in its teardown.
+
+### Tests
+
+| Topic | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Register | `s.test(name, \|cx\| { .. })` | `s.test(name, (cx) => { .. })` | `@s.test` on a function `f(cx)` |
+| With options | `s.test(name, #{ parallel: true }, \|cx\| { .. })` | `s.test(name, { parallel: true }, (cx) => { .. })` | `@s.test(parallel=True)` |
+| Name | Required argument. | Required argument. | Keyword `name`. Defaults to the function name with `_` replaced by spaces. |
+
+Test options:
+
+| Option | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Run concurrently with other parallel tests | `parallel: true` | `parallel: true` | `parallel=True` |
+| Run alone (the default) | `serial: true` | `serial: true` | not available (leave `parallel` at `False`) |
+| Named locks; parallel tests that share one never overlap | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources=["a", "b"]` (an iterable of strings) |
+| Timeout in milliseconds | `timeout_ms: 5000`; `timeoutMs` is an alias | `timeoutMs: 5000` or `timeout_ms: 5000` | `timeout_ms=5000` |
+| Tags | `tags: ["smoke"]` | `tags: ["smoke"]` | `tags=["smoke"]` |
+| Per-test setup, runs before the body inside the test scope | `setup: \|cx\| { .. }` | `setup: (cx) => { .. }` | `setup=f` |
+| Per-test teardown, runs after the body even if it failed | `teardown: \|cx\| { .. }` | `teardown: (cx) => { .. }` | `teardown=f` |
+
+- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer.
+- A callback that runs into its timeout is stopped. Requests it makes after that fail with `stopped: this callback timed out`.
+
+### Suite hooks
+
+| Hook | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Once before the tests, after the suite fixtures | `s.setup(\|cx\| { .. })` or `s.before_all(..)` | `s.setup((cx) => { .. })` or `s.beforeAll(..)` | `@s.setup` |
+| Once after the tests, always runs | `s.teardown(..)` or `s.after_all(..)` | `s.teardown(..)` or `s.afterAll(..)` | `@s.teardown` |
+| Before each test | `s.before_each(..)` | `s.beforeEach(..)` | `@s.before_each` |
+| After each test | `s.after_each(..)` | `s.afterEach(..)` | `@s.after_each` |
+
+`setup` and `before_all` are the same hook, and so are `teardown` and `after_all`. Python has only the `setup` and `teardown` names.
+
+Order of one test: test fixtures, `before_each`, test `setup`, body, test `teardown`, `after_each`, then the deferred cleanups and fixture teardowns in reverse order.
+
+### Running a suite from Python
+
+Rhai and JavaScript files are run by the CLI. A Python suite is run from Python:
+
+| Call | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False)` returns a dict; `report["passed"]` is the verdict |
+| Run and raise on failure | not available | not available | `s.check(base_url, ..)` takes the same arguments and raises `apitest.SuiteFailed` (an `AssertionError`) unless everything passed |
+| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100)`; `stages` wins over `iterations`, which wins over `duration` |
+| Suite name | not available | not available | `s.name` |
+| Test names in registration order | not available | not available | `s.tests` |
+
+## The `cx` object
+
+Every fixture, hook, test and cleanup receives `cx`.
+
+### Requests
+
+| Method | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Raw request | `cx.http(method, path)` or `cx.http(method, path, #{ .. })` | `cx.http(method, path, opts?)` | `cx.http(method, path, opts=None, **kwargs)` |
+| Contract call by `operationId` | `cx.op(contract, operation)` or `cx.op(contract, operation, #{ .. })` | `cx.call(contract, operation, opts?)`; `cx.op` is an alias | `cx.call(contract, operation, opts=None, **kwargs)`; `cx.op` is an alias |
+| `cx.call` | not available (`call` is reserved in Rhai) | available | available |
+
+- A raw request takes a path relative to the base URL, or an absolute URL. The method is sent in upper case.
+- A contract call takes method and path from the pinned spec. Request and response are validated against it.
+- Both return a [response](#the-response-object). Both fail on invalid options and on transport errors. A contract call also fails on an unknown contract or operation and on a response that breaks the contract.
+- In Python the options can be a dict, keyword arguments, or both. Keyword arguments win on conflicts. The `as` option is a Python keyword, so pass it in the dict: `cx.http("GET", "/me", {"as": "admin"})`.
+
+### Default headers and auth
+
+| Method | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Default header for every request from this scope and its children | `cx.header(name, value)` | `cx.header(name, value)` (the value is converted to a string) | `cx.header(name, value)` |
+| `Authorization: Bearer <token>` for the rest of this scope | `cx.bearer(token)` | `cx.bearer(token)` | `cx.bearer(token)` |
+| HTTP Basic credentials for the rest of this scope | `cx.basic(username, password)` | `cx.basic(username, password)` | `cx.basic(username, password)` |
+| Any credentials for the rest of this scope | `cx.auth(#{ type: "login", .. })` | `cx.auth({ type: "login", .. })` | `cx.auth({"type": "login", ..})` |
+
+The auth value has a `type` field and the fields of that type:
+
+| `type` | Other fields | Meaning |
+|---|---|---|
+| `none` | none | No credentials of its own. |
+| `bearer` | `token` | `Authorization: Bearer <token>`. |
+| `basic` | `username`, `password` | `Authorization: Basic ..`. |
+| `header` | `name`, `value` | Any header, for example `X-Api-Key`. |
+| `login` | `username`, `password`, optional `service` | Exchanges the credentials for a token through the login flow of the service. |
+| `client_credentials` | `token_url`, `client_id`, `client_secret`, optional `scope`, `audience`, `basic_auth` | OAuth 2.0 client-credentials grant. `basic_auth: true` sends the client credentials as HTTP Basic instead of form fields. |
+
+String fields may contain `${NAME}` placeholders. They are resolved from run variables or the environment when a request is sent. A value that does not match one of these shapes fails with `invalid auth: ..`.
+
+### Values, fixtures and variables
+
+| Method | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Read a fixture or a stored value from this scope or a parent scope | `cx.get(key)`, `()` if missing | `cx.get(key)`, `null` if missing | `cx.get(key)`, `None` if missing |
+| Store a JSON value in the current scope | `cx.set(key, value)` | `cx.set(key, value)` (`undefined` is stored as `null`) | `cx.set(key, value)` |
+| Read a variable, fail if it is not set | `cx.env(key)` | `cx.env(key)` | `cx.env(key)` |
+| Read a variable with a default | `cx.env(key, default)` | `cx.env(key, default)` (the default is converted to a string) | `cx.env(key, default)` or `cx.env(key, default=..)` |
+
+Variables come from `--var`, the environment, `.env` files and then `vars:` in the configuration.
+
+### Cleanups, logging, tracing and the rest
+
+| Method | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Run a callback when the current scope ends, last registered first, even if the test failed | `cx.defer(\|cx\| { .. })` | `cx.defer((cx) => { .. })` | `cx.defer(lambda cx: ..)` |
+| Add a line to the log of the current test | `cx.log(value)` (any value, printed as text) | `cx.log(...values)` (strings as they are, other values as JSON, joined with spaces) | `cx.log(msg)` (a string) |
+| Trace context of the current test | `cx.trace()` | `cx.trace()` | `cx.trace()` |
+| Index of the virtual user, 0 in functional runs | `cx.vu()`, `-1` if there is none | `cx.vu()`, `-1` if there is none | `cx.vu()`, `None` if there is none |
+| Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
+
+`cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.
+
+Secrets are masked in `cx.log` output.
+
+## Request options
+
+The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend: a Rhai map, a JavaScript object, or a Python dict or keyword arguments. All keys are optional.
+
+| Key | Meaning |
+|---|---|
+| `path` | Values for the `{placeholders}` in the path template. |
+| `query` | Query string parameters. Strings are sent as they are, other values as JSON text. |
+| `headers` | Request headers. A header given here replaces a run, scope or actor default of the same name. Names are compared without regard to case. |
+| `json` | JSON body. It wins over `form` and `body`. For a contract call it is validated against the pinned spec. |
+| `form` | `application/x-www-form-urlencoded` body. Used when `json` is not set. |
+| `body` | Raw body text. Used when neither `json` nor `form` is set. |
+| `bearer` | Shorthand for an `Authorization: Bearer <token>` header. |
+| `auth` | Credentials for this request. Same shapes as `cx.auth`. |
+| `as` | Send the request as a named actor from the configuration: its service, headers and auth. |
+| `service` | Named service for a raw request (`services:` in the configuration). |
+| `trace` | `false` suppresses the trace headers of this request. `true` forces them even if tracing is disabled. The default is the tracing setting of the run or suite. |
+
+| Example | Rhai | JavaScript | Python |
+|---|---|---|---|
+| JSON body | `cx.op("billing", "createInvoice", #{ json: #{ amount: 4200, currency: "EUR" } })` | `cx.call("billing", "createInvoice", { json: { amount: 4200, currency: "EUR" } })` | `cx.call("billing", "createInvoice", json={"amount": 4200, "currency": "EUR"})` |
+| Path value | `cx.op("billing", "deleteInvoice", #{ path: #{ id: id } })` | `cx.call("billing", "deleteInvoice", { path: { id: id } })` | `cx.call("billing", "deleteInvoice", path={"id": id})` |
+| Another service | `cx.http("GET", "/messages", #{ service: "mail" })` | `cx.http("GET", "/messages", { service: "mail" })` | `cx.http("GET", "/messages", service="mail")` |
+
+## The response object
+
+| Member | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Type | A map | A plain object | `apitest.Response` (read only) |
+| HTTP status code | `r.status` | `r.status` | `r.status` |
+| Response headers, a map with lowercase names | `r.headers` | `r.headers` | `r.headers` |
+| Body: parsed JSON, the text if it was not JSON, null if empty | `r.body` | `r.body` | `r.body`, or `r.json()` which returns the same |
+| Body as text, before JSON parsing | `r.text` | `r.text` | `r.text` |
+| Time from sending the request until the whole body arrived, in milliseconds | `r.elapsed_ms` | `r.elapsed_ms` | `r.elapsed_ms` |
+| `contract:operationId` for a contract call, otherwise null | `r.operation` | `r.operation` | not available |
+| The request as it was sent: `method`, `url`, `headers` | `r.request` | `r.request` | `r.request` |
+| The span the request was sent as: `trace_id`, `span_id`, `sampled`; null if tracing was off for it | `r.trace` | `r.trace` | `r.trace` |
+| Check the status and return the response for chaining | `r.expect(201)` | `r.expect(201)` | `r.expect(201)` |
+| Check the status with a message in front of the error | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` |
+| Text form | not available | not available | `repr(r)` gives `<Response 200>` |
+
+- `r.request.headers` holds every header that went out, including the trace headers and `User-Agent`, with the names as sent. `r.request.url` is the absolute URL without the query string.
+- There is no header lookup method in the script frontends. Response header names are lowercase, so index the map with a lowercase name: `r.headers["content-type"]` (Rhai, JavaScript, Python) or `r.headers.location` (Rhai, JavaScript).
+- A failed `expect` reads `expected status 401, got 200: <first 300 characters of the body>`. With a message it reads `<message>: expected status 401, got 200: <body>`.
+- In Rhai and JavaScript a failed `expect` is a script error. In Python it raises `AssertionError`. Other request failures raise `RuntimeError` in Python.
+- The raw bytes of the body are not passed to scripts.
+
+## Assertions and data helpers
+
+### Assertions
+
+| Helper | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Check a condition | `assert(cond)` | `assert(cond)` | `assert cond` |
+| Check a condition with a message | `assert(cond, "message")` | `assert(cond, "message")` | `assert cond, "message"` |
+| Check equality | `assert_eq(a, b)` | `assertEq(a, b)` | `assert a == b` |
+| Check equality with a message | `assert_eq(a, b, "ids differ")` | `assertEq(a, b, "ids differ")` | `assert a == b, "ids differ"` |
+| Fail the test | `fail("message")` | `throw new Error("message")` | `raise AssertionError("message")` |
+| Check a status | `r.expect(status)` | `r.expect(status)` | `r.expect(status)` |
+
+- Rhai `assert_eq` compares both sides as JSON values. JavaScript `assertEq` compares the `JSON.stringify` text of both sides, so the key order of objects matters there.
+- Rhai `assert` takes a boolean. JavaScript `assert` takes any value and checks that it is truthy.
+- `assert`, `assert_eq`, `assertEq` and `fail` are global functions provided by the frontend. Python uses its own `assert` statement.
+
+### Test data
+
+| Helper | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Unique value `<prefix>-<run>-<n>` | `unique("user")` | `unique("user")` | `apitest.unique("user")` |
+| Unique e-mail address on `example.test` | `unique_email("user")` | `uniqueEmail("user")` | `apitest.unique_email("user")` |
+| Regex capture | `re_capture(text, "token=([\\w-]+)")` | not available (use `text.match(/token=([\w-]+)/)?.[1]`) | not available (use `re.search`) |
+| Current time in UTC, `2026-12-08T14:30:00Z` | `now()` | not available (use `new Date().toISOString()`) | not available (use `datetime.now(timezone.utc)`) |
+| Current date in UTC, `2026-12-08` | `today()` | not available (use `Date`) | not available (use `datetime`) |
+| Date arithmetic | `date_add(today(), #{ days: 1 })` | not available (use `Date`) | not available (use `timedelta`) |
+
+- `unique` values differ across runs, parallel tests and processes.
+- `re_capture` returns the first capture group of the first match, or the whole match if the pattern has no group. Without a match it returns `()`. An invalid pattern is an error.
+- `date_add` takes a date or a date-time as text and a map with any of `days`, `hours`, `minutes` and `seconds`. The amounts are whole numbers and may be negative. Another unit is an error. A date moved by whole days stays a date.
+- These helpers use the clock of the runner. When a test needs the service's notion of now, read the `date` header of a response.
+
+### Output
+
+| Helper | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Print to stderr | `print(value)`, shown with a `[rhai]` prefix | `console.log(...values)`, shown with a `[js]` prefix | `print(..)`, the normal Python function |
+| Debug print | `debug(value)`, shown with a `[rhai debug <position>]` prefix | not available | not available |
+| Secrets masked | Yes | Yes | No. Use `cx.log` for masked output. |
+
+`console` has only `log` in JavaScript.
+
+## Rust only so far
+
+These helpers exist in the Rust API but not in the script frontends:
+
+- `eventually!`, which retries a block until it passes or a timeout ends. Tracked in [issue 15](https://github.com/sunsided/apitest/issues/15).
+- Actors (`Actor`) with their own service, headers and credentials. Scripts can use the `as` and `service` request options instead.
+- `step`, which names, times and reports a part of a test.
+- `rollback` and `undo`, which register the request that reverts a call. Scripts use `cx.defer`.
+- Partial JSON matching: `expect_json`, `json_includes` and `assert_json!`.
+- Typed body access by JSON pointer: `Response::get`, `Response::pointer` and `Response::json`.
+- `Response::header`, the header lookup that ignores case.
+- The raw body bytes (`Response::bytes`).
+- `links` and `link_containing`, which find `http(s)` links in a text, and `visit`, which fetches an absolute URL and follows redirects.
+
+Helpers that exist in some script frontends only:
+
+- `re_capture`, `now`, `today` and `date_add` are Rhai only. JavaScript and Python have their own regular expressions and dates.
+- `fail` and `debug` are Rhai only.
+- `cx.path`, `Response.json()` and running a suite from the script (`run`, `check`, `load`) are Python only.
+- `r.operation` is missing in Python.
+- The `serial` test option and the `before_all` / `after_all` hook names are missing in Python.
+
+## Rhai notes
+
+- `call` is a reserved word in Rhai. Contract calls are therefore `cx.op(contract, operation, opts)`. JavaScript and Python accept `cx.op` too, so a suite reads the same in all three.
+- The file must end with its suite expression: `s` for one suite or `[a, b]` for several. Without it the load fails with ``a .rhai suite file must evaluate to a suite (end the script with `s`) or an array of suites``.
+- Builder methods return nothing, so they cannot be chained.
+- A closure passed to `cx.defer` receives its own `cx` argument: `cx.defer(|cx| { .. })`.
+- A missing value reads as `()`, for example from `cx.get` or `re_capture`.
+
+## Troubleshooting
+
+- If a permission granted moments ago still answers 403, the service may cache authorization server-side. Wait out the cache or grant the permission before the run starts.

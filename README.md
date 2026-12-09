@@ -461,6 +461,8 @@ Every request carries trace context unless you opt out. W3C Trace Context is the
 
 ## The same suite in four languages
 
+The [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md) lists every function of the Rhai, JavaScript and Python frontends side by side.
+
 ### Rust suite
 
 Attribute macros and actors; the builder API also exists.
