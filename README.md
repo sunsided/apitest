@@ -403,6 +403,22 @@ actors:
       client_secret: "${REPORTING_SECRET}"
 ```
 
+### Response signatures
+
+Rust suites can check HTTP message signatures (RFC 9421) on responses. `resp.verify_signature(&keys)?` reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components (`@status`, header fields, `;req` header fields of the request, and `@method`, `@scheme`, `@authority` and `@path` of the request, with or without `;req`) and verifies each signature with the key its `keyid` names:
+
+```rust
+use apitest::signature::{KeyAlgorithm, SigningKey, SigningKeys};
+
+let keys = SigningKeys::from([("5c99a490".to_string(), SigningKey {
+    alg: KeyAlgorithm::Ed25519,
+    key: "MCowBQYDK2VwAyEA…".into(), // PEM, or base64 of the SPKI DER or the raw key
+})]);
+resp.verify_signature(&keys)?;
+```
+
+The algorithms are `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, `rsa-v1_5-sha256` and `hmac-sha256` (the key is the shared secret in base64, masked in reports), and the post-quantum ML-DSA (FIPS 204) as `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`, which are not in the RFC 9421 registry yet and so are named by the key. A signature whose `alg` differs from the key's, a `created` time in the future, a passed `expires` time, an unknown `keyid` and a missing covered header fail with the reason; an invalid signature fails with the signature base it was checked over. `@query`, `@query-param`, `@target-uri` and `@request-target` are refused, since the request's query string is not recorded. A signature only protects the body if it covers `content-digest`; check that with `verify_digest` below.
+
 ### Response digests
 
 Rust suites can check the digest a service sends with its response. `resp.verify_digest()?` recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
