@@ -44,6 +44,28 @@ pub fn unique_email(prefix: &str) -> String {
     format!("{}@example.test", unique(prefix))
 }
 
+/// The first match of the regular expression `pattern` in `text`: its first
+/// capture group if it has one, else the whole match. `None` without a match.
+///
+/// `capture(mail, r"token=([\w-]+)")` pulls the token out of a mailed link.
+///
+/// The pattern is compiled on every call, which is nothing next to the
+/// request a test makes around it. In a loop over many texts, build a
+/// `regex::Regex` once and use it directly.
+///
+/// # Errors
+///
+/// Fails if `pattern` is not a valid regular expression.
+pub fn capture(text: &str, pattern: &str) -> Result<Option<String>> {
+    let re = regex::Regex::new(pattern).map_err(|e| anyhow!("invalid pattern: {e}"))?;
+
+    Ok(re.captures(text).and_then(|c| {
+        c.get(1)
+            .or_else(|| c.get(0))
+            .map(|m| m.as_str().to_string())
+    }))
+}
+
 /// All `http(s)://` links in a text (plain text, HTML or JSON-escaped).
 ///
 /// A link ends at whitespace, a quote, `<`, `>`, `)`, `]` or a backslash;

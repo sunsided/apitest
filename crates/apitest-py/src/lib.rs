@@ -607,6 +607,18 @@ impl PySuite {
     }
 }
 
+/// A value unique across this run and concurrent runs: `prefix-<run>-<n>`.
+#[pyfunction]
+fn unique(prefix: &str) -> String {
+    apitest::dsl::unique(prefix)
+}
+
+/// A unique e-mail address on the reserved `.test` TLD.
+#[pyfunction]
+fn unique_email(prefix: &str) -> String {
+    apitest::dsl::unique_email(prefix)
+}
+
 /// The `apitest._native` extension module.
 #[pymodule]
 #[pyo3(name = "_native")]
@@ -614,5 +626,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySuite>()?;
     m.add_class::<PyCtx>()?;
     m.add_class::<PyResponse>()?;
+    m.add_function(wrap_pyfunction!(unique, m)?)?;
+    m.add_function(wrap_pyfunction!(unique_email, m)?)?;
     Ok(())
 }
