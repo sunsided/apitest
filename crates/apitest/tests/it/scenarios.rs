@@ -830,6 +830,35 @@ async fn a_suite_without_selected_tests_does_not_run() {
     assert!(report.render().contains("PASSED"), "{}", report.render());
 }
 
+/// An exact selection runs only the named harness ids, not every test whose
+/// name contains one; setting it together with `only` fails the run setup
+/// instead of picking one of them.
+#[tokio::test]
+async fn exact_selection_runs_only_the_named_tests() {
+    let suite = Suite::new("invoices")
+        .test("create", |_cx| async { Ok(()) })
+        .test("create_invoice_twice", |_cx| async { Ok(()) });
+    let mut c = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    c.select = apitest::Selection::Exact(["invoices::create".to_string()].into());
+
+    let report = run_suite(&suite, &c).await;
+    let names: Vec<_> = report.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["create"]);
+    assert!(report.passed(), "{}", report.render());
+
+    c.only = vec!["create".into()];
+    let report = run_suite(&suite, &c).await;
+    assert_eq!(report.tests.len(), 2);
+    assert!(
+        report
+            .tests
+            .iter()
+            .all(|t| matches!(t.outcome, Outcome::Skipped { .. }))
+    );
+    let error = report.setup_error.as_deref().unwrap_or_default();
+    assert!(error.contains("`only` and `select`"), "{error}");
+}
+
 /// JavaScript `assertEq` compares JSON values: object members in any order,
 /// array elements in order, and the failure shows both sides as JSON.
 #[tokio::test(flavor = "multi_thread")]

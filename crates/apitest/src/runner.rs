@@ -14,6 +14,7 @@
 
 mod drift;
 mod run_fixtures;
+mod selection;
 mod vars;
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +37,7 @@ use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
 pub use run_fixtures::RunFixtures;
+pub use selection::Selection;
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -76,7 +78,11 @@ pub struct RunConfig {
     /// (live plus every named target). Empty means `["live"]`.
     pub drift_against: Vec<String>,
     /// Only run tests whose name contains one of these substrings (empty = all).
+    /// Kept for `--only`; setting it together with [`RunConfig::select`] fails
+    /// the run (see [`RunConfig::selection`]).
     pub only: Vec<String>,
+    /// Which tests the run runs; [`Selection::Exact`] picks tests by harness id.
+    pub select: Selection,
     /// Upper bound for concurrently running `parallel` tests.
     pub max_parallel: usize,
     /// Suppress `cx.log` output.
@@ -118,6 +124,7 @@ impl Default for RunConfig {
             drift_targets: BTreeMap::new(),
             drift_against: vec![],
             only: vec![],
+            select: Selection::All,
             max_parallel: std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
             quiet: false,
             drift_cache: None,
@@ -690,13 +697,13 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     report
 }
 
-/// Whether test `i` matches [`RunConfig::only`] (every test does if it is empty).
-fn matches_only(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
-    cfg.only.is_empty()
-        || cfg
-            .only
-            .iter()
-            .any(|f| suite.tests[i].name.contains(f.as_str()))
+/// Whether test `i` is in the run's [`RunConfig::selection`]. A conflicting
+/// selection selects every test, so the run setup that rejects it
+/// (`RunFixtures::setup`) skips them all with its error.
+fn selected(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
+    cfg.selection()
+        .unwrap_or_default()
+        .selects(suite, &suite.tests[i])
 }
 
 /// The [`Outcome::Skipped`] reason of an interactive test the run's policy
@@ -708,15 +715,15 @@ fn held_back(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
     suite.tests[i].opts.interactive && cfg.interactive != InteractivePolicy::Ask
 }
 
-/// Indices of the tests that run: those matching [`RunConfig::only`], less
+/// Indices of the tests that run: those in the run's [`RunConfig::selection`], less
 /// the interactive ones the run's policy holds back.
 fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
     (0..suite.tests.len())
-        .filter(|&i| matches_only(suite, cfg, i) && !held_back(suite, cfg, i))
+        .filter(|&i| selected(suite, cfg, i) && !held_back(suite, cfg, i))
         .collect()
 }
 
-/// Adds a report for every interactive test matching [`RunConfig::only`] that
+/// Adds a report for every selected interactive test that
 /// the run's policy holds back: skipped under `skip`, failed under `fail`.
 /// Reports stay in the suite's test order.
 fn add_held_back(suite: &Suite, cfg: &RunConfig, report: &mut SuiteReport) {
@@ -731,7 +738,7 @@ fn add_held_back(suite: &Suite, cfg: &RunConfig, report: &mut SuiteReport) {
         },
     };
     let held: Vec<usize> = (0..suite.tests.len())
-        .filter(|&i| matches_only(suite, cfg, i) && held_back(suite, cfg, i))
+        .filter(|&i| selected(suite, cfg, i) && held_back(suite, cfg, i))
         .collect();
     if held.is_empty() {
         return;
@@ -746,7 +753,7 @@ fn add_held_back(suite: &Suite, cfg: &RunConfig, report: &mut SuiteReport) {
         .sort_by_key(|t| suite.tests.iter().position(|c| c.name == t.name));
 }
 
-/// Whether the run would run any test of `suite` (see [`RunConfig::only`]);
+/// Whether the run would run any test of `suite` (see [`RunConfig::selection`]);
 /// interactive tests the run's policy holds back do not count.
 #[must_use]
 pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
