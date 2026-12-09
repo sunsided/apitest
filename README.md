@@ -113,6 +113,16 @@ run teardown                                      (LIFO)
 ```
 
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
+- A fixture setup that fails partway leaves no teardown, but it does not have to leave half-built state: a cleanup registered inside the setup (`cx.defer(..)`, `undo(..)`, a request's rollback) belongs to the fixture's scope and runs when that scope ends, also when a later step of the same setup fails. So register the cleanup of each thing right after creating it, and keep the fixture's teardown for what only makes sense once the whole setup stood.
+
+  ```rhai
+  s.fixture("account", "suite", |cx| {
+    let id = cx.http("POST", "/accounts", #{ json: #{ email: unique_email("a") } }).expect(201).body.id;
+    cx.defer(|cx| { cx.http("DELETE", `/accounts/${id}`).expect(204); });   // runs even if the next line fails
+    cx.http("POST", `/accounts/${id}/confirm`).expect(204);
+    id
+  });
+  ```
 - A failed cleanup fails the test (`passed with cleanup errors` is not a pass).
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
 - A suite in which a filter (`--only`, a libtest filter) selects no test does not run at all: no drift check, no fixtures, no hooks. The console says `no test selected, suite not run` instead of a verdict, and the JSON report marks the suite with `"not_run": true`. It still counts as passed, since a filter that leaves a suite out is not a failure.
