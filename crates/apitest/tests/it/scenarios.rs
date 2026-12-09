@@ -860,7 +860,11 @@ async fn scripts_have_test_data_helpers() {
             assert(re_capture(mail, "code=(\\d+)") == ());
         });
         s.test("dates", |cx| {
-            assert(now().starts_with(today()) || now().starts_with(today()));
+            // Midnight may fall between the calls.
+            let before = today();
+            let n = now();
+            assert(n.starts_with(before) || n.starts_with(today()), n);
+            assert_eq(date_add(n, #{ days: 1, hours: -24 }), n);
             assert_eq(date_add("2024-02-28", #{ days: 2 }), "2024-03-01");
             assert_eq(date_add("2026-12-31T23:00:00Z", #{ hours: 1, minutes: 30 }), "2027-01-01T00:30:00Z");
         });

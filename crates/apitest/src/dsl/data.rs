@@ -49,6 +49,10 @@ pub fn unique_email(prefix: &str) -> String {
 ///
 /// `capture(mail, r"token=([\w-]+)")` pulls the token out of a mailed link.
 ///
+/// The pattern is compiled on every call, which is nothing next to the
+/// request a test makes around it. In a loop over many texts, build a
+/// `regex::Regex` once and use it directly.
+///
 /// # Errors
 ///
 /// Fails if `pattern` is not a valid regular expression.

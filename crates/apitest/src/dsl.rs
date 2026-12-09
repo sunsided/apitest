@@ -43,4 +43,5 @@ pub use data::{capture, link_containing, links, unique, unique_email};
 pub use helpers::Retry;
 pub use helpers::{actor, current_trace, cx, defer, env, step, undo, visit};
 pub use json::{AsJson, json_includes};
+pub(crate) use time::unit_seconds;
 pub use time::{date_add, now, today};

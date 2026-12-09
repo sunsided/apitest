@@ -11,6 +11,18 @@ use anyhow::{Context as _, Result, bail};
 /// Seconds in a day.
 const DAY: i64 = 86_400;
 
+/// The seconds in one of the units [`date_add`] is asked for by name in the
+/// script frontends: `days`, `hours`, `minutes`, `seconds`.
+pub(crate) fn unit_seconds(unit: &str) -> Option<i64> {
+    match unit {
+        "days" => Some(DAY),
+        "hours" => Some(3600),
+        "minutes" => Some(60),
+        "seconds" => Some(1),
+        _ => None,
+    }
+}
+
 /// The current time in UTC, to the second: `2026-12-08T14:30:00Z`.
 #[must_use]
 pub fn now() -> String {
@@ -27,23 +39,34 @@ pub fn today() -> String {
 ///
 /// `when` is a date (`2026-12-08`) or a UTC time (`2026-12-08T14:30:00Z`).
 /// A date moved by whole days stays a date; everything else comes back as a
-/// time.
+/// time, so a time never loses its hour and a date moved by two hours gains
+/// one.
 ///
 /// # Errors
 ///
-/// Fails if `when` is neither form, or names a day or time that does not
-/// exist.
+/// Fails if `when` is neither form, names a day or time that does not exist,
+/// or the result leaves the years 0000 to 9999, which the two forms cannot
+/// write.
 pub fn date_add(when: &str, seconds: i64) -> Result<String> {
     let (at, is_date) = parse(when).with_context(|| {
         format!("'{when}' is not a date (2026-12-08) or a UTC time (2026-12-08T14:30:00Z)")
     })?;
-    let moved = at + seconds;
+    let moved = at
+        .checked_add(seconds)
+        .filter(|m| (FIRST_DAY * DAY..(LAST_DAY + 1) * DAY).contains(m))
+        .with_context(|| format!("'{when}' moved by {seconds} s leaves the years 0000 to 9999"))?;
     if is_date && seconds % DAY == 0 {
         Ok(date(moved.div_euclid(DAY)))
     } else {
         Ok(date_time(moved))
     }
 }
+
+/// Day number of 0000-01-01, the first day the text forms can write.
+const FIRST_DAY: i64 = -719_528;
+
+/// Day number of 9999-12-31, the last day the text forms can write.
+const LAST_DAY: i64 = 2_932_896;
 
 /// Seconds since the Unix epoch.
 fn unix_now() -> i64 {
@@ -154,8 +177,10 @@ mod tests {
         assert_eq!(date(-1), "1969-12-31");
         assert_eq!(date(19_782), "2024-02-29");
         assert_eq!(date_time(1_709_210_096), "2024-02-29T12:34:56Z");
-        // Every day of four centuries survives the round trip.
-        for days in -80_000..80_000 {
+        assert_eq!(date(FIRST_DAY), "0000-01-01");
+        assert_eq!(date(LAST_DAY), "9999-12-31");
+        // Every day the forms can write survives the round trip.
+        for days in FIRST_DAY..=LAST_DAY {
             let text = date(days);
             let [y, m, d] = numbers::<3>(&text, '-', [4, 2, 2]).unwrap();
             assert_eq!(day_number(y, m, d), days, "{text}");
@@ -176,6 +201,27 @@ mod tests {
             date_add("2026-12-31T23:30:00Z", 3600).unwrap(),
             "2027-01-01T00:30:00Z"
         );
+        // A time keeps its hour when moved by whole days.
+        assert_eq!(
+            date_add("2026-12-08T14:30:00Z", DAY).unwrap(),
+            "2026-12-09T14:30:00Z"
+        );
+    }
+
+    #[test]
+    fn results_stay_within_the_years_the_forms_can_write() {
+        assert_eq!(date_add("0000-01-02", -DAY).unwrap(), "0000-01-01");
+        assert_eq!(date_add("9999-12-30", DAY).unwrap(), "9999-12-31");
+        for (when, by) in [
+            ("0000-01-01", -DAY),
+            ("0000-01-01T00:00:00Z", -1),
+            ("9999-12-31", DAY),
+            ("9999-12-31T23:59:59Z", 1),
+            ("2026-01-01", i64::MAX),
+        ] {
+            let e = date_add(when, by).unwrap_err().to_string();
+            assert!(e.contains("leaves the years"), "{when}: {e}");
+        }
     }
 
     #[test]
@@ -196,9 +242,10 @@ mod tests {
 
     #[test]
     fn now_and_today_are_the_same_day() {
-        // Unless midnight falls between the two calls.
-        let (n, t) = (now(), today());
-        assert!(n.starts_with(&t) || now().starts_with(&today()), "{n} {t}");
+        // Midnight may fall between the calls, so the time is of the day
+        // read before it or of the day read after it.
+        let (before, n, after) = (today(), now(), today());
+        assert!(n.starts_with(&before) || n.starts_with(&after), "{n}");
         assert_eq!(date_add(&n, 0).unwrap(), n);
     }
 }

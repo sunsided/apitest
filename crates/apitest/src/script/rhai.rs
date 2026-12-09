@@ -372,22 +372,19 @@ fn register_data_api(engine: &mut Engine) {
         .register_fn("date_add", |when: &str, by: Map| -> RResult<String> {
             let mut seconds = 0;
             for (unit, amount) in &by {
-                let each = match unit.as_str() {
-                    "days" => 86_400,
-                    "hours" => 3600,
-                    "minutes" => 60,
-                    "seconds" => 1,
-                    other => {
-                        return Err(format!(
-                            "date_add: unknown unit '{other}' (days, hours, minutes, seconds)"
-                        )
-                        .into());
-                    }
+                let Some(each) = crate::dsl::unit_seconds(unit) else {
+                    return Err(format!(
+                        "date_add: unknown unit '{unit}' (days, hours, minutes, seconds)"
+                    )
+                    .into());
                 };
                 let amount = amount
                     .as_int()
                     .map_err(|t| format!("date_add: {unit} must be a whole number, not {t}"))?;
-                seconds += amount * each;
+                seconds = amount
+                    .checked_mul(each)
+                    .and_then(|s| s.checked_add(seconds))
+                    .ok_or("date_add: the amount is too large")?;
             }
 
             crate::dsl::date_add(when, seconds).map_err(|e| format!("date_add: {e:#}").into())
