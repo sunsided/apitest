@@ -18,6 +18,7 @@
 //! legacy headers, not to protect anything. Use SHA-256 or SHA-512 where the
 //! choice is yours.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use anyhow::{Result, anyhow, bail};
@@ -119,39 +120,56 @@ impl Response {
     /// carries no digest with a known algorithm, since then nothing was
     /// checked.
     pub fn verify_digest(&self) -> Result<()> {
-        let mut checked = 0;
-        for name in ["Content-Digest", "Repr-Digest", "Digest", "Content-MD5"] {
-            let Some(value) = self.header(name) else {
+        verify(&self.headers, &self.bytes)
+    }
+}
+
+/// [`Response::verify_digest`] over a response's `headers` (names in any
+/// case) and its body `bytes`, for responses that reached a script as values.
+///
+/// # Errors
+///
+/// Like [`Response::verify_digest`].
+pub fn verify(headers: &BTreeMap<String, String>, bytes: &[u8]) -> Result<()> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+
+    let mut checked = 0;
+    for name in ["Content-Digest", "Repr-Digest", "Digest", "Content-MD5"] {
+        let Some(value) = header(name) else {
+            continue;
+        };
+
+        let listed = if name == "Content-MD5" {
+            vec![("md5", value.trim())]
+        } else {
+            digest_members(name, value)?
+        };
+        for (label, expected) in listed {
+            let Ok(algorithm) = label.parse::<Algorithm>() else {
                 continue;
             };
 
-            let listed = if name == "Content-MD5" {
-                vec![("md5", value.trim())]
-            } else {
-                digest_members(name, value)?
-            };
-            for (label, expected) in listed {
-                let Ok(algorithm) = label.parse::<Algorithm>() else {
-                    continue;
-                };
-
-                let actual = base64(&hash(algorithm, &self.bytes));
-                if actual != expected {
-                    bail!("{name} {label} mismatch: expected {expected}, got {actual}");
-                }
-
-                checked += 1;
+            let actual = base64(&hash(algorithm, bytes));
+            if actual != expected {
+                bail!("{name} {label} mismatch: expected {expected}, got {actual}");
             }
-        }
 
-        if checked == 0 {
-            bail!(
-                "no digest to verify: the response has no Content-Digest, Repr-Digest, Digest or Content-MD5 header with a known algorithm"
-            );
+            checked += 1;
         }
-
-        Ok(())
     }
+
+    if checked == 0 {
+        bail!(
+            "no digest to verify: the response has no Content-Digest, Repr-Digest, Digest or Content-MD5 header with a known algorithm"
+        );
+    }
+
+    Ok(())
 }
 
 /// The `(algorithm, base64 digest)` members of a digest header value:

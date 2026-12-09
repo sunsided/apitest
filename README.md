@@ -405,13 +405,21 @@ actors:
 
 ### Response digests
 
-Rust suites can check the digest a service sends with its response. `resp.verify_digest()?` recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
+Suites can check the digest a service sends with its response. `resp.verify_digest()?` in Rust (`r.verify_digest()` in Rhai and Python, `r.verifyDigest()` in JavaScript) recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
 
 ```text
 Content-Digest sha-512 mismatch: expected 37SFv8q3…, got WZDPaVn/…
 ```
 
-For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. The script frontends do not have these yet.
+For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. Scripts have the same, on the body bytes as `r.bytes` (a Rhai `Blob`, a JavaScript `Uint8Array`, Python `bytes`):
+
+```js
+const r = cx.http("GET", "/orders/42").expect(200);
+const sig = base64(hmac("sha-256", cx.env("WEBHOOK_SECRET"), r.bytes));
+assertEq(r.headers["x-signature"], sig);
+```
+
+The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-and-hmacs) for each frontend.
 
 ### Second factor: TOTP codes
 

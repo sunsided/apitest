@@ -197,19 +197,36 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Response headers, a map with lowercase names | `r.headers` | `r.headers` | `r.headers` |
 | Body: parsed JSON, the text if it was not JSON, null if empty | `r.body` | `r.body` | `r.body`, or `r.json()` which returns the same |
 | Body as text, before JSON parsing | `r.text` | `r.text` | `r.text` |
+| Body exactly as received | `r.bytes` (a `Blob`) | `r.bytes` (a `Uint8Array`, not enumerable) | `r.bytes` (`bytes`) |
 | Time from sending the request until the whole body arrived, in milliseconds | `r.elapsed_ms` | `r.elapsed_ms` | `r.elapsed_ms` |
 | `contract:operationId` for a contract call, otherwise null | `r.operation` | `r.operation` | not available |
 | The request as it was sent: `method`, `url`, `headers` | `r.request` | `r.request` | `r.request` |
 | The span the request was sent as: `trace_id`, `span_id`, `sampled`; null if tracing was off for it | `r.trace` | `r.trace` | `r.trace` |
 | Check the status and return the response for chaining | `r.expect(201)` | `r.expect(201)` | `r.expect(201)` |
 | Check the status with a message in front of the error | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` |
+| Check the `Content-Digest`, `Repr-Digest`, `Digest` or `Content-MD5` header against the body bytes | `r.verify_digest()` | `r.verifyDigest()` | `r.verify_digest()` |
 | Text form | not available | not available | `repr(r)` gives `<Response 200>` |
 
 - `r.request.headers` holds every header that went out, including the trace headers and `User-Agent`, with the names as sent. `r.request.url` is the absolute URL without the query string.
 - There is no header lookup method in the script frontends. Response header names are lowercase, so index the map with a lowercase name: `r.headers["content-type"]` (Rhai, JavaScript, Python) or `r.headers.location` (Rhai, JavaScript).
 - A failed `expect` reads `expected status 401, got 200: <first 300 characters of the body>`. With a message it reads `<message>: expected status 401, got 200: <body>`.
 - In Rhai and JavaScript a failed `expect` is a script error. In Python it raises `AssertionError`. Other request failures raise `RuntimeError` in Python.
-- The raw bytes of the body are not passed to scripts.
+- `r.bytes` holds the body before any decoding, also when it is not text. In Rhai, a value that holds a `Blob` becomes an array of byte values when it is stored with `cx.set` or compared with `assert_eq`; in JavaScript, `JSON.stringify(r)` leaves `bytes` out.
+- `verify_digest` / `verifyDigest` fails with `Content-Digest sha-256 mismatch: expected …, got …` and when the response carries no digest with a known algorithm (`sha-256`, `sha-512`, `sha`, `md5`), since then nothing was checked. A failure is a script error in Rhai and JavaScript and raises `AssertionError` in Python.
+
+### Hashes and HMACs
+
+| Helper | Rhai | JavaScript | Python |
+|---|---|---|---|
+| Hash of the data | `hash("sha-256", data)` (a `Blob`) | `hash("sha-256", data)` (a `Uint8Array`) | `apitest.hash("sha-256", data)` (`bytes`) |
+| HMAC of the data under a key | `hmac("sha-256", key, data)` | `hmac("sha-256", key, data)` | `apitest.hmac("sha-256", key, data)` |
+| Lowercase hex | `hex(bytes)` | `hex(bytes)` | `apitest.hex(data)` |
+| Base64 with padding, as digest headers use it | `base64(bytes)` | `base64(bytes)` | `apitest.base64(data)` |
+
+- The algorithm is always named: `md5`, `sha-1`, `sha-256` or `sha-512`, in any case and with or without the dash. There is no default, since it has to match what the service does. An unknown name is an error.
+- `data` and `key` are a string (used as UTF-8) or bytes: a `Blob` in Rhai, a `Uint8Array` in JavaScript, `bytes` or `bytearray` in Python. Rhai `hex` and `base64` take a `Blob` (`"text".to_blob()` for a string); the JavaScript and Python ones take text too.
+- An HMAC key that is text of at least 4 characters is registered with the run's redactor, so it is masked in logs, errors and reports. That happens inside fixtures, hooks, tests and cleanups; a key used at the top level of a script file is not registered.
+- In Python, `hash`, `hex`, `hmac` and `base64` are not in `apitest.__all__`, so `from apitest import *` does not shadow the builtins `hash` and `hex`. Call them as `apitest.hash(..)`.
 
 ## Assertions and data helpers
 
@@ -266,7 +283,6 @@ These helpers exist in the Rust API but not in the script frontends:
 - Partial JSON matching: `expect_json`, `json_includes` and `assert_json!`.
 - Typed body access by JSON pointer: `Response::get`, `Response::pointer` and `Response::json`.
 - `Response::header`, the header lookup that ignores case.
-- The raw body bytes (`Response::bytes`), and with them `Response::verify_digest` and the hashes and HMACs of `apitest::digest`.
 - `links` and `link_containing`, which find `http(s)` links in a text, and `visit`, which fetches an absolute URL and follows redirects.
 
 Helpers that exist in some script frontends only:
