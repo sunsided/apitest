@@ -1,8 +1,9 @@
 //! `apitest` command-line runner.
 //!
 //! Exit codes: `0` when everything passed, `1` when a test, threshold or
-//! contract check failed (or `apitest call` got an unexpected status), `2` when
-//! the run itself could not be carried out.
+//! contract check failed (or `apitest call` got an unexpected status, or
+//! `apitest run` was cancelled with Ctrl-C), `2` when the run itself could
+//! not be carried out. A second Ctrl-C exits at once with `130`.
 
 #![forbid(unsafe_code)]
 
@@ -616,6 +617,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
+    cancel_on_ctrl_c(cfg.cancel.clone());
     let color = use_color(color, &std::io::stdout());
     // No test selected: nothing to set up for.
     let selected = suites.iter().any(|s| selects_tests(s, &cfg));
@@ -656,7 +658,24 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         eprintln!("updated {}", l.display());
     }
 
-    Ok(torn_down && reports.iter().all(apitest::SuiteReport::passed))
+    let cancelled = cfg.cancel.is_cancelled();
+    Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// Cancels the run on the first Ctrl-C, so its cleanups still run, and
+/// exits at once with `130` on the second.
+fn cancel_on_ctrl_c(cancel: apitest::Cancel) {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+
+        cancel.cancel();
+        eprintln!("cancelled: finishing cleanups (press Ctrl-C again to exit at once)");
+        if tokio::signal::ctrl_c().await.is_ok() {
+            std::process::exit(130);
+        }
+    });
 }
 
 /// Runs the suites of `apitest run` after the run setup, printing each report,

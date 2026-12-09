@@ -169,7 +169,7 @@ Plan::new(cfg)
 
 They follow the same rules, with the state in `.apitest/` of the package (`Plan::state_dir` moves it, `Plan::stale` sets the policy). Closures can't be recorded, so cleaning up after an aborted run uses the plan's current teardown steps. `APITEST_PHASE=setup cargo test --test api` and `APITEST_PHASE=teardown cargo test --test api` run one half on their own. For nextest see [below](#nextest).
 
-Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
+Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. Ctrl-C in `apitest run` cancels the run's suites but still runs the teardown steps (see [Cancelling a run](https://github.com/sunsided/apitest#cancelling-a-run)); a killed run is cleaned up by the next start.
 
 **Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step, but the `finally` checks still run: the run setup they check against is in place.
 
@@ -1092,7 +1092,11 @@ drift:
       billing: specs/billing-2.0.yaml
 ```
 
-Exit codes: 0 passed, 1 tests or thresholds failed, 2 usage or config error.
+Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 usage or config error, 130 after a second Ctrl-C.
+
+### Cancelling a run
+
+The first Ctrl-C in `apitest run` cancels the run: no further test starts, running test bodies get 5 seconds to finish and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.
 
 ### Terminal diagnostics
 
@@ -1223,7 +1227,6 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Report-only drift targets.** Every selected target gates the suite today. A per-target `fail: false` would let `dev` report drift without blocking the run.
 - **Per-test contract usage.** The lockfile records usage per contract; recording it per test would make "which tests depend on X" queries possible.
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
-- **Ctrl-C.** Cleanups currently run on normal completion, failures, panics and timeouts, but not on SIGINT. That needs a cancellation token threaded through the runner.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
 - **Terminal UI.** An optional `apitest tui`: a visual runner and rerunner with live timings, baselines from earlier runs and watch mode, plus views for `call`, contract drift, load and variables. It builds on a live event stream from the runner, which also gives `apitest run --events ndjson`. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).

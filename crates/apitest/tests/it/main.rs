@@ -3,6 +3,7 @@
 //! Modules that need optional features are compiled only when those features are on, so the
 //! property tests still run in lean builds.
 
+mod cancel;
 #[cfg(all(feature = "axum", feature = "cucumber"))]
 mod cucumber;
 /// The billing service under test, shared by the modules that run suites against it.

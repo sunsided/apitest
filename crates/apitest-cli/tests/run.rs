@@ -233,3 +233,82 @@ fn events_go_to_a_file_and_quiet_drops_cx_log() {
     assert_eq!(logs[0]["line"], "[rhai] printed ***");
     assert_eq!(ev.last().unwrap()["event"], "run_finished");
 }
+
+/// Runs `apitest run --events ndjson` in `dir`, sends it SIGINT once its
+/// stderr shows `[rhai] started`, and returns its exit code and stderr.
+#[cfg(unix)]
+fn run_until_sigint(dir: &Path) -> (Option<i32>, String) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(dir)
+        .args(["run", "--var", "KEY=k", "--events", "ndjson"])
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = String::new();
+    let mut signalled = false;
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        let line = line.unwrap();
+        err.push_str(&line);
+        err.push('\n');
+        if !signalled && line.contains("[rhai] started") {
+            let pid = child.id().to_string();
+            let kill = Command::new("kill").args(["-INT", &pid]).status();
+            assert!(kill.unwrap().success());
+            signalled = true;
+        }
+    }
+
+    assert!(signalled, "{err}");
+    (child.wait().unwrap().code(), err)
+}
+
+/// Ctrl-C (SIGINT) cancels the run: the running test's cleanup still runs,
+/// the running test and the later one report `cancelled`, the event stream
+/// ends with a cancelled `RunFinished` and the exit code is 1.
+#[cfg(unix)]
+#[test]
+fn sigint_cancels_the_run_and_still_runs_cleanups() {
+    let p = project("sigint");
+    std::fs::write(
+        p.0.join("leak.rhai"),
+        r#"
+        let s = suite("cancel");
+        s.test("long", |cx| {
+            cx.defer(|cx| { print("cleaned up"); });
+            print("started");
+            sleep(60000);
+        });
+        s.test("later", |cx| { print("later ran"); });
+        s
+        "#,
+    )
+    .unwrap();
+
+    let (code, err) = run_until_sigint(&p.0);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("finishing cleanups"), "{err}");
+    let ev = events(&err);
+    let logs: Vec<&str> = ev
+        .iter()
+        .filter(|e| e["event"] == "log")
+        .filter_map(|e| e["line"].as_str())
+        .collect();
+    assert!(logs.contains(&"[rhai] cleaned up"), "{err}");
+    assert!(!logs.contains(&"[rhai] later ran"), "{err}");
+    let skipped: Vec<&str> = ev
+        .iter()
+        .filter(|e| e["event"] == "test_finished")
+        .filter_map(|e| e["report"]["outcome"]["reason"].as_str())
+        .collect();
+    assert_eq!(skipped, ["cancelled", "cancelled"], "{err}");
+    assert_eq!(
+        ev.last().unwrap()["outcome"]["status"],
+        "cancelled",
+        "{err}"
+    );
+}

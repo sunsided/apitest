@@ -12,6 +12,7 @@
 //!     td --> lock[update lockfile]
 //! ```
 
+mod cancel;
 mod drift;
 mod run_fixtures;
 mod selection;
@@ -37,6 +38,8 @@ use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
+pub use cancel::Cancel;
+use cancel::{CANCELLED, Cancelled};
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
 
@@ -113,6 +116,11 @@ pub struct RunConfig {
     /// Receives run events as they happen (see [`crate::events`]). `None`
     /// (the default) costs nothing.
     pub events: Option<crate::events::EventSink>,
+    /// Cancels the run when [`Cancel::cancel`] is called on it or a clone.
+    pub cancel: Cancel,
+    /// How long running test bodies may go on after the run was cancelled
+    /// before they are dropped (default: 5 s).
+    pub cancel_grace: Duration,
 }
 
 impl Default for RunConfig {
@@ -144,6 +152,8 @@ impl Default for RunConfig {
             signing_keys: BTreeMap::new(),
             interactive: crate::interactive::InteractivePolicy::Skip,
             events: None,
+            cancel: Cancel::default(),
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
@@ -521,7 +531,7 @@ pub(crate) async fn run_test(
 
     if result.is_ok() {
         let timeout = test.opts.timeout.unwrap_or(cfg.test_timeout);
-        result = guarded(&cx, (test.body)(cx.clone()), timeout).await;
+        result = guarded(&cx, cancellable(&cfg, (test.body)(cx.clone())), timeout).await;
     }
 
     let mut teardown_errors = vec![];
@@ -537,6 +547,29 @@ pub(crate) async fn run_test(
     }
 
     (result, teardown_errors, cx.take_steps())
+}
+
+/// `body`, unless the run is cancelled: then it is not started, or, if it
+/// runs, dropped after [`RunConfig::cancel_grace`] with a [`Cancelled`]
+/// error. Dropping it sets the stop flag of a script callback in it.
+fn cancellable<F>(cfg: &RunConfig, body: F) -> impl Future<Output = Result<()>> + Send + 'static
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    let (cancel, grace) = (cfg.cancel.clone(), cfg.cancel_grace);
+    async move {
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+
+        tokio::select! {
+            biased;
+            r = body => r,
+            () = async { cancel.cancelled().await; tokio::time::sleep(grace).await } => {
+                Err(Cancelled.into())
+            }
+        }
+    }
 }
 
 /// Runs the test's own teardown (if `run_teardown`), then the `after_each` hooks.
@@ -568,6 +601,10 @@ async fn test_cleanup(
 async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
     let test = &suite.tests[index];
     let cfg = vu.config();
+    if cfg.cancel.is_cancelled() {
+        return cancelled_reports(&suite, &[index], cfg).remove(0);
+    }
+
     cfg.emit(|| Event::TestStarted {
         id: suite.test_id(test),
     });
@@ -580,6 +617,9 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
         steps,
         outcome: match result {
             Ok(()) => Outcome::Passed,
+            Err(e) if e.is::<Cancelled>() => Outcome::Skipped {
+                reason: CANCELLED.into(),
+            },
             Err(e) => Outcome::failed(&e),
         },
         duration_ms: elapsed_ms(started),
@@ -594,6 +634,20 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
     });
 
     report
+}
+
+/// `Skipped { reason: "cancelled" }` reports for the selected tests, each
+/// sent as `TestFinished`.
+fn cancelled_reports(suite: &Suite, selected: &[usize], cfg: &RunConfig) -> Vec<TestReport> {
+    let reports = skipped_reports(suite, selected, CANCELLED);
+    for report in &reports {
+        cfg.emit(|| Event::TestFinished {
+            report: report.clone(),
+            chain: vec![],
+        });
+    }
+
+    reports
 }
 
 /// Milliseconds since `started`.
@@ -734,6 +788,12 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     // effects, no lockfile update.
     if selected.is_empty() {
         report.not_run = true;
+        return report;
+    }
+
+    // Nothing of a suite starts once the run is cancelled.
+    if cfg.cancel.is_cancelled() {
+        report.tests = cancelled_reports(&suite, &selected, cfg);
         return report;
     }
 

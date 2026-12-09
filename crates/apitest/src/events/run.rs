@@ -55,7 +55,9 @@ where
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     match joined {
         Ok((out, passed)) => {
-            let outcome = if passed {
+            let outcome = if cfg.cancel.is_cancelled() {
+                RunOutcome::Cancelled
+            } else if passed {
                 RunOutcome::Passed
             } else {
                 RunOutcome::Failed
