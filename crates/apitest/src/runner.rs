@@ -14,6 +14,7 @@
 
 mod drift;
 mod run_fixtures;
+mod selection;
 mod vars;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +36,7 @@ use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
 pub use run_fixtures::RunFixtures;
+pub use selection::Selection;
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -75,7 +77,11 @@ pub struct RunConfig {
     /// (live plus every named target). Empty means `["live"]`.
     pub drift_against: Vec<String>,
     /// Only run tests whose name contains one of these substrings (empty = all).
+    /// Kept for `--only`; setting it together with [`RunConfig::select`] fails
+    /// the run (see [`RunConfig::selection`]).
     pub only: Vec<String>,
+    /// Which tests the run runs; [`Selection::Exact`] picks tests by harness id.
+    pub select: Selection,
     /// Upper bound for concurrently running `parallel` tests.
     pub max_parallel: usize,
     /// Suppress `cx.log` output.
@@ -117,6 +123,7 @@ impl Default for RunConfig {
             drift_targets: BTreeMap::new(),
             drift_against: vec![],
             only: vec![],
+            select: Selection::All,
             max_parallel: std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
             quiet: false,
             drift_cache: None,
@@ -680,20 +687,17 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -
     report
 }
 
-/// Indices of the tests matching [`RunConfig::only`] (all tests if it is empty).
+/// Indices of the tests the run's [`RunConfig::selection`] selects.
 fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
+    // A conflicting selection selects every test, so the run setup that
+    // rejects it (`RunFixtures::setup`) skips them all with its error.
+    let selection = cfg.selection().unwrap_or_default();
     (0..suite.tests.len())
-        .filter(|&i| {
-            cfg.only.is_empty()
-                || cfg
-                    .only
-                    .iter()
-                    .any(|f| suite.tests[i].name.contains(f.as_str()))
-        })
+        .filter(|&i| selection.selects(suite, &suite.tests[i]))
         .collect()
 }
 
-/// Whether the run would run any test of `suite` (see [`RunConfig::only`]).
+/// Whether the run would run any test of `suite` (see [`RunConfig::selection`]).
 #[must_use]
 pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
     !select_tests(suite, cfg).is_empty()

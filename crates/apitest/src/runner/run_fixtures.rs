@@ -39,10 +39,12 @@ impl RunFixtures {
     ///
     /// # Errors
     ///
-    /// Fails when two run fixtures share a name, or when one fails or times
-    /// out. The teardowns of the fixtures set up before then run right away;
-    /// their failures are part of the error.
+    /// Fails when the run's selection is contradictory
+    /// ([`RunConfig::selection`]), when two run fixtures share a name, or when
+    /// one fails or times out. The teardowns of the fixtures set up before
+    /// then run right away; their failures are part of the error.
     pub async fn setup(suites: &[Suite], cfg: &RunConfig) -> Result<Self> {
+        cfg.selection()?;
         let mut run = Suite::new("run");
         for f in suites.iter().flat_map(|s| s.fixtures_for(Scope::Run)) {
             if run.fixtures.iter().any(|g| g.name == f.name) {
