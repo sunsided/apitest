@@ -34,10 +34,10 @@ import os
 import time
 from typing import Any, Callable, Iterable, Optional
 
-from ._native import Ctx, Response, unique, unique_email
+from ._native import Ctx, Response, sleep, unique, unique_email
 from ._native import Suite as _NativeSuite
 
-__all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "eventually", "unique", "unique_email"]
+__all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "eventually", "sleep", "unique", "unique_email"]
 
 
 class SuiteFailed(AssertionError):
@@ -71,7 +71,8 @@ def eventually(fn: Callable[[], Any], *, timeout: float = 10.0, interval: Option
     It tries for ``timeout`` seconds and waits 50 ms, growing by 1.5x up to 1 s,
     between attempts; ``interval`` (seconds) waits a fixed time instead. When
     the time is up it raises ``AssertionError`` from the last error, with the
-    number of attempts.
+    number of attempts. When the test it runs in times out, the wait between
+    attempts raises ``RuntimeError`` at once instead of retrying.
     """
     started = time.monotonic()
     delay = 0.05 if interval is None else interval
@@ -84,7 +85,7 @@ def eventually(fn: Callable[[], Any], *, timeout: float = 10.0, interval: Option
             elapsed = time.monotonic() - started
             if elapsed + delay > timeout:
                 raise AssertionError(f"still failing after {attempts} attempts in {elapsed:.1f}s: {e}") from e
-        time.sleep(delay)
+        sleep(delay)
         if interval is None:
             delay = min(delay * 1.5, 1.0)
 

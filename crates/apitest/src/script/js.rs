@@ -599,12 +599,11 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
         ctx.globals()
             .set(
                 "__sleep",
-                Function::new(ctx.clone(), |ms: f64| {
+                Function::new(ctx.clone(), |ctx: Ctx<'_>, ms: f64| {
                     // Scripts run on their own worker threads, so blocking is fine;
                     // NaN and negative values do not wait.
-                    std::thread::sleep(
-                        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default(),
-                    );
+                    super::sleep(Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default())
+                        .map_err(|e| throw(&ctx, &e))
                 })?,
             )
             .map_err(|e| js_error(&ctx, &e))?;

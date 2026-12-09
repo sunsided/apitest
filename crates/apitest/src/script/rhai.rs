@@ -414,8 +414,10 @@ fn register_data_api(engine: &mut Engine) {
 
 /// Blocks the script for `ms` milliseconds; a negative value does not wait.
 /// Scripts run on their own blocking threads, so this holds up nothing else.
-fn sleep_ms(ms: i64) {
-    std::thread::sleep(Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
+/// Fails once the callback is cancelled (see [`super::sleep`]).
+fn sleep_ms(ms: i64) -> RResult<()> {
+    super::sleep(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+        .map_err(|e| format!("{e:#}").into())
 }
 
 /// Registers `sleep(ms)` and `eventually([opts,] || ..)`.
@@ -435,7 +437,8 @@ fn register_wait_api(engine: &mut Engine) {
 /// [`eventually!`](crate::eventually): up to 10 s, waiting 50 ms growing by
 /// 1.5× to 1 s between attempts. `opts.timeout_ms` changes the limit,
 /// `opts.interval_ms` waits a fixed time instead. When the time is up, the
-/// last error is returned with the number of attempts.
+/// last error is returned with the number of attempts. A cancelled callback
+/// stops at once instead of retrying.
 fn eventually(ctx: &NativeCallContext, opts: &Map, f: &FnPtr) -> RResult<Dynamic> {
     let millis = |key: &str| -> RResult<Option<Duration>> {
         match opts.get(key) {
@@ -476,7 +479,7 @@ fn eventually(ctx: &NativeCallContext, opts: &Map, f: &FnPtr) -> RResult<Dynamic
             .into());
         }
 
-        std::thread::sleep(delay);
+        super::sleep(delay).map_err(|e| format!("{e:#}"))?;
         if fixed.is_none() {
             delay = delay.mul_f32(1.5).min(Duration::from_secs(1));
         }

@@ -1,5 +1,7 @@
 """What needs no service: unique test data, retries, TOTP codes and contract paths."""
 
+import time
+
 import apitest
 import pytest
 
@@ -68,3 +70,30 @@ def test_relative_contract_paths_resolve_against_the_calling_file(tmp_path, monk
     s.contract("billing", "../../../demo/specs/billing-1.0.yaml")
     with pytest.raises(Exception, match="nope.yaml"):
         s.contract("other", "nope.yaml")
+
+
+def test_sleep_and_eventually_stop_when_the_test_times_out():
+    ended = []
+    s = apitest.Suite("cancel")
+
+    @s.test(timeout_ms=300)
+    def retries(cx):
+        try:
+            apitest.eventually(lambda: 1 / 0, timeout=60, interval=1)
+        finally:
+            ended.append(time.monotonic())
+
+    @s.test(timeout_ms=300)
+    def sleeps(cx):
+        try:
+            apitest.sleep(60)
+        finally:
+            ended.append(time.monotonic())
+
+    started = time.monotonic()
+    report = s.run("http://127.0.0.1:9", quiet=True)
+    assert all(t["outcome"]["status"] == "failed" for t in report["tests"]), report
+    deadline = time.monotonic() + 5
+    while len(ended) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(ended) == 2 and max(ended) - started < 5, ended

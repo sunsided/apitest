@@ -155,7 +155,7 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 | Add a line to the log of the current test | `cx.log(value)` (any value, printed as text) | `cx.log(...values)` (strings as they are, other values as JSON, joined with spaces) | `cx.log(msg)` (a string) |
 | Trace context of the current test | `cx.trace()` | `cx.trace()` | `cx.trace()` |
 | Index of the virtual user, 0 in functional runs | `cx.vu()`, `-1` outside a virtual user (suite fixtures and suite hooks) | `cx.vu()`, `-1` outside a virtual user | `cx.vu()`, `None` outside a virtual user |
-| Wait, in milliseconds | `cx.sleep(ms)` or `sleep(ms)` | `cx.sleep(ms)` or `sleep(ms)` | not available (use `time.sleep(seconds)`) |
+| Wait, in milliseconds | `cx.sleep(ms)` or `sleep(ms)` | `cx.sleep(ms)` or `sleep(ms)` | `apitest.sleep(seconds)` |
 | Current TOTP code (RFC 6238) for a base32 secret | `cx.totp(secret)` or `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256", time: 59 })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8, period=None, algorithm=None, time=None)` |
 | TOTP code from an `otpauth://totp/..` URI | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
 | Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
@@ -226,7 +226,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Check a status | `r.expect(status)` | `r.expect(status)` | `r.expect(status)` |
 
 - `assert_eq` and `assertEq` compare both sides as JSON values: object members in any order, array elements in order. `1` and `1.0` are equal in JavaScript, where they are the same number.
-- `eventually` retries while the block fails (throws, or a failing assertion or `expect`). The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, unless a fixed interval is given. When the time is up, the last error is reported with the number of attempts.
+- `eventually` retries while the block fails (throws, or a failing assertion or `expect`). The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, unless a fixed interval is given. When the time is up, the last error is reported with the number of attempts. When the test, fixture or hook times out, `sleep` and `eventually` stop within about 50 ms with a `stopped: this callback timed out` error instead of waiting on; in Python, `time.sleep` does not stop, so use `apitest.sleep`.
 - Rhai `assert` takes a boolean. JavaScript `assert` takes any value and checks that it is truthy.
 - `assert`, `assert_eq`, `assertEq` and `fail` are global functions provided by the frontend. Python uses its own `assert` statement.
 
