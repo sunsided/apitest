@@ -472,6 +472,37 @@ async fn a_login_challenge_is_answered_with_a_totp_code() {
     assert!(message.contains("leak check ***"), "{message}");
 }
 
+/// A failed `ensure` is reported as such, not as a login failure, and is sent
+/// again by the next login in the same process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_ensure_is_sent_again() {
+    let (srv, _) = start().await;
+    let mut c = cfg(&srv)
+        .login_flow("svc", LoginFlow::path("/strict-login"))
+        .actor("admin", "svc", Auth::login("svc", "admin", "pw"))
+        .actor("late", "svc", Auth::login("svc", "late", "pw"));
+    c.actors.get_mut("late").unwrap().ensure = Some(apitest::auth::Ensure {
+        as_actor: Some("admin".into()),
+        method: "POST".into(),
+        path: "/users-flaky".into(),
+        json: Some(json!({ "username": "late" })),
+        ..Default::default()
+    });
+    let suite = Suite::new("ensure").test("t", |_| async move {
+        let err = actor("late")?.get("/me").await.unwrap_err();
+        let err = format!("{err:#}");
+        ensure!(
+            err.contains("ensure for actor 'late' on 'svc' failed"),
+            "{err}"
+        );
+        ensure!(!err.contains("login as 'late'"), "{err}");
+        actor("late")?.get("/me").expect(200).await?;
+        Ok(())
+    });
+    run_suite(&suite, &c).await.assert_passed();
+    assert_eq!(stats(&srv).await["users_created"], 1);
+}
+
 /// A client-credentials token is reused until shortly before it expires, then refreshed.
 #[tokio::test(flavor = "multi_thread")]
 async fn client_credentials_are_cached_until_shortly_before_expiry() {

@@ -25,6 +25,8 @@ pub(super) struct Svc {
     users: Mutex<HashSet<String>>,
     /// Number of `POST /users` calls so far.
     users_created: AtomicU64,
+    /// Number of `POST /users-flaky` calls so far; the first one fails.
+    flaky_calls: AtomicU64,
     /// TOTP time steps `/mfa` has accepted, each only once.
     mfa_steps: Mutex<HashSet<u64>>,
 }
@@ -44,6 +46,7 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
         .route("/login", post(login))
         .route("/strict-login", post(strict_login))
         .route("/users", post(create_user))
+        .route("/users-flaky", post(create_user_flaky))
         .route("/mfa-login", post(mfa_login))
         .route("/mfa", post(mfa))
         .route("/me", get(me))
@@ -182,6 +185,19 @@ async fn mfa(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse {
     );
     s.tokens.lock().unwrap().insert(token.clone());
     Json(json!({ "token": token })).into_response()
+}
+
+/// `POST /users-flaky`: `503` on the first call, then like `POST /users`.
+async fn create_user_flaky(
+    State(s): State<Arc<Svc>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> StatusCode {
+    if s.flaky_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+
+    create_user(State(s), h, Json(b)).await
 }
 
 /// `GET /me`: echoes the bearer token if it is valid, `401` otherwise.

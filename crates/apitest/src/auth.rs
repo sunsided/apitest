@@ -728,20 +728,48 @@ async fn resolve_login(
         let Some((actor, ensure)) = ensure_for(cx, service, username) else {
             return first;
         };
-        if !ensured().lock().unwrap().insert(format!("{key}|{actor}")) {
+        let once = format!("{key}|{actor}");
+        if ensured().lock().unwrap().contains(&once) {
             return first;
         }
 
-        run_ensure(cx, actor, service, ensure)
-            .await
-            .with_context(|| format!("{error:#}\nthen `ensure` of actor '{actor}' failed"))?;
+        if let Err(e) = run_ensure(cx, actor, service, ensure).await {
+            return Err(EnsureFailed(format!(
+                "ensure for actor '{actor}' on '{service}' failed: {e:#}\n\
+                 (sent because the login failed: {error:#})"
+            ))
+            .into());
+        }
+
+        // Only a successful `ensure` counts: a failed one is sent again next time.
+        ensured().lock().unwrap().insert(once);
         login(cx, service, &flow, username, password).await
     })
     .await
-    .with_context(|| format!("login as '{username}' on '{service}' failed"))
+    .map_err(|e| {
+        if e.is::<EnsureFailed>() {
+            e
+        } else {
+            e.context(format!("login as '{username}' on '{service}' failed"))
+        }
+    })
 }
 
-/// Logins whose `ensure` request already ran in this process, by login cache
+/// A failed `ensure` request, reported under its own label rather than as a
+/// login failure.
+#[derive(Debug)]
+struct EnsureFailed(String);
+
+impl std::fmt::Display for EnsureFailed {
+    /// The message as built in [`resolve_login`].
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EnsureFailed {}
+
+/// Logins whose `ensure` request succeeded in this process, by login cache
 /// key and actor name.
 fn ensured() -> &'static Mutex<std::collections::HashSet<String>> {
     static E: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -776,7 +804,12 @@ async fn run_ensure(cx: &Ctx, actor: &str, service: &str, ensure: &Ensure) -> Re
     let headers = ensure
         .headers
         .iter()
-        .map(|(k, v)| Ok((k.clone(), Value::String(interpolate(v, cx)?))))
+        .map(|(k, v)| {
+            // Like actor headers: values usually carry keys or tokens.
+            let value = resolve_secret(cx, v)?;
+            cx.config().redactor.header_value(&value);
+            Ok((k.clone(), Value::String(value)))
+        })
         .collect::<Result<_>>()?;
     let form = match &ensure.form {
         Some(f) => Some(interpolate_json(&Value::Object(f.clone()), cx)?),
