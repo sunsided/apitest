@@ -25,6 +25,8 @@ cargo install apitest-cli
 | `apitest setup` | Runs the `setup:` steps of `./apitest.nova` and leaves them in place for later runs |
 | `apitest teardown` | Runs the `teardown:` steps: after `apitest setup`, `run --keep` or an aborted run |
 | `apitest contract check` | Diffs the pinned specs against the live service or named comparison specs |
+| `apitest check` | Checks suites, pinned specs and the lockfile against each other; no service needed |
+| `apitest contract pin [CONTRACT]` | Moves the lockfile's version and hash to the spec files as they are now, keeping the recorded usage |
 | `apitest contract diff <old> <new>` | Compares two OpenAPI documents; exits 1 on breaking changes |
 | `apitest call <service> <method> <path>` | Sends one request, no suite or spec needed |
 
