@@ -66,10 +66,11 @@ Test options:
 | Named locks; parallel tests that share one never overlap | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources=["a", "b"]` (an iterable of strings) |
 | Timeout in milliseconds | `timeout_ms: 5000`; `timeoutMs` is an alias | `timeoutMs: 5000` or `timeout_ms: 5000` | `timeout_ms=5000` |
 | Tags | `tags: ["smoke"]` | `tags: ["smoke"]` | `tags=["smoke"]` |
+| Needs a person; the run's interactive policy runs, skips or fails it ([Interactive runs](https://github.com/sunsided/apitest#interactive-runs)) | `interactive: true` | `interactive: true` | `interactive=True` |
 | Per-test setup, runs before the body inside the test scope | `setup: \|cx\| { .. }` | `setup: (cx) => { .. }` | `setup=f` |
 | Per-test teardown, runs after the body even if it failed | `teardown: \|cx\| { .. }` | `teardown: (cx) => { .. }` | `teardown=f` |
 
-- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer.
+- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer, and a test that is both `parallel` and `interactive` (in Python, registering such a test raises `ValueError`).
 - A callback that runs into its timeout is stopped. Requests it makes after that fail with `stopped: this callback timed out`.
 
 ### Suite hooks
@@ -91,9 +92,9 @@ Rhai and JavaScript files are run by the CLI. A Python suite is run from Python:
 
 | Call | Rhai | JavaScript | Python |
 |---|---|---|---|
-| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False)` returns a dict; `report["passed"]` is the verdict |
+| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None)` returns a dict; `report["passed"]` is the verdict |
 | Run and raise on failure | not available | not available | `s.check(base_url, ..)` takes the same arguments and raises `apitest.SuiteFailed` (an `AssertionError`) unless everything passed |
-| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100)`; `stages` wins over `iterations`, which wins over `duration` |
+| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None)`; `stages` wins over `iterations`, which wins over `duration` |
 | Suite name | not available | not available | `s.name` |
 | Test names in registration order | not available | not available | `s.tests` |
 
@@ -202,19 +203,21 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Body exactly as received | `r.bytes` (a `Blob`) | `r.bytes` (a `Uint8Array`, not enumerable) | `r.bytes` (`bytes`) |
 | Time from sending the request until the whole body arrived, in milliseconds | `r.elapsed_ms` | `r.elapsed_ms` | `r.elapsed_ms` |
 | `contract:operationId` for a contract call, otherwise null | `r.operation` | `r.operation` | not available |
-| The request as it was sent: `method`, `url`, `headers` | `r.request` | `r.request` | `r.request` |
+| The request as it was sent: `method`, `url`, `headers`, and `query` when it had one | `r.request` | `r.request` | `r.request` |
 | The span the request was sent as: `trace_id`, `span_id`, `sampled`; null if tracing was off for it | `r.trace` | `r.trace` | `r.trace` |
 | Check the status and return the response for chaining | `r.expect(201)` | `r.expect(201)` | `r.expect(201)` |
 | Check the status with a message in front of the error | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` |
 | Check the `Content-Digest`, `Repr-Digest`, `Digest` or `Content-MD5` header against the body bytes | `r.verify_digest()` | `r.verifyDigest()` | `r.verify_digest()` |
+| Verify the HTTP message signatures (RFC 9421) with the run's `signing_keys` | `r.verify_signature()` | `r.verifySignature()` | `r.verify_signature()` |
 | Text form | not available | not available | `repr(r)` gives `<Response 200>` |
 
-- `r.request.headers` holds every header that went out, including the trace headers and `User-Agent`, with the names as sent. `r.request.url` is the absolute URL without the query string.
+- `r.request.headers` holds every header that went out, including the trace headers and `User-Agent`, with the names as sent. `r.request.url` is the absolute URL without the query string; `r.request.query` is the query string as sent, without the `?` (missing when there was none). Reports and error messages never show the query, since it may carry a credential.
 - There is no header lookup method in the script frontends. Response header names are lowercase, so index the map with a lowercase name: `r.headers["content-type"]` (Rhai, JavaScript, Python) or `r.headers.location` (Rhai, JavaScript).
 - A failed `expect` reads `expected status 401, got 200: <first 300 characters of the body>`. With a message it reads `<message>: expected status 401, got 200: <body>`.
 - In Rhai and JavaScript a failed `expect` is a script error. In Python it raises `AssertionError`. Other request failures raise `RuntimeError` in Python.
 - `r.bytes` holds the body before any decoding, also when it is not text. In Rhai, a value that holds a `Blob` becomes an array of byte values when it is stored with `cx.set` or compared with `assert_eq`; in JavaScript, `JSON.stringify(r)` leaves `bytes` out.
 - `verify_digest` / `verifyDigest` fails with `Content-Digest sha-256 mismatch: expected …, got …` and when the response carries no digest with a known algorithm (`sha-256`, `sha-512`, `sha`, `md5`), since then nothing was checked. A failure is a script error in Rhai and JavaScript and raises `AssertionError` in Python.
+- `verify_signature` / `verifySignature` checks every signature in `Signature-Input` with the key its `keyid` names in `signing_keys:` (in `apitest.nova`; for Python the `signing_keys=` argument of `run`, `check` and `load`). It fails with the reason (no keys configured, an unknown `keyid`, an `alg` that differs from the key's, a time out of range, a missing covered header) or with the signature base an invalid signature was checked over. It works inside fixtures, hooks, tests and cleanups. See the [README](https://github.com/sunsided/apitest/blob/main/README.md#response-signatures) for the covered components and algorithms.
 
 ### Hashes and HMACs
 

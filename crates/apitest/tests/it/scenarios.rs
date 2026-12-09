@@ -830,6 +830,35 @@ async fn a_suite_without_selected_tests_does_not_run() {
     assert!(report.render().contains("PASSED"), "{}", report.render());
 }
 
+/// An exact selection runs only the named harness ids, not every test whose
+/// name contains one; setting it together with `only` fails the run setup
+/// instead of picking one of them.
+#[tokio::test]
+async fn exact_selection_runs_only_the_named_tests() {
+    let suite = Suite::new("invoices")
+        .test("create", |_cx| async { Ok(()) })
+        .test("create_invoice_twice", |_cx| async { Ok(()) });
+    let mut c = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    c.select = apitest::Selection::Exact(["invoices::create".to_string()].into());
+
+    let report = run_suite(&suite, &c).await;
+    let names: Vec<_> = report.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["create"]);
+    assert!(report.passed(), "{}", report.render());
+
+    c.only = vec!["create".into()];
+    let report = run_suite(&suite, &c).await;
+    assert_eq!(report.tests.len(), 2);
+    assert!(
+        report
+            .tests
+            .iter()
+            .all(|t| matches!(t.outcome, Outcome::Skipped { .. }))
+    );
+    let error = report.setup_error.as_deref().unwrap_or_default();
+    assert!(error.contains("`only` and `select`"), "{error}");
+}
+
 /// JavaScript `assertEq` compares JSON values: object members in any order,
 /// array elements in order, and the failure shows both sides as JSON.
 #[tokio::test(flavor = "multi_thread")]
@@ -1231,6 +1260,135 @@ async fn scripts_hash_the_body_bytes_and_verify_digests() {
             failure(3).contains("key was ***") && !failure(3).contains("hmac-key-12345"),
             "{}",
             failure(3)
+        );
+    }
+}
+
+/// The shared secret [`signing_server`] signs with.
+const SIGNING_SECRET: &[u8] = b"a-shared-signing-secret";
+
+/// A server that signs its responses (RFC 9421, hmac-sha256) over the status
+/// and the request's method and query: correctly at `/signed`, with another
+/// key at `/forged`.
+async fn signing_server() -> TestServer {
+    use apitest::digest::{Algorithm, base64, hmac};
+    use axum::http::{Method, Uri};
+    use axum::routing::get;
+
+    let handler = |key: &'static [u8]| {
+        move |method: Method, uri: Uri| async move {
+            let params = r#"("@status" "@method";req "@query";req);created=1700000000;keyid="k";alg="hmac-sha256""#;
+            let query = uri.query().unwrap_or_default();
+            let base = format!(
+                "\"@status\": 200\n\"@method\";req: {method}\n\"@query\";req: ?{query}\n\"@signature-params\": {params}"
+            );
+            let signature = base64(&hmac(Algorithm::Sha256, key, base.as_bytes()));
+            [
+                ("signature-input", format!("sig1={params}")),
+                ("signature", format!("sig1=:{signature}:")),
+            ]
+        }
+    };
+    TestServer::axum(
+        axum::Router::new()
+            .route("/signed", get(handler(SIGNING_SECRET)))
+            .route("/forged", get(handler(b"another-key"))),
+    )
+    .await
+    .unwrap()
+}
+
+/// The JavaScript half of [`responses_verify_signatures_with_the_run_keys`].
+const SIGNATURE_JS: &str = r#"
+    const s = suite("js");
+    s.test("signed", (cx) => {
+        const r = cx.http("GET", "/signed", { query: { a: 1, b: "two words", c: "${SECRET}?" } });
+        r.verifySignature();
+        assertEq(r.request.query, "a=1&b=two+words&c=%24%7BSECRET%7D%3F");
+    });
+    s.test("forged", (cx) => { cx.http("GET", "/forged", { query: { a: 1 } }).verifySignature(); });
+    s.test("masked", (cx) => {
+        cx.http("GET", "/signed").verifySignature();
+        throw new Error(`secret ${cx.env("SIG_SECRET")}`);
+    });
+"#;
+
+/// The Rhai half of [`responses_verify_signatures_with_the_run_keys`].
+const SIGNATURE_RHAI: &str = r#"
+    let s = suite("rhai");
+    s.test("signed", |cx| {
+        let r = cx.http("GET", "/signed", #{ query: #{ a: 1, b: "two words", c: "${SECRET}?" } });
+        r.verify_signature();
+        assert_eq(r.request.query, "a=1&b=two+words&c=%24%7BSECRET%7D%3F");
+    });
+    s.test("forged", |cx| { cx.http("GET", "/forged", #{ query: #{ a: 1 } }).verify_signature(); });
+    s.test("masked", |cx| {
+        cx.http("GET", "/signed").verify_signature();
+        throw `secret ${cx.env("SIG_SECRET")}`;
+    });
+    s
+"#;
+
+/// Response signatures verify with the keys of the run (`signing_keys:`),
+/// whose `${VAR}` is resolved and whose HMAC secret is masked, in Rust,
+/// JavaScript and Rhai; the signature base covers the query as sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_verify_signatures_with_the_run_keys() {
+    let srv = signing_server().await;
+    let mut c = RunConfig::new(srv.base_url())
+        .var("SIG_SECRET", apitest::digest::base64(SIGNING_SECRET))
+        .quiet(true);
+    c.signing_keys = serde_json::from_value(json!({
+        "k": { "alg": "hmac-sha256", "key": "${SIG_SECRET}" }
+    }))
+    .unwrap();
+
+    let rust = Suite::new("rust")
+        .test("signed", |cx| async move {
+            cx.request("GET", "/signed")
+                .query("a", 1)
+                .await?
+                .verify_signature_with_run_keys()
+        })
+        .test("forged", |cx| async move {
+            cx.request("GET", "/forged")
+                .query("a", 1)
+                .await?
+                .verify_signature_with_run_keys()
+        })
+        .test("masked", |cx| async move {
+            cx.request("GET", "/signed")
+                .await?
+                .verify_signature_with_run_keys()?;
+            bail!("secret {}", cx.env("SIG_SECRET")?)
+        });
+    let here = std::path::Path::new(".");
+    let mut suites = vec![rust];
+    suites.extend(apitest::script::js::load_str(SIGNATURE_JS, here, 1).unwrap());
+    suites.extend(apitest::script::rhai::load_str(SIGNATURE_RHAI, here).unwrap());
+
+    for s in &suites {
+        let report = run_suite(s, &c).await;
+        let failure = |i: usize| match &report.tests[i].outcome {
+            Outcome::Failed { message, .. } => message.clone(),
+            o => panic!("{}: test {i} did not fail: {o:?}", s.name),
+        };
+        assert_eq!(
+            report.tests[0].outcome,
+            Outcome::Passed,
+            "{}",
+            report.render()
+        );
+        assert!(
+            failure(1).contains("is invalid over:") && failure(1).contains("\"@query\";req: ?a=1"),
+            "{}",
+            failure(1)
+        );
+        assert!(
+            failure(2).contains("secret ***")
+                && !failure(2).contains(&apitest::digest::base64(SIGNING_SECRET)),
+            "{}",
+            failure(2)
         );
     }
 }

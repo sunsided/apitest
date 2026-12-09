@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -394,6 +394,39 @@ impl Ctx {
                 "variable '{key}' is not set (pass --var {key}=..., export it, or add it to .env.local, .env or `vars:`)"
             )
         })
+    }
+
+    /// The run's signing keys ([`RunConfig::signing_keys`]) with `${NAME}` in
+    /// each key resolved like [`Ctx::env`]. `hmac-sha256` secrets are
+    /// registered with the run's redactor; public keys are not secret.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no keys are configured, or when a key refers to a variable
+    /// that is not set; the message names the `keyid`, never the key.
+    ///
+    /// [`RunConfig::signing_keys`]: crate::RunConfig::signing_keys
+    pub fn signing_keys(&self) -> Result<crate::signature::SigningKeys> {
+        let configured = &self.shared.config.signing_keys;
+        if configured.is_empty() {
+            bail!("no signing keys configured (signing_keys: in apitest.nova)");
+        }
+
+        configured
+            .iter()
+            .map(|(keyid, key)| {
+                let resolved = crate::auth::interpolate(&key.key, self)
+                    .with_context(|| format!("signing_keys.{keyid}.key"))?;
+                if key.alg == crate::signature::KeyAlgorithm::HmacSha256 {
+                    self.shared.config.redactor.secret(&resolved);
+                }
+                let key = crate::signature::SigningKey {
+                    alg: key.alg,
+                    key: resolved,
+                };
+                Ok((keyid.clone(), key))
+            })
+            .collect()
     }
 
     /// Like [`Ctx::env`] but optional. A non-UTF-8 environment value reads as

@@ -1,5 +1,8 @@
-"""What needs no service of its own: test data, retries, TOTP codes, contract paths and digests."""
+"""What needs no service of its own: test data, retries, TOTP codes, contract paths, digests and signatures."""
 
+import base64
+import hashlib
+import hmac
 import http.server
 import threading
 import time
@@ -161,6 +164,63 @@ def test_sleep_and_eventually_stop_when_the_test_times_out():
     assert len(ended) == 2 and max(ended) - started < 5, ended
 
 
+SIGNING_SECRET = b"a-shared-signing-secret"
+
+
+class _Signed(http.server.BaseHTTPRequestHandler):
+    """Signs its responses (RFC 9421, hmac-sha256) over the status and the request's query;
+    correctly at /signed, with another key at /forged."""
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        params = '("@status" "@query";req);created=1700000000;keyid="k";alg="hmac-sha256"'
+        base = f'"@status": 200\n"@query";req: ?{query}\n"@signature-params": {params}'
+        key = SIGNING_SECRET if path == "/signed" else b"another-key"
+        sig = base64.b64encode(hmac.new(key, base.encode(), hashlib.sha256).digest()).decode()
+        self.send_response(200)
+        self.send_header("Signature-Input", f"sig1={params}")
+        self.send_header("Signature", f"sig1=:{sig}:")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def test_responses_verify_signatures_with_the_run_keys():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Signed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s = apitest.Suite("signatures")
+
+    @s.test
+    def signed(cx):
+        cx.http("GET", "/signed", query={"a": 1}).verify_signature()
+
+    @s.test
+    def forged(cx):
+        cx.http("GET", "/forged").verify_signature()
+
+    @s.test
+    def masked(cx):
+        cx.http("GET", "/signed").verify_signature()
+        raise ValueError(f"secret {cx.env('SIG_SECRET')}")
+
+    secret = base64.b64encode(SIGNING_SECRET).decode()
+    try:
+        report = s.run(
+            f"http://127.0.0.1:{server.server_port}",
+            quiet=True,
+            vars={"SIG_SECRET": secret},
+            signing_keys={"k": {"alg": "hmac-sha256", "key": "${SIG_SECRET}"}},
+        )
+    finally:
+        server.shutdown()
+    outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
+    assert outcomes["signed"]["status"] == "passed", outcomes
+    assert "is invalid over:" in outcomes["forged"]["message"], outcomes
+    assert "secret ***" in outcomes["masked"]["message"] and secret not in outcomes["masked"]["message"], outcomes
+
+
 def test_interactive_option_is_checked():
     s = apitest.Suite("policy")
 
@@ -173,3 +233,22 @@ def test_interactive_option_is_checked():
         assert report["passed"], report
     with pytest.raises(ValueError, match="maybe"):
         s.run("http://127.0.0.1:9", quiet=True, interactive="maybe")
+
+
+def test_interactive_tests_follow_the_policy():
+    s = apitest.Suite("manual")
+
+    @s.test(interactive=True)
+    def look_at_the_inbox(cx):
+        pass
+
+    skipped = s.run("http://127.0.0.1:9", quiet=True, interactive="skip")
+    assert skipped["passed"], skipped
+    assert skipped["tests"][0]["outcome"] == {
+        "status": "skipped",
+        "reason": "interactive (non-interactive run)",
+    }
+    failed = s.run("http://127.0.0.1:9", quiet=True, interactive="fail")
+    assert failed["tests"][0]["outcome"]["status"] == "failed", failed
+    with pytest.raises(ValueError, match="parallel"):
+        s.test(lambda cx: None, name="both", parallel=True, interactive=True)

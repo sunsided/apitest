@@ -75,6 +75,8 @@ declare namespace apitest {
     method: string;
     url: string;
     headers: Record<string, string>;
+    /** The query string as sent, without the `?`; absent without one. */
+    query?: string;
   }
 
   interface Response<T = any> {
@@ -102,6 +104,11 @@ declare namespace apitest {
      * throws on a mismatch or when the response carries no digest with a known algorithm.
      */
     verifyDigest(): void;
+    /**
+     * Verifies the HTTP message signatures (RFC 9421) with the run's `signing_keys`; throws with the
+     * reason, or with the signature base an invalid signature was checked over.
+     */
+    verifySignature(): void;
   }
 
   /** The context passed to fixtures, hooks, tests and cleanups. */
@@ -162,6 +169,8 @@ declare namespace apitest {
     timeoutMs?: number;
     timeout_ms?: number;
     tags?: string[];
+    /** Needs a person: the run's interactive policy runs, skips or fails it. Cannot be combined with `parallel`. */
+    interactive?: boolean;
     /** Runs before the body, inside the test scope. */
     setup?: (cx: Ctx) => unknown;
     /** Runs after the body, even if it failed. */

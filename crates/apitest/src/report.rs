@@ -201,12 +201,18 @@ impl SuiteReport {
         self.setup_error = Some(self.setup_chain.join(": "));
     }
 
-    /// `true` if suite setup and teardown succeeded and every test passed.
+    /// `true` if suite setup and teardown succeeded and every test passed or
+    /// was skipped. Tests skipped for a failed setup fail the suite through
+    /// [`SuiteReport::setup_error`]; interactive tests skipped by the run's
+    /// policy do not.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.setup_error.is_none()
             && self.teardown_errors.is_empty()
-            && self.tests.iter().all(TestReport::passed)
+            && self
+                .tests
+                .iter()
+                .all(|t| t.passed() || matches!(t.outcome, Outcome::Skipped { .. }))
     }
 
     /// Panics with a readable summary unless everything passed. Handy in `#[tokio::test]`.

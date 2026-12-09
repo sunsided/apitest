@@ -71,6 +71,11 @@ pub struct SentRequest {
     pub url: String,
     /// Header names as sent (original case); look up with [`SentRequest::header`].
     pub headers: BTreeMap<String, String>,
+    /// The query string as sent, without the `?`; `None` without one. Signature
+    /// bases need it (`@query`, `@target-uri`). It may carry a credential
+    /// (`?access_token=...`), so reports and error messages never show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 impl SentRequest {
@@ -790,9 +795,10 @@ impl Ctx {
         }
 
         let url = render_url(path, &opts.path, base_url)?;
-        let (req, sent, span) = self.prepare(method, &url, op.as_ref(), &opts, validate)?;
+        let (client, request, sent, span) =
+            self.prepare(method, &url, op.as_ref(), &opts, validate)?;
         let started = Instant::now();
-        let result = fetch(req).await;
+        let result = fetch(&client, request).await;
         let elapsed = started.elapsed();
         #[cfg(feature = "load")]
         self.record_metrics(&result, elapsed);
@@ -857,7 +863,12 @@ impl Ctx {
         op: Option<&(Arc<Contract>, String)>,
         opts: &RequestOpts,
         validate: bool,
-    ) -> Result<(reqwest::RequestBuilder, SentRequest, Option<SpanContext>)> {
+    ) -> Result<(
+        reqwest::Client,
+        reqwest::Request,
+        SentRequest,
+        Option<SpanContext>,
+    )> {
         // Scope headers and trace headers depend on where the request goes,
         // and the parameter check needs every header that goes out.
         let mut headers = self.explicit_headers(opts, url);
@@ -871,17 +882,20 @@ impl Ctx {
 
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
+        let (client, request) = self
+            .build_request(method_parsed, url, &headers, opts)
+            .build_split();
+        let request = request
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("{method} {} failed", without_query(url)))?;
         let sent = SentRequest {
             method: method.to_string(),
             url: url.to_string(),
             headers: headers.iter().cloned().collect(),
+            query: request.url().query().map(str::to_string),
         };
 
-        Ok((
-            self.build_request(method_parsed, url, &headers, opts),
-            sent,
-            span,
-        ))
+        Ok((client, request, sent, span))
     }
 
     /// Sends the `Request` event `event` builds, if a sink is set. Under
@@ -1065,8 +1079,11 @@ fn render_url(path: &str, params: &Map<String, Value>, base_url: &str) -> Result
 ///
 /// Errors carry no URL: the caller names the method and the URL without its
 /// query, and the query may hold a credential (`?access_token=...`).
-async fn fetch(req: reqwest::RequestBuilder) -> reqwest::Result<Received> {
-    let r = req.send().await.map_err(reqwest::Error::without_url)?;
+async fn fetch(client: &reqwest::Client, req: reqwest::Request) -> reqwest::Result<Received> {
+    let r = client
+        .execute(req)
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = r.status().as_u16();
     let headers = r
         .headers()

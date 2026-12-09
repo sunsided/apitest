@@ -307,7 +307,8 @@ fn bytes_arg(what: &str, d: Dynamic) -> RResult<Vec<u8>> {
         .map_err(|t| format!("{what} must be a string or a blob, not {t}").into())
 }
 
-/// Registers `hash`, `hmac`, `hex`, `base64` and `response.verify_digest()`.
+/// Registers `hash`, `hmac`, `hex`, `base64`, `response.verify_digest()` and
+/// `response.verify_signature()`.
 fn register_digest_api(engine: &mut Engine) {
     engine
         .register_fn("hash", |alg: &str, data: Dynamic| -> RResult<Blob> {
@@ -334,6 +335,14 @@ fn register_digest_api(engine: &mut Engine) {
                 .and_then(|b| b.clone().try_cast::<Blob>())
                 .unwrap_or_default();
             super::verify_digest(&headers, &bytes).map_err(err)
+        })
+        .register_fn("verify_signature", |r: &mut Map| -> RResult<()> {
+            let parts: Map = ["status", "headers", "request"]
+                .into_iter()
+                .filter_map(|k| r.get(k).map(|v| (k.into(), v.clone())))
+                .collect();
+            let response = super::signed_parts(&from_dyn(&parts.into())?).map_err(err)?;
+            super::verify_signature(&response).map_err(err)
         });
 }
 
