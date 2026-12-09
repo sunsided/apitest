@@ -171,7 +171,7 @@ They follow the same rules, with the state in `.apitest/` of the package (`Plan:
 
 Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
 
-**Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step.
+**Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step, but the `finally` checks still run: the run setup they check against is in place.
 
 ```rust,ignore
 #[apitest::fixture(scope = "run")]

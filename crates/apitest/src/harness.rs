@@ -388,7 +388,9 @@ fn run_phase(rt: &Runtime, hooks: &hooks::Hooks, phase: &str) -> ! {
 /// come from all of them, since under nextest the selected test's suite is
 /// rarely the one that declares them.
 ///
-/// A failed run setup or run fixture skips every suite. Under nextest
+/// A failed run setup or run fixture skips every suite. The `finally` checks
+/// still run after a failed run fixture, since the run setup they rely on is
+/// in place; only a failed run setup skips them. Under nextest
 /// (`nextest_run`) every process runs only part of the suites, so "after
 /// everything" has no meaning there: no `finally` checks and no teardown, and
 /// run fixtures are torn down at the end of each process.
@@ -410,6 +412,7 @@ fn execute(
             Ok(held) => (held, None),
             Err(e) => (None, Some(e)),
         };
+        let set_up = setup_error.is_none();
 
         let mut run = RunFixtures::none();
         if setup_error.is_none() && !suites.is_empty() {
@@ -428,7 +431,7 @@ fn execute(
         }
 
         let mut checks = vec![];
-        if nextest_run.is_none() && !suites.is_empty() && setup_error.is_none() {
+        if nextest_run.is_none() && !suites.is_empty() && set_up {
             for (name, f) in finally {
                 checks.push((format!("apitest::[finally] {name}"), f().await));
             }
@@ -745,5 +748,46 @@ mod tests {
         for glyph in ["×", "─▶", "\x1b["] {
             assert!(!msg.contains(glyph), "{msg}");
         }
+    }
+
+    /// A failed run fixture skips the suites but not the `finally` checks.
+    #[test]
+    fn finally_runs_after_a_failed_run_fixture() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let suite = crate::suite::Suite::new("s")
+            .fixture("broken", crate::context::Scope::Run, |_| async {
+                Err::<(), _>(anyhow!("no token today"))
+            })
+            .test("t", |_| async { Ok(()) });
+        let finally: Vec<(String, super::Finally)> = vec![(
+            "still checked".into(),
+            Box::new(|| Box::pin(async { Ok(()) })),
+        )];
+        let config = crate::runner::RunConfig::default().quiet(true);
+        let suites = [suite];
+        let (reports, checks) = super::execute(
+            &rt,
+            (&suites, &suites),
+            &config,
+            &super::hooks::Hooks::default(),
+            finally,
+            None,
+        );
+
+        assert!(matches!(
+            reports[0].tests[0].outcome,
+            Outcome::Skipped { .. }
+        ));
+        assert!(
+            reports[0]
+                .setup_error
+                .as_deref()
+                .is_some_and(|e| e.contains("no token today"))
+        );
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].0, "apitest::[finally] still checked");
     }
 }
