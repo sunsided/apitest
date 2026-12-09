@@ -483,8 +483,22 @@ pub fn load_suites(path: &Path, opts: &LoadOptions) -> Result<Vec<Suite>> {
     }
 }
 
+/// Whether [`load_suites`] has a frontend in this build for `path`'s
+/// extension (`.rhai`, `.js`/`.mjs`, `.feature`).
+#[must_use]
+pub fn is_suite_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    (cfg!(feature = "rhai") && ext == "rhai")
+        || (cfg!(feature = "js") && matches!(ext, "js" | "mjs"))
+        || (cfg!(feature = "cucumber") && ext == "feature")
+}
+
 /// Human-readable list of the script extensions compiled into this build.
-fn enabled_frontends() -> String {
+#[must_use]
+pub fn enabled_frontends() -> String {
     let on: Vec<&str> = [
         (cfg!(feature = "rhai"), ".rhai"),
         (cfg!(feature = "js"), ".js"),
