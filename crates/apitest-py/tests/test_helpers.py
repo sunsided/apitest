@@ -1,5 +1,7 @@
-"""What needs no service: unique test data, retries, TOTP codes and contract paths."""
+"""What needs no service of its own: test data, retries, TOTP codes, contract paths and digests."""
 
+import http.server
+import threading
 import time
 
 import apitest
@@ -70,6 +72,66 @@ def test_relative_contract_paths_resolve_against_the_calling_file(tmp_path, monk
     s.contract("billing", "../../../demo/specs/billing-1.0.yaml")
     with pytest.raises(Exception, match="nope.yaml"):
         s.contract("other", "nope.yaml")
+
+
+DOC = b'{"hello": "world"}'
+DOC_SHA256 = "X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE="
+RFC4231 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+
+class _Digests(http.server.BaseHTTPRequestHandler):
+    """RFC 9530's example body, with its right digest at /doc and a wrong one at /bad."""
+
+    def do_GET(self):
+        digest = DOC_SHA256 if self.path == "/doc" else "A" * 43 + "="
+        self.send_response(200)
+        self.send_header("Content-Digest", f"sha-256=:{digest}:")
+        self.send_header("Content-Length", str(len(DOC)))
+        self.end_headers()
+        self.wfile.write(DOC)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_hash_hmac_hex_and_base64_take_text_or_bytes():
+    assert apitest.base64(apitest.hash("sha-256", DOC)) == DOC_SHA256
+    assert apitest.hash("SHA256", DOC.decode()) == apitest.hash("sha-256", DOC)
+    assert apitest.hex(apitest.hmac("sha-256", "Jefe", "what do ya want for nothing?")) == RFC4231
+    assert apitest.hex(apitest.hmac("sha-256", b"Jefe", b"what do ya want for nothing?")) == RFC4231
+    assert apitest.hex(b"\x00\xff\x80") == "00ff80" and apitest.base64(b"\x00\xff\x80") == "AP+A"
+    with pytest.raises(RuntimeError, match="unknown hash algorithm 'md6'"):
+        apitest.hash("md6", "x")
+
+
+def test_responses_carry_their_bytes_and_verify_their_digest():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Digests)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s = apitest.Suite("digests")
+
+    @s.test
+    def bytes_and_digest(cx):
+        r = cx.http("GET", "/doc")
+        assert isinstance(r.bytes, bytes) and r.bytes == DOC
+        r.verify_digest()
+
+    @s.test
+    def mismatch(cx):
+        cx.http("GET", "/bad").verify_digest()
+
+    @s.test
+    def leak(cx):
+        apitest.hmac("sha-256", "hmac-key-12345", "x")
+        raise ValueError("key was hmac-key-12345")
+
+    try:
+        report = s.run(f"http://127.0.0.1:{server.server_port}", quiet=True)
+    finally:
+        server.shutdown()
+    outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
+    assert outcomes["bytes and digest"]["status"] == "passed", outcomes
+    assert "Content-Digest sha-256 mismatch" in outcomes["mismatch"]["message"], outcomes
+    assert "key was ***" in outcomes["leak"]["message"], outcomes
 
 
 def test_sleep_and_eventually_stop_when_the_test_times_out():

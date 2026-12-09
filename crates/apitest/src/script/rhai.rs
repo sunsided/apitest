@@ -28,12 +28,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use rhai::module_resolvers::FileModuleResolver;
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, Position};
+use rhai::{
+    AST, Array, Blob, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, Position,
+};
 use serde_json::Value;
 
 use super::{SyncCtx, blocking_fn, resolve_relative};
 use crate::context::Scope;
 use crate::contract::{Compat, Contract};
+use crate::http::Response;
 use crate::suite::{HookKind, Suite, TestOpts};
 
 /// Result type of native functions registered with Rhai.
@@ -113,7 +116,33 @@ fn from_dyn(d: &Dynamic) -> RResult<Value> {
         return Ok(Value::Null);
     }
 
-    rhai::serde::from_dynamic(d)
+    // JSON has no byte strings: a Blob (`r.bytes`, a `hash()` result), alone
+    // or inside a map or array, becomes an array of byte values.
+    rhai::serde::from_dynamic(d).or_else(|_| rhai::serde::from_dynamic(&blobs_as_arrays(d)))
+}
+
+/// `d` with every Blob in it, at any depth, replaced by an array of its bytes.
+fn blobs_as_arrays(d: &Dynamic) -> Dynamic {
+    if d.is_blob() {
+        let bytes = d.clone().cast::<Blob>();
+        return bytes
+            .into_iter()
+            .map(|b| Dynamic::from_int(b.into()))
+            .collect::<Array>()
+            .into();
+    }
+    if let Some(map) = d.clone().try_cast::<Map>() {
+        return map
+            .iter()
+            .map(|(k, v)| (k.clone(), blobs_as_arrays(v)))
+            .collect::<Map>()
+            .into();
+    }
+    if let Some(array) = d.clone().try_cast::<Array>() {
+        return array.iter().map(blobs_as_arrays).collect::<Array>().into();
+    }
+
+    d.clone()
 }
 
 /// Builds an engine with the suite, `cx` and assertion APIs registered.
@@ -144,6 +173,7 @@ fn build_engine(base_dir: &Path) -> Engine {
     register_assertion_api(&mut engine);
     register_data_api(&mut engine);
     register_wait_api(&mut engine);
+    register_digest_api(&mut engine);
     engine
 }
 
@@ -263,33 +293,82 @@ fn register_ctx_state_api(engine: &mut Engine) {
         });
 }
 
+/// A response as scripts see it: the map of [`Response::to_value`] with the
+/// body bytes as a `Blob` under `bytes`.
+fn response(r: &Response) -> RResult<Dynamic> {
+    let mut map: Map = rhai::serde::to_dynamic(r.to_value())?.cast();
+    map.insert("bytes".into(), Dynamic::from_blob(r.bytes.to_vec()));
+    Ok(map.into())
+}
+
+/// The bytes of a `hash`/`hmac` argument: a string as UTF-8, or a `Blob`.
+fn bytes_arg(what: &str, d: Dynamic) -> RResult<Vec<u8>> {
+    if d.is_blob() {
+        return Ok(d.cast::<Blob>());
+    }
+
+    d.into_immutable_string()
+        .map(|s| s.as_bytes().to_vec())
+        .map_err(|t| format!("{what} must be a string or a blob, not {t}").into())
+}
+
+/// Registers `hash`, `hmac`, `hex`, `base64` and `response.verify_digest()`.
+fn register_digest_api(engine: &mut Engine) {
+    engine
+        .register_fn("hash", |alg: &str, data: Dynamic| -> RResult<Blob> {
+            let data = bytes_arg("hash: data", data)?;
+            super::hash(alg, &data).map_err(|e| format!("hash: {e:#}").into())
+        })
+        .register_fn(
+            "hmac",
+            |alg: &str, key: Dynamic, data: Dynamic| -> RResult<Blob> {
+                let (key, data) = (bytes_arg("hmac: key", key)?, bytes_arg("hmac: data", data)?);
+                super::hmac(alg, &key, &data).map_err(|e| format!("hmac: {e:#}").into())
+            },
+        )
+        .register_fn("hex", |b: Blob| crate::digest::hex(&b))
+        .register_fn("base64", |b: Blob| crate::digest::base64(&b))
+        .register_fn("verify_digest", |r: &mut Map| -> RResult<()> {
+            let headers = r
+                .get("headers")
+                .map(from_dyn)
+                .transpose()?
+                .unwrap_or_default();
+            let bytes = r
+                .get("bytes")
+                .and_then(|b| b.clone().try_cast::<Blob>())
+                .unwrap_or_default();
+            super::verify_digest(&headers, &bytes).map_err(err)
+        });
+}
+
 /// Registers `cx.http`, `cx.op` and `cx.defer`.
 fn register_ctx_request_api(engine: &mut Engine) {
     engine
         .register_fn(
             "http",
             |cx: &mut RCx, m: &str, p: &str| -> RResult<Dynamic> {
-                to_dyn(&cx.sync.http(m, p, Value::Null).map_err(err)?)
+                response(&cx.sync.http(m, p, Value::Null).map_err(err)?)
             },
         )
         .register_fn(
             "http",
             |cx: &mut RCx, m: &str, p: &str, o: Map| -> RResult<Dynamic> {
                 let opts = from_dyn(&Dynamic::from_map(o))?;
-                to_dyn(&cx.sync.http(m, p, opts).map_err(err)?)
+                response(&cx.sync.http(m, p, opts).map_err(err)?)
             },
         )
         .register_fn(
             "op",
             |cx: &mut RCx, c: &str, op: &str| -> RResult<Dynamic> {
-                to_dyn(&cx.sync.call(c, op, Value::Null).map_err(err)?)
+                response(&cx.sync.call(c, op, Value::Null).map_err(err)?)
             },
         )
         .register_fn(
             "op",
             |cx: &mut RCx, c: &str, op: &str, o: Map| -> RResult<Dynamic> {
                 let opts = from_dyn(&Dynamic::from_map(o))?;
-                to_dyn(&cx.sync.call(c, op, opts).map_err(err)?)
+                response(&cx.sync.call(c, op, opts).map_err(err)?)
             },
         )
         .register_fn("sleep", |_: &mut RCx, ms: i64| sleep_ms(ms))

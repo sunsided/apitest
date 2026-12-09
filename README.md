@@ -171,6 +171,18 @@ They follow the same rules, with the state in `.apitest/` of the package (`Plan:
 
 Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
 
+**Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step, but the `finally` checks still run: the run setup they check against is in place.
+
+```rust,ignore
+#[apitest::fixture(scope = "run")]
+async fn admin_token() -> Result<String> { /* one login for all suites */ }
+```
+
+- With `cargo test` and `apitest run` the whole run is one process, so a run fixture runs once. Under nextest every test is a process of its own: each process sets up every run fixture of the binary once, and tears it down when it ends.
+- The value is kept in memory only and never written to `.apitest/`, so a token from a run fixture does not end up on disk.
+- Run fixtures see the run's services, variables and actors, but no contracts: they use raw requests or actors.
+- `run_suite` on its own counts as a run of one suite; `run_suites` sets the run fixtures up once for all its suites.
+
 ## Writing tests
 
 The regular case should read like the scenario it tests. Here is a multi-actor, multi-service flow, condensed from [`crates/apitest/tests/care_flow.rs`](https://github.com/sunsided/apitest/blob/main/crates/apitest/tests/care_flow.rs):
@@ -415,15 +427,39 @@ actors:
       client_secret: "${REPORTING_SECRET}"
 ```
 
+### Response signatures
+
+Rust suites can check HTTP message signatures (RFC 9421) on responses. `resp.verify_signature(&keys)?` reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components (`@status`, header fields, `;req` header fields of the request, and `@method`, `@scheme`, `@authority` and `@path` of the request, with or without `;req`) and verifies each signature with the key its `keyid` names:
+
+```rust
+use apitest::signature::{KeyAlgorithm, SigningKey, SigningKeys};
+
+let keys = SigningKeys::from([("5c99a490".to_string(), SigningKey {
+    alg: KeyAlgorithm::Ed25519,
+    key: "MCowBQYDK2VwAyEA…".into(), // PEM, or base64 of the SPKI DER or the raw key
+})]);
+resp.verify_signature(&keys)?;
+```
+
+The algorithms are `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512`, `rsa-v1_5-sha256` and `hmac-sha256` (the key is the shared secret in base64, masked in reports), and the post-quantum ML-DSA (FIPS 204) as `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`, which are not in the RFC 9421 registry yet and so are named by the key. A signature whose `alg` differs from the key's, a `created` time in the future, a passed `expires` time, an unknown `keyid` and a missing covered header fail with the reason; an invalid signature fails with the signature base it was checked over. `@query`, `@query-param`, `@target-uri` and `@request-target` are refused, since the request's query string is not recorded. `nonce` is not checked, so a replayed response verifies. A signature only protects the body if it covers `content-digest`; check that digest as in [Response digests](#response-digests).
+
 ### Response digests
 
-Rust suites can check the digest a service sends with its response. `resp.verify_digest()?` recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
+Suites can check the digest a service sends with its response. `resp.verify_digest()?` in Rust (`r.verify_digest()` in Rhai and Python, `r.verifyDigest()` in JavaScript) recomputes `Content-Digest` and `Repr-Digest` (RFC 9530), the older `Digest`, and `Content-MD5` over the body bytes as received. Every listed algorithm apitest knows (`sha-256`, `sha-512`, and for legacy headers `sha` and `md5`) must match; a response without any such digest fails too, since nothing was checked:
 
 ```text
 Content-Digest sha-512 mismatch: expected 37SFv8q3…, got WZDPaVn/…
 ```
 
-For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. The script frontends do not have these yet.
+For custom signature headers, `apitest::digest` has the pieces: `hash(Algorithm::Sha256, &resp.bytes)`, `hmac(Algorithm::Sha256, key, data)`, and `hex(..)` / `base64(..)` for the text form. Scripts have the same, on the body bytes as `r.bytes` (a Rhai `Blob`, a JavaScript `Uint8Array`, Python `bytes`):
+
+```js
+const r = cx.http("GET", "/orders/42").expect(200);
+const sig = base64(hmac("sha-256", cx.env("WEBHOOK_SECRET"), r.bytes));
+assertEq(r.headers["x-signature"], sig);
+```
+
+The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-and-hmacs) for each frontend.
 
 ### Second factor: TOTP codes
 
@@ -974,6 +1010,7 @@ nextest runs every test in its own process (`--exact <id>`). The harness detects
 | suite-level failures (drift, setup, teardown) | own `[contract]` / `[setup]` / `[teardown]` entries | folded into every affected test's failure, since nextest only runs listed tests |
 | run setup (`Plan::setup`) | once, before the first suite | once per run: the first test process sets up, the others wait for it and reuse it |
 | run teardown (`Plan::teardown`) | once, after the last suite and the `finally` checks | at the start of the next run, or with `APITEST_PHASE=teardown cargo test --test <target>` |
+| run fixtures (`scope = "run"`) | once, before the first suite; torn down after the `finally` checks | once per test process (every run fixture of the binary), torn down when the process ends |
 
 No nextest process knows that it is the last one, which is why the run teardown waits. Two nextest runs of the same package at the same time can mistake each other's setup for a leftover; give them separate state directories with `Plan::state_dir`.
 
@@ -1157,7 +1194,6 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
   - Pointing into the OpenAPI document needs a position-preserving YAML parser.
 - **Ergonomics in Rhai, JS and Python.** Actors, `step`, `eventually`, `rollback` and partial JSON matching exist in Rust only so far. Scripts can already target other services with `{ service: "mail" }` in the request options.
 - **Schema normalisation.** OpenAPI 3.0 `nullable` next to `allOf`/`$ref` isn't rewritten yet; only `nullable` with a plain `type` is.
-- **Run-scoped fixtures.** [Run setup and teardown](#run-setup-and-teardown) prepare the world once per run, but hand no value to the tests. `Scope::Run` exists for that and isn't used yet: fixtures shared across suites (a login for all suites) would go there.
 
 - **Scripts are synchronous.** That's simple and k6-like, but a JS `async` API on rquickjs's async runtime would allow fan-out inside one test.
 - **Rhai `before_request` hooks** aren't possible yet: a hook would re-enter the worker that's blocked on the request. Default headers cover auth for now. A Rust-side `RequestHook` trait would be easy to add.

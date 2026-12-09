@@ -11,7 +11,7 @@
 
 declare namespace apitest {
   /** Lifetime of a fixture value. */
-  type Scope = "suite" | "vu" | "test";
+  type Scope = "run" | "suite" | "vu" | "test";
 
   type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -83,6 +83,8 @@ declare namespace apitest {
     /** Parsed JSON body, the text if it was not JSON, `null` if empty. */
     body: T;
     text: string;
+    /** The body exactly as received. Not enumerable, so `JSON.stringify` leaves it out. */
+    readonly bytes: Uint8Array;
     elapsed_ms: number;
     /** `contract:operationId` for contract calls, otherwise `null`. */
     operation: string | null;
@@ -95,6 +97,11 @@ declare namespace apitest {
      * `message` leads the error: `"<message>: expected status 401, got 200: <body>"`.
      */
     expect(status: number, message?: string): Response<T>;
+    /**
+     * Recomputes `Content-Digest` / `Repr-Digest` (RFC 9530), `Digest` and `Content-MD5` over `bytes`;
+     * throws on a mismatch or when the response carries no digest with a known algorithm.
+     */
+    verifyDigest(): void;
   }
 
   /** The context passed to fixtures, hooks, tests and cleanups. */
@@ -195,6 +202,16 @@ declare function assert(condition: unknown, message?: string): asserts condition
 declare function unique(prefix: string): string;
 /** A unique e-mail address on the reserved `.test` TLD: `"<prefix>-<run>-<n>@example.test"`. */
 declare function uniqueEmail(prefix: string): string;
+/** Hash algorithm names, in any case, with or without the dash. */
+type HashAlgorithm = "md5" | "sha-1" | "sha-256" | "sha-512" | (string & {});
+/** The hash of `data` (a string is hashed as UTF-8). There is no default algorithm. */
+declare function hash(alg: HashAlgorithm, data: string | Uint8Array): Uint8Array;
+/** The HMAC of `data` under `key` (strings as UTF-8). A text key is masked in logs and reports. */
+declare function hmac(alg: HashAlgorithm, key: string | Uint8Array, data: string | Uint8Array): Uint8Array;
+/** Lowercase hex of the bytes (a string as UTF-8). */
+declare function hex(bytes: string | Uint8Array): string;
+/** Base64 with padding of the bytes (a string as UTF-8), the form digest headers use. */
+declare function base64(bytes: string | Uint8Array): string;
 /** Deep equality of the JSON values: object members in any order, array elements in order. */
 declare function assertEq(actual: unknown, expected: unknown, message?: string): void;
 

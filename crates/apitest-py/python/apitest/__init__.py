@@ -35,6 +35,8 @@ import time
 from typing import Any, Callable, Iterable, Optional
 
 from ._native import Ctx, Response, sleep, unique, unique_email
+# Not in __all__: a star import would shadow the builtins hash and hex.
+from ._native import base64, hash, hex, hmac  # noqa: A004
 from ._native import Suite as _NativeSuite
 
 __all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "eventually", "sleep", "unique", "unique_email"]
@@ -131,7 +133,7 @@ class Suite:
         scope: str = "test",
         teardown: Optional[Callable[[Ctx], Any]] = None,
     ):
-        """Registers a fixture (scope: ``suite``, ``vu`` or ``test``).
+        """Registers a fixture (scope: ``run``, ``suite``, ``vu`` or ``test``).
 
         Either ``yield`` the value (code after ``yield`` is the teardown), return it and pass
         ``teardown=``, or register cleanups with ``cx.defer``. The value is ``cx.get(name)``.

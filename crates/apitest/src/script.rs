@@ -16,6 +16,8 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 
 use crate::context::Ctx;
+use crate::http::Response;
+use crate::redact::Redactor;
 use crate::suite::{BoxFut, CtxFn, Suite};
 
 #[cfg(feature = "js")]
@@ -26,6 +28,9 @@ pub mod rhai;
 thread_local! {
     /// The stop flag of the script callback running on this thread, if any.
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// The redactor of the run the script callback on this thread belongs to,
+    /// so helpers without a `cx` (`hmac`) can register secrets.
+    static REDACTOR: RefCell<Option<Redactor>> = const { RefCell::new(None) };
 }
 
 /// Sets its flag when dropped.
@@ -40,11 +45,18 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]).
-pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+/// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
+/// the run's `redactor` as the one [`hmac()`] registers keys with.
+pub(crate) fn with_cancel<T>(
+    flag: Arc<AtomicBool>,
+    redactor: Redactor,
+    f: impl FnOnce() -> T,
+) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
+    let previous_redactor = REDACTOR.with(|r| r.replace(Some(redactor)));
     let out = f();
     CANCEL.with(|c| *c.borrow_mut() = previous);
+    REDACTOR.with(|r| *r.borrow_mut() = previous_redactor);
     out
 }
 
@@ -65,6 +77,71 @@ fn ensure_running() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `hash(alg, data)` of the script frontends: [`crate::digest::hash`] with
+/// the algorithm named as scripts name it (`sha-256`, `SHA256`, …).
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name.
+///
+/// # Cryptography note
+///
+/// Recomputes what a service under test hashes, with the algorithm the
+/// script names; there is no default, since it has to match the service.
+/// MD5 and SHA-1 exist for legacy headers only. SHA-256 and SHA-512 keep a
+/// sufficient margin against Grover's algorithm (which halves their
+/// security level), so they stay adequate once quantum computers arrive.
+pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
+    Ok(crate::digest::hash(algorithm.parse()?, data))
+}
+
+/// `hmac(alg, key, data)` of the script frontends: [`crate::digest::hmac`]
+/// with a named algorithm. A key that is text of at least
+/// [`crate::redact::MIN_SECRET_LEN`] characters is registered with the run's
+/// redactor first, when called from a script callback.
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name.
+///
+/// # Cryptography note
+///
+/// HMAC with the hash the service under test uses, to check or reproduce
+/// its signatures; the key is the service's shared secret, so it is masked
+/// in logs and reports. HMAC-SHA-256 and HMAC-SHA-512 keep a sufficient
+/// margin against Grover's algorithm; HMAC-MD5 and HMAC-SHA-1 are only for
+/// services that still use them.
+pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    let algorithm = algorithm.parse()?;
+    if let Ok(text) = std::str::from_utf8(key) {
+        REDACTOR.with(|r| {
+            if let Some(redactor) = r.borrow().as_ref() {
+                redactor.secret(text);
+            }
+        });
+    }
+
+    Ok(crate::digest::hmac(algorithm, key, data))
+}
+
+/// `r.verify_digest()` of the script frontends: [`crate::digest::verify`]
+/// over the `headers` object of a response value and its body `bytes`.
+///
+/// # Errors
+///
+/// Like [`crate::http::Response::verify_digest`].
+pub fn verify_digest(headers: &Value, bytes: &[u8]) -> Result<()> {
+    let headers = headers
+        .as_object()
+        .map(|h| {
+            h.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::digest::verify(&headers, bytes)
 }
 
 /// How long [`sleep`] blocks at a time before it looks at the stop flag again.
@@ -234,14 +311,15 @@ impl SyncCtx {
         Ok(())
     }
 
-    /// Raw request; returns the response as a value (`status`, `headers`, `body`, `text`, ...).
+    /// Raw request; returns the response, which scripts receive as a value
+    /// ([`Response::to_value`]) plus its body bytes.
     ///
     /// A `null` `opts` means "no options".
     ///
     /// # Errors
     ///
     /// Fails on invalid options, transport errors and failed response checks.
-    pub fn http(&self, method: &str, path: &str, opts: Value) -> Result<Value> {
+    pub fn http(&self, method: &str, path: &str, opts: Value) -> Result<Response> {
         ensure_running()?;
         let opts = if opts.is_null() {
             Value::Object(serde_json::Map::default())
@@ -249,12 +327,10 @@ impl SyncCtx {
             opts
         };
 
-        Ok(self
-            .block_on(self.cx.request_value(method, path, opts))?
-            .to_value())
+        self.block_on(self.cx.request_value(method, path, opts))
     }
 
-    /// Contract call by operationId; returns the response as a value.
+    /// Contract call by operationId; returns the response like [`Self::http`].
     ///
     /// A `null` `opts` means "no options".
     ///
@@ -262,7 +338,7 @@ impl SyncCtx {
     ///
     /// Fails on an unknown contract or operation, invalid options, transport
     /// errors and responses that break the contract.
-    pub fn call(&self, contract: &str, op: &str, opts: Value) -> Result<Value> {
+    pub fn call(&self, contract: &str, op: &str, opts: Value) -> Result<Response> {
         ensure_running()?;
         let opts = if opts.is_null() {
             Value::Object(serde_json::Map::default())
@@ -270,9 +346,7 @@ impl SyncCtx {
             opts
         };
 
-        Ok(self
-            .block_on(self.cx.call_value(contract, op, opts))?
-            .to_value())
+        self.block_on(self.cx.call_value(contract, op, opts))
     }
 }
 
@@ -293,7 +367,8 @@ where
             let sync = SyncCtx::new(cx);
             let stop = Arc::new(AtomicBool::new(false));
             let _stop_on_drop = CancelOnDrop(stop.clone());
-            tokio::task::spawn_blocking(move || with_cancel(stop, || f(sync))).await?
+            let redactor = sync.cx.config().redactor.clone();
+            tokio::task::spawn_blocking(move || with_cancel(stop, redactor, || f(sync))).await?
         })
     })
 }

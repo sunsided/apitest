@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTraceback};
+use pyo3::types::{PyBytes, PyDict, PyTraceback};
 
 use apitest::contract::{Compat, Contract};
+use apitest::http::Response;
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::report::junit_xml;
@@ -88,6 +89,17 @@ struct PyResponse {
     /// The core response as a JSON object (`status`, `headers`, `body`, `text`,
     /// `elapsed_ms`, `request`, `trace`).
     raw: Value,
+    /// The core response, for its body bytes and digest check.
+    response: Response,
+}
+
+impl From<Response> for PyResponse {
+    fn from(response: Response) -> Self {
+        PyResponse {
+            raw: response.to_value(),
+            response,
+        }
+    }
 }
 
 #[pymethods]
@@ -123,6 +135,21 @@ impl PyResponse {
     #[getter]
     fn body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         from_json(py, &self.raw["body"])
+    }
+
+    /// The body exactly as received.
+    #[getter]
+    fn bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.response.bytes)
+    }
+
+    /// Recomputes the `Content-Digest`, `Repr-Digest`, `Digest` or
+    /// `Content-MD5` the response carries over its body bytes; raises
+    /// `AssertionError` on a mismatch or when there is no digest to check.
+    fn verify_digest(&self) -> PyResult<()> {
+        self.response
+            .verify_digest()
+            .map_err(|e| PyAssertionError::new_err(format!("{e:#}")))
     }
 
     /// Same as the `body` property, as a method for `requests`-style code.
@@ -310,11 +337,9 @@ impl PyCtx {
         let o = opts_value(py, opts, kwargs)?;
         let sync = self.sync.clone();
         let (m, p) = (method.to_string(), path.to_string());
-        let raw = py
-            .detach(move || sync.http(&m, &p, o))
-            .map_err(|e| rt_err(&e))?;
-
-        Ok(PyResponse { raw })
+        py.detach(move || sync.http(&m, &p, o))
+            .map(PyResponse::from)
+            .map_err(|e| rt_err(&e))
     }
 
     /// Contract call by operationId, validated against the pinned spec.
@@ -330,11 +355,9 @@ impl PyCtx {
         let o = opts_value(py, opts, kwargs)?;
         let sync = self.sync.clone();
         let (c, op) = (contract.to_string(), operation.to_string());
-        let raw = py
-            .detach(move || sync.call(&c, &op, o))
-            .map_err(|e| rt_err(&e))?;
-
-        Ok(PyResponse { raw })
+        py.detach(move || sync.call(&c, &op, o))
+            .map(PyResponse::from)
+            .map_err(|e| rt_err(&e))
     }
 
     /// Alias of `call`, matching the Rhai frontend.
@@ -674,6 +697,66 @@ fn unique_email(prefix: &str) -> String {
     apitest::dsl::unique_email(prefix)
 }
 
+/// A `hash`/`hmac` argument: text (hashed as UTF-8) or bytes.
+#[derive(FromPyObject)]
+enum Data {
+    /// A `str`, as UTF-8.
+    Text(String),
+    /// `bytes`, `bytearray` or another buffer.
+    Bytes(Vec<u8>),
+}
+
+impl Data {
+    /// The bytes to hash.
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Data::Text(s) => s.into_bytes(),
+            Data::Bytes(b) => b,
+        }
+    }
+}
+
+/// `apitest.hash(alg, data)`: the hash of `data` with the named algorithm
+/// (`md5`, `sha-1`, `sha-256`, `sha-512`), as bytes.
+///
+/// # Cryptography note
+///
+/// See [`apitest::script::hash`]: recomputes what the service under test
+/// hashes; SHA-256 and SHA-512 keep a sufficient margin against Grover's
+/// algorithm, MD5 and SHA-1 are for legacy headers only.
+#[pyfunction]
+fn hash<'py>(py: Python<'py>, alg: &str, data: Data) -> PyResult<Bound<'py, PyBytes>> {
+    let sum = apitest::script::hash(alg, &data.into_bytes()).map_err(|e| rt_err(&e))?;
+    Ok(PyBytes::new(py, &sum))
+}
+
+/// `apitest.hmac(alg, key, data)`: the HMAC of `data` under `key`, as bytes.
+/// A text key is registered with the run's redactor.
+///
+/// # Cryptography note
+///
+/// See [`apitest::script::hmac`]: the key is the service's shared secret and
+/// is masked; HMAC-SHA-256/512 keep a sufficient margin against Grover's
+/// algorithm.
+#[pyfunction]
+fn hmac<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Bound<'py, PyBytes>> {
+    let mac = apitest::script::hmac(alg, &key.into_bytes(), &data.into_bytes())
+        .map_err(|e| rt_err(&e))?;
+    Ok(PyBytes::new(py, &mac))
+}
+
+/// `apitest.hex(data)`: lowercase hex.
+#[pyfunction]
+fn hex(data: Data) -> String {
+    apitest::digest::hex(&data.into_bytes())
+}
+
+/// `apitest.base64(data)`: base64 with padding.
+#[pyfunction]
+fn base64(data: Data) -> String {
+    apitest::digest::base64(&data.into_bytes())
+}
+
 /// `apitest.sleep(seconds)`: waits like `time.sleep`, but raises
 /// `RuntimeError` as soon as the test, fixture or hook it runs in timed out,
 /// so a cancelled callback does not keep its thread. NaN and negative values
@@ -694,6 +777,10 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyResponse>()?;
     m.add_function(wrap_pyfunction!(unique, m)?)?;
     m.add_function(wrap_pyfunction!(unique_email, m)?)?;
+    m.add_function(wrap_pyfunction!(hash, m)?)?;
+    m.add_function(wrap_pyfunction!(hmac, m)?)?;
+    m.add_function(wrap_pyfunction!(hex, m)?)?;
+    m.add_function(wrap_pyfunction!(base64, m)?)?;
     m.add_function(wrap_pyfunction!(sleep, m)?)?;
     Ok(())
 }

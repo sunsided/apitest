@@ -93,7 +93,8 @@ mod billing {
 
     /// A created invoice can be read back with the same amount.
     #[apitest::test(parallel)]
-    async fn create_and_fetch_invoice(cx: Ctx) -> Result<()> {
+    async fn create_and_fetch_invoice(cx: Ctx, run_id: String) -> Result<()> {
+        ensure!(run_id == "run-1", "the run fixture is injected: {run_id}");
         let inv = cx
             .call("billing", "createInvoice")?
             .json(json!({ "amount": 4200, "currency": "EUR" }))
@@ -176,10 +177,31 @@ mod billing {
     }
 }
 
+/// Values for the whole run. This module has no tests; its run fixture still
+/// reaches the suites of the other modules.
+mod shared {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// How often [`run_id`] was set up; checked once all suites ran.
+    pub static SETUPS: AtomicU32 = AtomicU32::new(0);
+
+    /// Set up once per run (once per process under nextest); it may send
+    /// requests like any fixture.
+    #[apitest::fixture(scope = "run")]
+    async fn run_id(cx: apitest::Ctx) -> anyhow::Result<String> {
+        cx.request("GET", "/openapi.json")
+            .send()
+            .await?
+            .expect(200)?;
+        Ok(format!("run-{}", SETUPS.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
 /// Items in the crate root form a suite named after the test binary; this one proves the
-/// service serves its `OpenAPI` document.
+/// service serves its `OpenAPI` document, and sees the run fixture on its run frame.
 #[apitest::test]
 async fn service_publishes_its_spec(cx: apitest::Ctx) -> anyhow::Result<()> {
+    anyhow::ensure!(cx.get("run_id") == Some(serde_json::json!("run-1")));
     cx.request("GET", "/openapi.json")
         .send()
         .await?
@@ -202,6 +224,13 @@ fn main() {
             .var("API_USER", "demo")
             .var("API_PASS", "secret")
             .quiet(true);
-        Ok(apitest::harness::Plan::new(cfg).registered()?.keep(server))
+        Ok(apitest::harness::Plan::new(cfg)
+            .registered()?
+            .keep(server)
+            .finally("run fixtures ran once", || async {
+                let setups = shared::SETUPS.load(std::sync::atomic::Ordering::SeqCst);
+                anyhow::ensure!(setups == 1, "run fixture set up {setups} times");
+                Ok(())
+            }))
     })
 }

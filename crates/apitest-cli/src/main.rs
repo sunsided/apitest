@@ -25,7 +25,9 @@ use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
 use apitest::report::junit_xml;
-use apitest::runner::{RunConfig, check_drift, run_suite, selects_tests, skip_suite};
+use apitest::runner::{
+    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
+};
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
 
@@ -574,7 +576,8 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
 
     let color = use_color(color, &std::io::stdout());
     // No test selected: nothing to set up for.
-    let session = if suites.iter().any(|s| selects_tests(s, &cfg)) {
+    let selected = suites.iter().any(|s| selects_tests(s, &cfg));
+    let session = if selected {
         lifecycle::begin(project.as_ref(), &cfg, color).await?
     } else {
         None
@@ -583,22 +586,14 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
         Some(s) => s.setup(&cfg).await,
         None => Ok(()),
     };
-    let mut reports = vec![];
-    for s in &suites {
-        let r = match &setup {
-            Ok(()) => run_suite(s, &cfg).await,
-            Err(e) => skip_suite(s, &cfg, e),
-        };
-        // miette on the terminal; the JUnit and JSON reports stay plain.
-        print!("{}", r.render_terminal(color));
-        reports.push(r);
-    }
+    let (reports, setup, fixtures_torn_down) =
+        run_and_print(&suites, &cfg, setup, selected, color).await;
 
     // A setup that failed half-way is never kept.
     let torn_down = match session {
         Some(s) => s.end(&cfg, args.keep && setup.is_ok()).await,
         None => true,
-    };
+    } && fixtures_torn_down;
 
     write_reports(&reports, args.junit, args.json, project.as_ref())?;
     if args.update_lock
@@ -608,6 +603,45 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
     }
 
     Ok(torn_down && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// Runs the suites of `apitest run` after the run setup, printing each report,
+/// or skips them when `setup` failed. With a test `selected`, the run
+/// fixtures are set up before the first suite and torn down after the last.
+/// Returns the reports, the setup outcome including the run fixtures, and
+/// whether their teardown worked.
+async fn run_and_print(
+    suites: &[Suite],
+    cfg: &RunConfig,
+    setup: Result<()>,
+    selected: bool,
+    color: bool,
+) -> (Vec<apitest::SuiteReport>, Result<()>, bool) {
+    let (setup, run) = match setup {
+        Ok(()) if selected => match RunFixtures::setup(suites, cfg).await {
+            Ok(run) => (Ok(()), run),
+            Err(e) => (Err(e), RunFixtures::none()),
+        },
+        other => (other, RunFixtures::none()),
+    };
+
+    let mut reports = vec![];
+    for s in suites {
+        let r = match &setup {
+            Ok(()) => run_suite_in(s, cfg, &run).await,
+            Err(e) => skip_suite(s, cfg, e),
+        };
+        // miette on the terminal; the JUnit and JSON reports stay plain.
+        print!("{}", r.render_terminal(color));
+        reports.push(r);
+    }
+
+    let errors = run.teardown().await;
+    for e in &errors {
+        eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
+    }
+
+    (reports, setup, errors.is_empty())
 }
 
 /// Writes the `JUnit` and JSON reports of a run, to the paths given on the
