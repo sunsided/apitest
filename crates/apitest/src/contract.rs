@@ -226,8 +226,14 @@ fn server_path(doc: &Value) -> String {
         }
     }
 
-    let path = match url.split_once("://") {
-        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+    // `scheme://host/path` and protocol-relative `//host/path` carry a host
+    // before the path; any other URL (`/api`, `api`) is all path.
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .or_else(|| url.strip_prefix("//"));
+    let path = match authority {
+        Some(rest) => rest.find('/').map_or("", |i| &rest[i..]),
         None => url.as_str(),
     };
     let path = path
@@ -908,6 +914,8 @@ mod tests {
             "/api"
         );
         assert_eq!(prefix(json!([{ "url": "api" }])), "/api");
+        assert_eq!(prefix(json!([{ "url": "//api.example.com/v1" }])), "/v1");
+        assert_eq!(prefix(json!([{ "url": "//api.example.com" }])), "");
         // Relative to where the spec is served: the variable is a path segment.
         let version = json!({ "version": { "default": "v2" } });
         assert_eq!(
