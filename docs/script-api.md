@@ -66,10 +66,11 @@ Test options:
 | Named locks; parallel tests that share one never overlap | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources: ["a", "b"]` or `resources: "a"`; `resource` is an alias | `resources=["a", "b"]` (an iterable of strings) |
 | Timeout in milliseconds | `timeout_ms: 5000`; `timeoutMs` is an alias | `timeoutMs: 5000` or `timeout_ms: 5000` | `timeout_ms=5000` |
 | Tags | `tags: ["smoke"]` | `tags: ["smoke"]` | `tags=["smoke"]` |
+| Needs a person; the run's interactive policy runs, skips or fails it ([Interactive runs](https://github.com/sunsided/apitest#interactive-runs)) | `interactive: true` | `interactive: true` | `interactive=True` |
 | Per-test setup, runs before the body inside the test scope | `setup: \|cx\| { .. }` | `setup: (cx) => { .. }` | `setup=f` |
 | Per-test teardown, runs after the body even if it failed | `teardown: \|cx\| { .. }` | `teardown: (cx) => { .. }` | `teardown=f` |
 
-- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer.
+- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer, and a test that is both `parallel` and `interactive` (in Python, registering such a test raises `ValueError`).
 - A callback that runs into its timeout is stopped. Requests it makes after that fail with `stopped: this callback timed out`.
 
 ### Suite hooks

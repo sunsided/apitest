@@ -655,6 +655,11 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         teardown_errors: vec![],
         scenarios: vec![],
     };
+    if let Some(error) = interactive_scenario(plan) {
+        report.setup_error = Some(error);
+        return report;
+    }
+
     let shared = match preflight(&suite, cfg, &mut report.drift).await {
         Ok(shared) => shared,
         Err(e) => {
@@ -678,6 +683,20 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         .extend(run_hooks(&suite, &scx, HookKind::AfterAll).await);
     report.teardown_errors.extend(scx.unwind().await);
     report
+}
+
+/// The error for the first scenario whose test is interactive: a load run
+/// cannot pause for a person, so it refuses to start.
+fn interactive_scenario(plan: &LoadPlan) -> Option<String> {
+    plan.scenarios.iter().find_map(|sc| {
+        let test = plan.suite.tests.iter().find(|t| t.name == sc.test)?;
+        test.opts.interactive.then(|| {
+            format!(
+                "scenario '{}': test '{}' is interactive; load runs cannot pause for a person",
+                sc.name, sc.test
+            )
+        })
+    })
 }
 
 /// Builds the shared run state and checks contract drift, storing the drift results.

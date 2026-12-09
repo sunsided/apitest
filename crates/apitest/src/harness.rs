@@ -640,7 +640,9 @@ fn suite_problems(r: &SuiteReport) -> Vec<String> {
 
 /// The trial of one test under nextest: its own failure first, then the suite's
 /// problems, then its cleanup errors. A skip only fails the trial when the suite
-/// had no problems to explain it.
+/// had no problems to explain it and it is not an interactive test the run
+/// skips on purpose (nextest fixes the ignored flag when it lists the tests,
+/// so the skip can only pass).
 fn folded_test_trial(t: TestReport, suite_problems: &[String]) -> Trial {
     let mut problems = suite_problems.to_vec();
     let trail = t.step_trail();
@@ -649,7 +651,9 @@ fn folded_test_trial(t: TestReport, suite_problems: &[String]) -> Trial {
             problems.insert(0, format!("steps:\n{trail}\n\n{message}"));
         }
         Outcome::Failed { message, .. } => problems.insert(0, message),
-        Outcome::Skipped { reason } if suite_problems.is_empty() => {
+        Outcome::Skipped { reason }
+            if suite_problems.is_empty() && reason != crate::runner::INTERACTIVE_SKIP =>
+        {
             problems.push(format!("skipped: {reason}"));
         }
         _ => {}

@@ -472,14 +472,15 @@ pub(crate) fn resolve_relative(base: &Path, p: &str) -> std::path::PathBuf {
     }
 }
 
-/// Applies language-neutral test options `{ parallel, serial, resources, timeout_ms, tags }`.
+/// Applies language-neutral test options `{ parallel, serial, resources, timeout_ms, tags, interactive }`.
 ///
 /// A non-object `v` is ignored. `timeoutMs` and `resource` are accepted as aliases.
 ///
 /// # Errors
 ///
 /// Fails on an unknown key, a `resources` value that is neither a string nor a
-/// list, or a `timeout_ms` that is not a non-negative integer.
+/// list, a `timeout_ms` that is not a non-negative integer, or a test that is
+/// both `parallel` and `interactive`.
 #[cfg(any(feature = "rhai", feature = "js"))]
 pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> Result<()> {
     use crate::suite::Concurrency;
@@ -518,11 +519,38 @@ pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> R
                     .flatten()
                     .filter_map(|v| v.as_str().map(str::to_string)),
             ),
+            "interactive" => opts.interactive = val.as_bool().unwrap_or(false),
             other => bail!(
-                "unknown test option '{other}' (parallel, serial, resources, timeout_ms, tags, setup, teardown)"
+                "unknown test option '{other}' (parallel, serial, resources, timeout_ms, tags, interactive, setup, teardown)"
             ),
         }
     }
 
+    if opts.interactive && opts.concurrency == Concurrency::Parallel {
+        bail!("an interactive test cannot be `parallel`");
+    }
+
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "rhai", feature = "js")))]
+mod tests {
+    use serde_json::json;
+
+    use super::apply_test_opts;
+    use crate::suite::TestOpts;
+
+    #[test]
+    fn interactive_option() {
+        let mut opts = TestOpts::default();
+        apply_test_opts(&mut opts, &json!({ "interactive": true, "serial": true })).unwrap();
+        assert!(opts.interactive);
+
+        let err = apply_test_opts(
+            &mut TestOpts::default(),
+            &json!({ "interactive": true, "parallel": true }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("parallel"), "{err}");
+    }
 }
