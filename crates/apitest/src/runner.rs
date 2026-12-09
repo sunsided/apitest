@@ -184,6 +184,21 @@ impl RunConfig {
         self
     }
 
+    /// Whether `url` is on the origin (scheme, host and port) of the base URL
+    /// or of a configured service. Only such requests carry the default
+    /// headers of a scope; a URL that does not parse is on no origin.
+    #[must_use]
+    pub fn is_service_origin(&self, url: &str) -> bool {
+        let origin = |u: &str| reqwest::Url::parse(u).ok().map(|u| u.origin());
+        let Some(target) = origin(url) else {
+            return false;
+        };
+
+        std::iter::once(&self.base_url)
+            .chain(self.services.values())
+            .any(|own| origin(own).as_ref() == Some(&target))
+    }
+
     /// Base URL for a service name. `None`, and any name while no services are
     /// configured at all (single-service setups), use `base_url`.
     ///
@@ -529,6 +544,17 @@ async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut 
     // none of them failed; a failed test does not take that away.
     if report.setup_error.is_none() && report.teardown_errors.is_empty() {
         scx.commit_usage();
+    }
+
+    for c in &suite.contracts {
+        report
+            .notes
+            .extend(c.unvalidated().into_iter().map(|(op, status)| {
+                format!(
+                    "contract {}: response {status} of {op} has no schema; body not validated",
+                    c.name
+                )
+            }));
     }
 
     if cfg.update_lock

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use rquickjs::context::EvalOptions;
@@ -59,7 +60,7 @@ globalThis.suite = function (name) {
   const hook = (kind) => (f) => { def.hooks.push({ kind, id: __reg(f, kind) }); return api; };
   const api = {
     contract(name, path, opts = {}) {
-      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, mode: opts.mode ?? null });
+      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, service: opts.service ?? null, mode: opts.mode ?? null });
       return api;
     },
     fixture(name, scope, setup, teardown) {
@@ -103,6 +104,7 @@ function __cx(n) {
     http: (m, p, o) => __resp(JSON.parse(n.http(m, p, JSON.stringify(o ?? {})))),
     call: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
     op: (c, op, o) => __resp(JSON.parse(n.call(c, op, JSON.stringify(o ?? {})))),
+    sleep: (ms) => __sleep(Number(ms)),
     defer: (f) => { if (typeof f !== "function") throw new TypeError("defer: expected a function"); const id = __nextDyn++; __dyn.set(id, f); n.defer(id); },
   };
 }
@@ -119,6 +121,23 @@ globalThis.assertEq = (a, b, m) => {
 };
 globalThis.unique = (prefix) => __unique(String(prefix));
 globalThis.uniqueEmail = (prefix) => `${__unique(String(prefix))}@example.test`;
+globalThis.sleep = (ms) => __sleep(Number(ms));
+globalThis.eventually = (f, opts) => {
+  if (typeof f !== "function") throw new TypeError("eventually: expected a function");
+  const timeout = opts?.timeoutMs ?? 10000, fixed = opts?.intervalMs;
+  const started = Date.now();
+  let delay = fixed ?? 50;
+  for (let attempts = 1; ; attempts++) {
+    try { return f(); } catch (e) {
+      const elapsed = Date.now() - started;
+      if (elapsed + delay > timeout) {
+        throw new Error(`still failing after ${attempts} attempts in ${(elapsed / 1000).toFixed(1)}s: ${e?.message ?? e}`, { cause: e });
+      }
+    }
+    __sleep(delay);
+    if (fixed === undefined) delay = Math.min(delay * 1.5, 1000);
+  }
+};
 globalThis.console = { log: (...a) => __print(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")) };
 "#;
 
@@ -246,7 +265,16 @@ const PRELUDE_NAME: &str = "apitest:prelude";
 fn suite_frames(stack: &str) -> String {
     stack
         .lines()
-        .filter(|frame| !frame.contains(PRELUDE_NAME) && !frame.trim_end().ends_with("(native)"))
+        .filter(|frame| {
+            // Judge the location only (`at f (file:1:2)` or `at file:1:2`), so
+            // a suite path or function name that mentions the prelude stays.
+            let frame = frame.trim();
+            let location = frame
+                .strip_suffix(')')
+                .and_then(|f| f.rsplit_once(" ("))
+                .map_or_else(|| frame.strip_prefix("at ").unwrap_or(frame), |(_, l)| l);
+            location != "native" && !location.starts_with(PRELUDE_NAME)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -529,6 +557,18 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
                 Function::new(ctx.clone(), |prefix: String| crate::dsl::unique(&prefix))?,
             )
             .map_err(|e| js_error(&ctx, &e))?;
+        ctx.globals()
+            .set(
+                "__sleep",
+                Function::new(ctx.clone(), |ms: f64| {
+                    // Scripts run on their own worker threads, so blocking is fine;
+                    // NaN and negative values do not wait.
+                    std::thread::sleep(
+                        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default(),
+                    );
+                })?,
+            )
+            .map_err(|e| js_error(&ctx, &e))?;
         ctx.eval_with_options::<(), _>(PRELUDE, named(PRELUDE_NAME))
             .map_err(|e| js_error(&ctx, &e))
             .context("prelude")?;
@@ -568,6 +608,8 @@ struct JsContract {
     path: String,
     /// URL or path of the live spec to compare against, if any.
     live_spec: Option<String>,
+    /// Service the contract's operations are sent to, if not the default.
+    service: Option<String>,
     /// Compatibility mode, parsed as [`Compat`].
     mode: Option<String>,
 }
@@ -644,7 +686,7 @@ pub fn load(path: &Path, workers: usize) -> Result<Vec<Suite>> {
 }
 
 /// Evaluates JS source in `workers` runtimes (at least one); relative contract
-/// paths resolve against `base`.
+/// paths resolve against `base`. Stack frames name the source `inline.js`.
 ///
 /// # Errors
 ///
@@ -715,6 +757,10 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
             contract = contract.live_spec(u);
         }
 
+        if let Some(s) = c.service {
+            contract = contract.service(s);
+        }
+
         if let Some(m) = c.mode {
             contract = contract.mode(m.parse::<Compat>()?);
         }
@@ -749,4 +795,31 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
 
     s.keep_alive(pool.clone());
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suite_frames_drop_prelude_and_native_frames_by_location() {
+        let stack = [
+            "    at fetchProfile (/s/frames.js:3:12)",
+            "    at http (apitest:prelude:103:24)",
+            "    at apitest:prelude:52:28",
+            "    at JSON.parse (native)",
+            "    at apitest_prelude_helper (/s/apitest:prelude-tests/a.js:1:1)",
+            "    at /s/frames.js:6:3",
+        ]
+        .join("\n");
+        assert_eq!(
+            suite_frames(&stack),
+            [
+                "    at fetchProfile (/s/frames.js:3:12)",
+                "    at apitest_prelude_helper (/s/apitest:prelude-tests/a.js:1:1)",
+                "    at /s/frames.js:6:3",
+            ]
+            .join("\n")
+        );
+    }
 }

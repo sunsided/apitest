@@ -467,6 +467,54 @@ async fn named_actors_from_config_with_variables() {
     }
 }
 
+/// Default headers of a scope reach the base URL and configured services,
+/// but not another origin; a header given on the request itself still does.
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_default_headers_stay_on_configured_origins() {
+    let (own, _) = start().await;
+    let (service, _) = start().await;
+    let (foreign, _) = start().await;
+    let urls =
+        [own.base_url(), service.base_url(), foreign.base_url()].map(|u| format!("{u}/echo"));
+    let probe = Probe::default();
+    let p = probe.clone();
+    let suite = Suite::new("origins")
+        .header("X-Suite", "s")
+        .test("t", move |cx| {
+            let (p, urls) = (p.clone(), urls.clone());
+            async move {
+                cx.default_header("X-Tenant", "t1");
+                for url in &urls {
+                    let r = cx
+                        .request("GET", url)
+                        .header("X-Request", "r")
+                        .send()
+                        .await?;
+                    p.push(json!([
+                        r.body["x-suite"],
+                        r.body["x-tenant"],
+                        r.body["x-request"]
+                    ]));
+                }
+                Ok(())
+            }
+        });
+    let c = RunConfig::new(own.base_url())
+        .service("other", service.base_url())
+        .quiet(true);
+
+    run_suite(&suite, &c).await.assert_passed();
+
+    assert_eq!(
+        probe.all(),
+        [
+            json!(["s", "t1", "r"]),
+            json!(["s", "t1", "r"]),
+            json!([null, null, "r"]),
+        ]
+    );
+}
+
 /// A fresh directory under the system temp dir for `.env` files, unique to `name`.
 fn env_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("apitest-{name}-{}", std::process::id()));

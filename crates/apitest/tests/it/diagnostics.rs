@@ -198,4 +198,6 @@ s.test("assertion", (cx) => {
         );
         assert!(!message.contains("(native)"), "{message}");
     }
+
+    std::fs::remove_dir_all(&dir).ok();
 }
