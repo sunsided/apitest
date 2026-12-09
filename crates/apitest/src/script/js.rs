@@ -716,7 +716,7 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
             .set(
                 "__print",
                 Function::new(ctx.clone(), |m: String| {
-                    eprintln!("{}", crate::redact::console(&format!("  [js] {m}")));
+                    super::print(&format!("[js] {m}"));
                 })?,
             )
             .map_err(|e| js_error(&ctx, &e))?;

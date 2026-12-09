@@ -28,6 +28,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::context::{Ctx, Scope, Shared, guarded, guarded_value};
+use crate::events::{Event, ScopeEvent, observe_run, scoped};
 pub use drift::check_drift;
 pub(crate) use drift::drift_failure;
 
@@ -109,6 +110,9 @@ pub struct RunConfig {
     /// a run never blocks; the CLI, the harness and Python resolve it with
     /// [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process).
     pub interactive: crate::interactive::InteractivePolicy,
+    /// Receives run events as they happen (see [`crate::events`]). `None`
+    /// (the default) costs nothing.
+    pub events: Option<crate::events::EventSink>,
 }
 
 impl Default for RunConfig {
@@ -139,6 +143,7 @@ impl Default for RunConfig {
             actors: BTreeMap::new(),
             signing_keys: BTreeMap::new(),
             interactive: crate::interactive::InteractivePolicy::Skip,
+            events: None,
         }
     }
 }
@@ -290,6 +295,21 @@ impl RunConfig {
         self.quiet = yes;
         self
     }
+
+    /// Sends the run's events to `sink`.
+    #[must_use]
+    pub fn events(mut self, sink: crate::events::EventSink) -> Self {
+        self.events = Some(sink);
+        self
+    }
+
+    /// Sends the event `event` builds, if a sink is set; otherwise nothing
+    /// is built.
+    pub(crate) fn emit(&self, event: impl FnOnce() -> Event) {
+        if let Some(sink) = &self.events {
+            sink.emit(event(), &self.redactor);
+        }
+    }
 }
 
 /// Builds the state shared by every context of one run: HTTP client, effective
@@ -428,7 +448,11 @@ fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> Result<b
 pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Result<()> {
     let timeout = cx.config().hook_timeout;
     for f in suite.fixtures_for(scope) {
-        let value = guarded_value(cx, (f.setup)(cx.clone()), timeout)
+        let kind = || ScopeEvent::Fixture {
+            name: f.name.clone(),
+            scope,
+        };
+        let value = scoped(cx, kind, guarded_value(cx, (f.setup)(cx.clone()), timeout))
             .await
             .with_context(|| format!("fixture '{}' ({scope}) setup", f.name))?;
         cx.set(f.name.clone(), value)?;
@@ -450,7 +474,8 @@ pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Res
 pub(crate) async fn run_hooks(suite: &Suite, cx: &Ctx, kind: HookKind) -> Vec<String> {
     let mut errors = vec![];
     for h in suite.hooks(kind) {
-        if let Err(e) = guarded(cx, h(cx.clone()), cx.config().hook_timeout).await {
+        let work = guarded(cx, h(cx.clone()), cx.config().hook_timeout);
+        if let Err(e) = scoped(cx, || ScopeEvent::Hook { hook: kind }, work).await {
             errors.push(format!("{kind:?}: {e:#}"));
             if matches!(kind, HookKind::BeforeAll | HookKind::BeforeEach) {
                 break; // a failed setup hook stops the remaining setup hooks
@@ -471,7 +496,7 @@ pub(crate) async fn run_test(
     parent: &Ctx,
     test: &TestCase,
 ) -> (Result<()>, Vec<String>, Vec<StepReport>) {
-    let cx = parent.child(Scope::Test, test.name.clone());
+    let cx = parent.child_test(test.name.clone(), suite.test_id(test));
     let cfg = cx.config().clone();
 
     let mut result = setup_fixtures(suite, &cx, Scope::Test).await;
@@ -488,7 +513,8 @@ pub(crate) async fn run_test(
         && let Some(setup) = &test.opts.setup
     {
         setup_attempted = true;
-        result = guarded(&cx, setup(cx.clone()), cfg.hook_timeout)
+        let work = guarded(&cx, setup(cx.clone()), cfg.hook_timeout);
+        result = scoped(&cx, || ScopeEvent::TestSetup, work)
             .await
             .context("test setup");
     }
@@ -524,7 +550,12 @@ async fn test_cleanup(
     let mut errors = vec![];
     if run_teardown
         && let Some(td) = &test.opts.teardown
-        && let Err(e) = guarded(cx, td(cx.clone()), cfg.hook_timeout).await
+        && let Err(e) = scoped(
+            cx,
+            || ScopeEvent::TestTeardown,
+            guarded(cx, td(cx.clone()), cfg.hook_timeout),
+        )
+        .await
     {
         errors.push(format!("test teardown: {e:#}"));
     }
@@ -536,10 +567,14 @@ async fn test_cleanup(
 /// Runs the test at `index` in the VU scope `vu` and turns the result into a report.
 async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
     let test = &suite.tests[index];
+    let cfg = vu.config();
+    cfg.emit(|| Event::TestStarted {
+        id: suite.test_id(test),
+    });
     let started = Instant::now();
     let (result, teardown_errors, steps) = run_test(&suite, &vu, test).await;
 
-    TestReport {
+    let report = TestReport {
         name: test.name.clone(),
         id: suite.test_id(test),
         steps,
@@ -549,7 +584,16 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
         },
         duration_ms: elapsed_ms(started),
         teardown_errors,
-    }
+    };
+    cfg.emit(|| Event::TestFinished {
+        chain: match &report.outcome {
+            Outcome::Failed { chain, .. } => chain.clone(),
+            _ => vec![],
+        },
+        report: report.clone(),
+    });
+
+    report
 }
 
 /// Milliseconds since `started`.
@@ -568,7 +612,21 @@ fn elapsed_ms(started: Instant) -> f64 {
 /// The call is a run of its own: the suite's run fixtures ([`Scope::Run`]) are
 /// set up before it and torn down after it. To share them between suites, use
 /// [`run_suites`] or [`RunFixtures`] with [`run_suite_in`].
+///
+/// With an event sink set ([`RunConfig::events`]), the call is one observed
+/// run (see [`observe_run`]).
 pub async fn run_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
+    let (owned, c) = (suite.clone(), cfg.clone());
+    observe_run(std::slice::from_ref(suite), cfg, async move {
+        let report = run_one_suite(&owned, &c).await;
+        let passed = report.passed();
+        (report, passed)
+    })
+    .await
+}
+
+/// [`run_suite`] inside its observed run.
+async fn run_one_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
     let run = if selects_tests(suite, cfg) {
         RunFixtures::setup(std::slice::from_ref(suite), cfg).await
     } else {
@@ -581,17 +639,29 @@ pub async fn run_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
 
     let mut report = run_suite_unmasked(suite, cfg, &run).await;
     report.teardown_errors.extend(run.teardown().await);
-    report.redact(&cfg.redactor);
-    report
+    finish_suite(report, cfg)
 }
 
 /// [`run_suite`] as part of a larger run whose run fixtures are set up in
 /// `run`: their values are on the suite's run frame, where `cx.get(name)` and
 /// fixture parameters find them. The suite's own run fixtures are not set up
 /// again.
+///
+/// With an event sink set, the suite's events are sent, but no run
+/// boundaries: wrap the whole run in [`observe_run`] for those.
 pub async fn run_suite_in(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
-    let mut report = run_suite_unmasked(suite, cfg, run).await;
+    let report = run_suite_unmasked(suite, cfg, run).await;
+    finish_suite(report, cfg)
+}
+
+/// Masks `report` and sends it as `SuiteFinished`.
+fn finish_suite(mut report: SuiteReport, cfg: &RunConfig) -> SuiteReport {
     report.redact(&cfg.redactor);
+    cfg.emit(|| Event::SuiteFinished {
+        setup_chain: report.setup_chain.clone(),
+        report: report.clone(),
+    });
+
     report
 }
 
@@ -643,6 +713,9 @@ async fn run_suite_unmasked(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -
 /// fixtures and hooks. Nothing of the suite runs when it picks none.
 async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
     let started = Instant::now();
+    cfg.emit(|| Event::SuiteStarted {
+        suite: suite.name.clone(),
+    });
     let suite = Arc::new(suite.clone());
     let selected = select_tests(&suite, cfg);
     let mut report = SuiteReport {
@@ -723,7 +796,7 @@ fn held_back(suite: &Suite, cfg: &RunConfig, i: usize) -> bool {
 
 /// Indices of the tests that run: those in the run's [`RunConfig::selection`], less
 /// the interactive ones the run's policy holds back.
-fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
+pub(crate) fn select_tests(suite: &Suite, cfg: &RunConfig) -> Vec<usize> {
     (0..suite.tests.len())
         .filter(|&i| selected(suite, cfg, i) && !held_back(suite, cfg, i))
         .collect()
@@ -770,7 +843,12 @@ pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
 /// failed with `error`: the error as its setup failure, every selected test
 /// skipped. Nothing of the suite runs.
 #[must_use]
+///
+/// With an event sink set, it sends `SuiteStarted` and `SuiteFinished`.
 pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> SuiteReport {
+    cfg.emit(|| Event::SuiteStarted {
+        suite: suite.name.clone(),
+    });
     let mut report = SuiteReport {
         suite: suite.name.clone(),
         tests: skipped_reports(suite, &select_tests(suite, cfg), "run setup failed"),
@@ -784,8 +862,7 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
     };
     report.set_setup_error(error);
     add_held_back(suite, cfg, &mut report);
-    report.redact(&cfg.redactor);
-    report
+    finish_suite(report, cfg)
 }
 
 /// `Skipped` reports with `reason` for the selected tests.
@@ -846,7 +923,13 @@ async fn drift_gate(
     report: &mut SuiteReport,
 ) -> Result<(), (anyhow::Error, &'static str)> {
     match check_drift(&suite.contracts, cfg).await {
-        Ok(drift) => report.drift = drift,
+        Ok(drift) => {
+            cfg.emit(|| Event::DriftChecked {
+                suite: suite.name.clone(),
+                reports: drift.clone(),
+            });
+            report.drift = drift;
+        }
         // The check is off, so a spec that cannot be had must not stop the
         // tests either: they may well run against a service that hides it.
         Err(e) if !cfg.check_drift => {
@@ -989,6 +1072,7 @@ async fn schedule(
                 let res_locks = resource_locks(&mut locks, &test.opts.resources);
                 let (sem, suite, vu) = (sem.clone(), suite.clone(), vu.clone());
                 running.spawn(async move {
+                    vu.config().emit(|| waiting(&suite, i));
                     // Resources first (sorted → no lock-order deadlocks), then a concurrency slot.
                     let mut guards = vec![];
                     for l in res_locks {
@@ -1004,6 +1088,21 @@ async fn schedule(
 
     drain(&mut running, &mut results).await;
     results.into_values().collect()
+}
+
+/// `TestWaiting` for the parallel test at `index`: its resources, sorted
+/// and deduplicated like their locks, then the concurrency slot.
+fn waiting(suite: &Suite, index: usize) -> Event {
+    let test = &suite.tests[index];
+    let mut on = test.opts.resources.clone();
+    on.sort();
+    on.dedup();
+    on.push("max_parallel".into());
+
+    Event::TestWaiting {
+        id: suite.test_id(test),
+        on,
+    }
 }
 
 /// The locks of `resources`, sorted and deduplicated, created in `locks` on first use.
@@ -1028,7 +1127,22 @@ fn resource_locks(
 /// Runs several suites one after another, as one run: their run fixtures
 /// are set up once before the first suite and torn down after the last one,
 /// whose report also carries the teardown failures.
+///
+/// With an event sink set ([`RunConfig::events`]), the call is one observed
+/// run (see [`observe_run`]).
 pub async fn run_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
+    let (owned, c) = (suites.to_vec(), cfg.clone());
+    observe_run(suites, cfg, async move {
+        let reports = run_all_suites(&owned, &c).await;
+        let passed = reports.iter().all(SuiteReport::passed);
+        (reports, passed)
+    })
+    .await
+}
+
+/// [`run_suites`] inside its observed run. The last suite's `SuiteFinished`
+/// waits for the run fixtures' teardown, whose failures its report carries.
+async fn run_all_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
     let run = if suites.iter().any(|s| selects_tests(s, cfg)) {
         RunFixtures::setup(suites, cfg).await
     } else {
@@ -1040,14 +1154,19 @@ pub async fn run_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
     };
 
     let mut out = vec![];
-    for s in suites {
-        out.push(run_suite_in(s, cfg, &run).await);
+    for (i, s) in suites.iter().enumerate() {
+        let report = run_suite_unmasked(s, cfg, &run).await;
+        out.push(if i + 1 < suites.len() {
+            finish_suite(report, cfg)
+        } else {
+            report
+        });
     }
 
     let errors = run.teardown().await;
-    if let Some(last) = out.last_mut() {
-        last.teardown_errors
-            .extend(errors.iter().map(|e| cfg.redactor.redact(e)));
+    if let Some(mut last) = out.pop() {
+        last.teardown_errors.extend(errors);
+        out.push(finish_suite(last, cfg));
     }
 
     out

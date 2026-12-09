@@ -7,13 +7,13 @@
 
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::contract::{DriftReport, Severity};
 use crate::redact::Redactor;
 
 /// How a test ended. Serialized as `{"status": "passed" | "failed" | "skipped", ...}`.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Outcome {
     /// The body (and its setup) succeeded. Cleanup failures are tracked separately.
@@ -27,7 +27,8 @@ pub enum Outcome {
         ///
         /// Not serialized. Empty when the failure didn't come from an error value,
         /// and ignored unless it joins (with `": "`) to `message`; build both with
-        /// [`Outcome::failed`].
+        /// [`Outcome::failed`]. Events carry it next to the report
+        /// ([`crate::events::Event::TestFinished`]).
         #[serde(skip)]
         chain: Vec<String>,
     },
@@ -57,7 +58,7 @@ fn error_chain(e: &anyhow::Error) -> Vec<String> {
 }
 
 /// A named step inside a test (see [`crate::dsl::step`]).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepReport {
     /// Step name as given in the test.
     pub name: String,
@@ -65,10 +66,18 @@ pub struct StepReport {
     pub duration_ms: f64,
     /// `None` if the step succeeded.
     pub error: Option<String>,
+    /// The step's id in the run's events; only set while an event sink is
+    /// active ([`crate::RunConfig::events`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<crate::events::StepId>,
+    /// The id of the step this one ran in; only set while an event sink is
+    /// active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<crate::events::StepId>,
 }
 
 /// Result of one functional test.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
     /// Test name inside its suite.
     pub name: String,
@@ -136,7 +145,7 @@ impl TestReport {
 }
 
 /// Result of one suite run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuiteReport {
     /// Suite name.
     pub suite: String,
@@ -147,7 +156,8 @@ pub struct SuiteReport {
     /// Cause chain of `setup_error`, outermost first, for terminal rendering.
     ///
     /// Not serialized; empty when the failure didn't come from an error value.
-    /// Set both with [`SuiteReport::set_setup_error`].
+    /// Set both with [`SuiteReport::set_setup_error`]. Events carry it next
+    /// to the report ([`crate::events::Event::SuiteFinished`]).
     #[serde(skip)]
     pub setup_chain: Vec<String>,
     /// Suite-level teardown failures (`after_all`, suite/vu cleanups).

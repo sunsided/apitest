@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 use crate::auth::Auth;
 use crate::context::{Ctx, Scope};
 use crate::contract::{Contract, OpUsage, call_base};
+use crate::events::{Event, RequestEvent, Validation};
 use crate::trace::SpanContext;
 
 /// Request options. This is the shape every frontend passes in
@@ -793,12 +794,86 @@ impl Ctx {
             self.record_usage(c, OpUsage::of_request(id, &opts));
         }
 
+        let url = render_url(path, &opts.path, base_url)?;
+        let (client, request, sent, span) =
+            self.prepare(method, &url, op.as_ref(), &opts, validate)?;
+        let started = Instant::now();
+        let result = fetch(&client, request).await;
+        let elapsed = started.elapsed();
+        #[cfg(feature = "load")]
+        self.record_metrics(&result, elapsed);
+
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        let operation = || op.as_ref().map(|(c, id)| format!("{}:{id}", c.name));
+        let event = |status, validation, trace: Option<&SpanContext>| RequestEvent {
+            test: self.test_id(),
+            step: crate::events::current_step(),
+            method: method.to_string(),
+            path_template: path.to_string(),
+            operation: operation(),
+            status,
+            ms: elapsed_ms,
+            trace_id: trace.map(|t| t.trace_id.clone()),
+            validation,
+            capture: None,
+        };
+
+        let received = result.with_context(|| format!("{method} {} failed", without_query(&url)));
+        let (status, headers, bytes) = match received {
+            Ok(r) => r,
+            Err(e) => {
+                self.request_event(|| event(None, Validation::NotValidated, span.as_ref()));
+                return Err(e);
+            }
+        };
+        let text = decode_text(headers.get("content-type").map(String::as_str), &bytes);
+        let response = Response {
+            status,
+            headers,
+            body: parse_body(&text),
+            text,
+            bytes,
+            elapsed_ms,
+            operation: operation(),
+            request: sent,
+            trace: span,
+        };
+
+        let check = op.as_ref().and_then(|(c, id)| {
+            self.record_usage(c, OpUsage::of_status(id, status));
+            validate.then(|| c.validate_response(id, status, &response.body))
+        });
+        let validation = match &check {
+            None => Validation::NotValidated,
+            Some(Ok(())) => Validation::Ok,
+            Some(Err(e)) => Validation::Violation(format!("{e:#}")),
+        };
+        self.request_event(|| event(Some(status), validation, response.trace.as_ref()));
+        check.transpose()?;
+
+        Ok(response)
+    }
+
+    /// The request to `url` with all its headers, checked against the
+    /// contract if `validate`; what it sends, and its span if traced.
+    fn prepare(
+        &self,
+        method: &str,
+        url: &str,
+        op: Option<&(Arc<Contract>, String)>,
+        opts: &RequestOpts,
+        validate: bool,
+    ) -> Result<(
+        reqwest::Client,
+        reqwest::Request,
+        SentRequest,
+        Option<SpanContext>,
+    )> {
         // Scope headers and trace headers depend on where the request goes,
         // and the parameter check needs every header that goes out.
-        let url = render_url(path, &opts.path, base_url)?;
-        let mut headers = self.explicit_headers(&opts, &url);
-        let span = self.add_trace_headers(&mut headers, opts.trace, &url);
-        if validate && let Some((c, id)) = &op {
+        let mut headers = self.explicit_headers(opts, url);
+        let span = self.add_trace_headers(&mut headers, opts.trace, url);
+        if validate && let Some((c, id)) = op {
             c.validate_params(id, &opts.path, &opts.query, &headers)?;
             if let Some(body) = &opts.json {
                 c.validate_request(id, body)?;
@@ -808,47 +883,30 @@ impl Ctx {
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
         let (client, request) = self
-            .build_request(method_parsed, &url, &headers, &opts)
+            .build_request(method_parsed, url, &headers, opts)
             .build_split();
         let request = request
             .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("{method} {} failed", without_query(&url)))?;
+            .with_context(|| format!("{method} {} failed", without_query(url)))?;
         let sent = SentRequest {
             method: method.to_string(),
-            url: url.clone(),
+            url: url.to_string(),
             headers: headers.iter().cloned().collect(),
             query: request.url().query().map(str::to_string),
         };
 
-        let started = Instant::now();
-        let result = fetch(&client, request).await;
-        let elapsed = started.elapsed();
+        Ok((client, request, sent, span))
+    }
+
+    /// Sends the `Request` event `event` builds, if a sink is set. Under
+    /// load, requests are not sent one by one.
+    fn request_event(&self, event: impl FnOnce() -> RequestEvent) {
         #[cfg(feature = "load")]
-        self.record_metrics(&result, elapsed);
-
-        let (status, headers, bytes) =
-            result.with_context(|| format!("{method} {} failed", without_query(&url)))?;
-        let text = decode_text(headers.get("content-type").map(String::as_str), &bytes);
-        let response = Response {
-            status,
-            headers,
-            body: parse_body(&text),
-            text,
-            bytes,
-            elapsed_ms: elapsed.as_secs_f64() * 1000.0,
-            operation: op.as_ref().map(|(c, id)| format!("{}:{id}", c.name)),
-            request: sent,
-            trace: span,
-        };
-
-        if let Some((c, id)) = &op {
-            self.record_usage(c, OpUsage::of_status(id, status));
-            if validate {
-                c.validate_response(id, status, &response.body)?;
-            }
+        if self.metrics().is_some() {
+            return;
         }
 
-        Ok(response)
+        self.shared.config.emit(|| Event::Request(event()));
     }
 
     /// Whether this contract call is validated. Validation is sampled (every

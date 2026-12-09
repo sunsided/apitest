@@ -14,6 +14,8 @@ mod cucumber;
 mod demo;
 #[cfg(all(feature = "axum", feature = "diagnostics"))]
 mod diagnostics;
+#[cfg(all(feature = "axum", feature = "load", feature = "rhai", feature = "js"))]
+mod events;
 #[cfg(all(feature = "axum", feature = "rhai", feature = "js"))]
 mod headers;
 mod interactive;

@@ -89,6 +89,8 @@ pub(crate) struct Frame {
     name: String,
     /// Virtual user index, inherited from the parent unless this is a VU frame.
     vu: Option<usize>,
+    /// The test's harness id; only set on test frames.
+    test_id: Option<String>,
     /// The enclosing frame; `None` only for the run frame.
     parent: Option<Arc<Frame>>,
     /// Fixture values and [`Ctx::set`] values stored in this scope.
@@ -147,6 +149,7 @@ impl Ctx {
                 scope: Scope::Run,
                 name: "run".into(),
                 vu: None,
+                test_id: None,
                 parent: None,
                 values: Mutex::default(),
                 headers: Mutex::default(),
@@ -164,6 +167,18 @@ impl Ctx {
     /// Opens a child scope.
     pub(crate) fn child(&self, scope: Scope, name: impl Into<String>) -> Self {
         self.child_frame(scope, name.into(), None)
+    }
+
+    /// Opens the scope of the test with harness id `id`.
+    pub(crate) fn child_test(&self, name: impl Into<String>, id: String) -> Self {
+        let mut cx = self.child_frame(Scope::Test, name.into(), None);
+        Arc::get_mut(&mut cx.frame).expect("fresh frame").test_id = Some(id);
+        cx
+    }
+
+    /// Harness id of the test this context runs in, if any.
+    pub(crate) fn test_id(&self) -> Option<String> {
+        self.frames().find_map(|frame| frame.test_id.clone())
     }
 
     /// Opens a virtual-user scope.
@@ -187,6 +202,7 @@ impl Ctx {
                 scope,
                 name,
                 vu: vu.or(self.frame.vu),
+                test_id: None,
                 parent: Some(self.frame.clone()),
                 values: Mutex::default(),
                 headers: Mutex::default(),
@@ -486,12 +502,27 @@ impl Ctx {
     }
 
     /// Prints a log line tagged with the current scope path, with secrets and
-    /// redaction patterns masked.
+    /// redaction patterns masked. With an event sink set
+    /// ([`RunConfig::events`]) it becomes a `Log` event instead.
     pub fn log(&self, msg: impl fmt::Display) {
-        if !self.shared.config.quiet {
+        if self.shared.config.quiet {
+            return;
+        }
+
+        if self.shared.config.events.is_some() {
+            self.log_event(msg.to_string());
+        } else {
             let line = format!("  [{}] {msg}", self.path());
             eprintln!("{}", self.shared.config.redactor.redact(&line));
         }
+    }
+
+    /// Sends `line` as a `Log` event of this scope.
+    pub(crate) fn log_event(&self, line: String) {
+        self.shared.config.emit(|| crate::events::Event::Log {
+            scope: self.path(),
+            line,
+        });
     }
 
     /// Runs all cleanups of this scope (LIFO). Returns one message per failed cleanup.
@@ -503,7 +534,17 @@ impl Ctx {
             let next = self.frame.teardown.lock().unwrap().pop();
             let Some(d) = next else { break };
             let cx = self.clone();
-            if let Err(e) = guarded(&cx, (d.f)(cx.clone()), timeout).await {
+            let started = std::time::Instant::now();
+            let result = guarded(&cx, (d.f)(cx.clone()), timeout).await;
+            self.shared
+                .config
+                .emit(|| crate::events::Event::CleanupFinished {
+                    scope: self.path(),
+                    label: d.label.clone(),
+                    ms: started.elapsed().as_secs_f64() * 1000.0,
+                    error: result.as_ref().err().map(|e| format!("{e:#}")),
+                });
+            if let Err(e) = result {
                 errors.push(format!("cleanup '{}' in {}: {e:#}", d.label, self.path()));
             }
         }
@@ -612,19 +653,19 @@ where
             abort.abort();
             Err(anyhow!("timed out after {timeout:?}"))
         }
-        Ok(Err(join)) if join.is_panic() => {
-            Err(anyhow!("panicked: {}", panic_message(&*join.into_panic())))
-        }
+        Ok(Err(join)) if join.is_panic() => Err(anyhow!(
+            "panicked: {}",
+            panic_message(&*join.into_panic()).unwrap_or_else(|| "<non-string panic>".into())
+        )),
         Ok(Err(join)) => Err(anyhow!("task failed: {join}")),
         Ok(Ok(r)) => r,
     }
 }
 
-/// The message of a panic payload (`&str` or `String`), or a placeholder.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+/// The message of a panic payload, if it is a `&str` or `String`.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<String> {
     payload
         .downcast_ref::<&str>()
         .map(std::string::ToString::to_string)
         .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "<non-string panic>".into())
 }

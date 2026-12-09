@@ -29,7 +29,8 @@ thread_local! {
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     /// The context of the script callback running on this thread, for helpers
     /// without a `cx`: `hmac` registers its key with the run's redactor, and
-    /// `verify_signature` reads the run's signing keys.
+    /// `verify_signature` reads the run's signing keys, and `print` output goes
+    /// to the run's event sink.
     static CALLBACK: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
 
@@ -46,7 +47,9 @@ impl Drop for CancelOnDrop {
 }
 
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
-/// `cx` as the context [`hmac()`] and [`verify_signature()`] use.
+/// `cx` as the callback's context: [`hmac()`] registers keys with its run's
+/// redactor, [`verify_signature()`] reads its signing keys, and its event sink
+/// gets [`print()`] output.
 pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
     let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
@@ -59,6 +62,22 @@ pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() ->
 /// The context of the script callback running on this thread, if any.
 fn callback_cx() -> Option<Ctx> {
     CALLBACK.with(|c| c.borrow().clone())
+}
+
+/// Script `print`, `debug` and `console.log` output, `line` tagged with
+/// the engine: a `Log` event when the callback's run has an event sink,
+/// otherwise a masked line on stderr.
+pub(crate) fn print(line: &str) {
+    let sent = CALLBACK.with(|c| match c.borrow().as_ref() {
+        Some(cx) if cx.config().events.is_some() => {
+            cx.log_event(line.to_string());
+            true
+        }
+        _ => false,
+    });
+    if !sent {
+        eprintln!("{}", crate::redact::console(&format!("  {line}")));
+    }
 }
 
 /// Whether the script callback running on this thread was given up on (it

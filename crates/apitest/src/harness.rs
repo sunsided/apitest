@@ -757,6 +757,8 @@ mod tests {
                 name: "sign in".into(),
                 duration_ms: 1.0,
                 error: Some("login as 'mallory' failed: status 401".into()),
+                id: None,
+                parent: None,
             }],
         };
 

@@ -3,7 +3,7 @@
 
 /// The billing suite written in Rust, plus the paths to its specs and script versions.
 #[path = "../support/rust_suite.rs"]
-mod rust_suite;
+pub(crate) mod rust_suite;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
