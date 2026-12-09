@@ -154,7 +154,10 @@ pub struct SigningKey {
     /// For public keys: PEM (`-----BEGIN PUBLIC KEY-----`, also PKCS #1 RSA),
     /// or base64 of the DER `SubjectPublicKeyInfo` or the raw key. For
     /// `hmac-sha256`: the shared secret, base64 encoded; it is registered with
-    /// the run's redactor when verified inside a run.
+    /// the run's redactor when verified inside a fixture, hook, test or
+    /// cleanup. Outside one (or on a task spawned from one) there is no run
+    /// to register it with: register it yourself
+    /// ([`crate::redact::Redactor::secret`]) if it could end up in output.
     pub key: String,
 }
 
@@ -186,6 +189,10 @@ impl Response {
     /// the parameter out. `@query`, `@query-param`, `@target-uri` and
     /// `@request-target` are refused: the request's query string is not
     /// recorded.
+    ///
+    /// The `nonce` parameter is not checked: replay protection needs the
+    /// nonces seen per `keyid` kept across responses, which this check does
+    /// not do. A replayed response with a valid signature verifies.
     ///
     /// # Errors
     ///
@@ -299,7 +306,8 @@ impl Response {
         Ok(base)
     }
 
-    /// The value of one covered component.
+    /// The value of one covered component; a field value without leading and
+    /// trailing SP and HTAB, as RFC 9421 section 2.1 canonicalizes it.
     fn component_value(&self, component: &Item) -> Result<String> {
         let id = component.serialize();
         let BareItem::String(name) = &component.bare_item else {
@@ -327,7 +335,7 @@ impl Response {
         };
         let from = if req { "request" } else { "response" };
         value
-            .map(|v| v.trim().to_string())
+            .map(|v| v.trim_matches([' ', '\t']).to_string())
             .ok_or_else(|| anyhow!("covered field {name} is missing from the {from}"))
     }
 
