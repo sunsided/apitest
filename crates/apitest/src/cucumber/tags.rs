@@ -116,11 +116,13 @@ pub(super) fn contracts(tags: &[String], base: &Path) -> Result<Vec<Contract>> {
 }
 
 /// Scenario tags (feature and rule tags first) → test options. The innermost
-/// `@parallel`/`@serial` wins; tags that are no option become test tags.
+/// `@parallel`/`@serial` wins; `@interactive` (alias `@manual`) marks a test
+/// that needs a person; tags that are no option become test tags.
 ///
 /// # Errors
 ///
-/// Fails on a `@timeout:` that is not a duration.
+/// Fails on a `@timeout:` that is not a duration, and on a scenario that ends
+/// up both `@parallel` and `@interactive`.
 pub(super) fn test_opts(tags: &[String]) -> Result<TestOpts> {
     let mut opts = TestOpts::default();
     for tag in tags {
@@ -128,6 +130,8 @@ pub(super) fn test_opts(tags: &[String]) -> Result<TestOpts> {
             opts.concurrency = Concurrency::Parallel;
         } else if tag == "serial" {
             opts.concurrency = Concurrency::Serial;
+        } else if tag == "interactive" || tag == "manual" {
+            opts.interactive = true;
         } else if let Some(r) = tag.strip_prefix("resource:") {
             opts.resources.push(r.to_string());
         } else if let Some(t) = tag.strip_prefix("timeout:") {
@@ -135,6 +139,10 @@ pub(super) fn test_opts(tags: &[String]) -> Result<TestOpts> {
         } else if !CONTRACT_TAGS.iter().any(|p| tag.starts_with(p)) {
             opts.tags.push(tag.clone());
         }
+    }
+
+    if opts.interactive && opts.concurrency == Concurrency::Parallel {
+        bail!("@interactive scenarios cannot be @parallel");
     }
 
     Ok(opts)
@@ -218,6 +226,12 @@ mod tests {
         assert_eq!(o.timeout, Some(Duration::from_secs(5)));
         assert_eq!(o.tags, vec!["smoke"]);
         assert!(test_opts(&tags(&["timeout:5"])).is_err());
+        assert!(test_opts(&tags(&["manual"])).unwrap().interactive);
+        assert_eq!(
+            test_opts(&tags(&["interactive", "smoke"])).unwrap().tags,
+            ["smoke"]
+        );
+        assert!(test_opts(&tags(&["parallel", "interactive"])).is_err());
     }
 
     #[test]

@@ -162,6 +162,8 @@ declare namespace apitest {
     timeoutMs?: number;
     timeout_ms?: number;
     tags?: string[];
+    /** Needs a person: the run's interactive policy runs, skips or fails it. Cannot be combined with `parallel`. */
+    interactive?: boolean;
     /** Runs before the body, inside the test scope. */
     setup?: (cx: Ctx) => unknown;
     /** Runs after the body, even if it failed. */

@@ -45,6 +45,8 @@ struct Args {
     tags: Vec<String>,
     /// `timeout_ms = N`: per-test timeout in milliseconds.
     timeout_ms: Option<u64>,
+    /// `interactive`: the test needs a person; exclusive with `parallel`.
+    interactive: bool,
 }
 
 /// Reads a string literal or an array of string literals.
@@ -85,6 +87,7 @@ fn parse_args(attr: TokenStream, allowed: &[&str]) -> syn::Result<Args> {
         match key.as_str() {
             "parallel" => a.parallel = true,
             "serial" => a.serial = true,
+            "interactive" => a.interactive = true,
             "name" => a.name = Some(string(&meta.value()?.parse()?)?),
             "suite" => a.suite = Some(string(&meta.value()?.parse()?)?),
             "scope" => a.scope = Some(string(&meta.value()?.parse()?)?),
@@ -106,6 +109,13 @@ fn parse_args(attr: TokenStream, allowed: &[&str]) -> syn::Result<Args> {
         return Err(syn::Error::new(
             Span::call_site(),
             "a test is either `parallel` or `serial`",
+        ));
+    }
+
+    if a.parallel && a.interactive {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "an `interactive` test cannot be `parallel`",
         ));
     }
 
@@ -224,7 +234,7 @@ fn returns_unit(f: &ItemFn) -> bool {
 /// ```
 ///
 /// Arguments: `parallel` | `serial` (default), `resources = [..]`, `timeout_ms = N`,
-/// `tags = [..]`, `name = "display name"`, `suite = "suite key"` (default: module path).
+/// `tags = [..]`, `interactive` (needs a person), `name = "display name"`, `suite = "suite key"` (default: module path).
 #[proc_macro_attribute]
 pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
     let f = parse_macro_input!(item as ItemFn);
@@ -249,6 +259,7 @@ fn expand_test(attr: TokenStream, f: &ItemFn) -> syn::Result<TokenStream2> {
             "resource",
             "tags",
             "timeout_ms",
+            "interactive",
             "name",
             "suite",
         ],
@@ -327,6 +338,7 @@ fn test_opts_fn(a: &Args, opts_fn: &syn::Ident) -> TokenStream2 {
     };
     let resources = &a.resources;
     let tags = &a.tags;
+    let interactive = a.interactive;
     let timeout = if let Some(ms) = a.timeout_ms {
         quote!(::core::option::Option::Some(::std::time::Duration::from_millis(#ms)))
     } else {
@@ -341,6 +353,7 @@ fn test_opts_fn(a: &Args, opts_fn: &syn::Ident) -> TokenStream2 {
             o.resources = ::std::vec![#(::std::string::String::from(#resources)),*];
             o.tags = ::std::vec![#(::std::string::String::from(#tags)),*];
             o.timeout = #timeout;
+            o.interactive = #interactive;
             o
         }
     }

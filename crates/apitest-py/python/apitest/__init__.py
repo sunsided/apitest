@@ -175,12 +175,16 @@ class Suite:
         setup: Optional[Callable[[Ctx], Any]] = None,
         teardown: Optional[Callable[[Ctx], Any]] = None,
         tags: Iterable[str] = (),
+        interactive: bool = False,
     ):
-        """Registers a test. ``parallel=False`` (default) runs it alone."""
+        """Registers a test. ``parallel=False`` (default) runs it alone.
+        ``interactive=True`` marks a test that needs a person; the run's interactive
+        policy runs, skips or fails it."""
 
         def register(f: Callable) -> Callable:
             self._native.add_test(
-                _name(f, name), f, parallel, list(resources), timeout_ms, setup, teardown, list(tags)
+                _name(f, name), f, parallel, list(resources), timeout_ms, setup, teardown, list(tags),
+                interactive,
             )
             return f
 
