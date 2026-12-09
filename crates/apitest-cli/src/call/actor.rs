@@ -182,7 +182,8 @@ fn check_login(
 ///
 /// # Errors
 ///
-/// Fails when the flow has no `path`, or one that does not start with `/`.
+/// Fails when the flow has no `path`, or when it or `mfa.path` does not start
+/// with `/`.
 fn check_login_path(flow: &LoginFlow, login_service: &str) -> Result<()> {
     match &flow.path {
         None => bail!(
@@ -196,7 +197,14 @@ fn check_login_path(flow: &LoginFlow, login_service: &str) -> Result<()> {
              help: the login is sent to the '{login_service}' service; an absolute URL there \
              would send the actor's password to another host"
         ),
-        Some(_) => Ok(()),
+        Some(_) => match &flow.mfa {
+            Some(mfa) if !mfa.path.starts_with('/') => bail!(
+                "the login flow for '{login_service}' has `mfa.path: {}`, which must start with '/'\n\
+                 help: the second factor is sent to the '{login_service}' service",
+                mfa.path
+            ),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -289,6 +297,14 @@ mod tests {
         let c = cfg().login_flow("hub", LoginFlow::path("https://elsewhere.test/login"));
         let e = err(&c, "hub_admin", "hub", &[]);
         assert!(e.contains("must start with '/'"), "{e}");
+
+        let flow = LoginFlow::path("/login").mfa(apitest::Mfa::totp(
+            "S",
+            "https://elsewhere.test/mfa",
+            "/id",
+        ));
+        let e = err(&cfg().login_flow("hub", flow), "hub_admin", "hub", &[]);
+        assert!(e.contains("`mfa.path"), "{e}");
     }
 
     #[test]

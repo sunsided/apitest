@@ -365,6 +365,7 @@ cx.bearer(token);                                      // default auth for reque
 
 - **Logins are lazy and cached.** `.login(..)` makes no request. The first request logs in, and concurrent first requests share that single login. The token is cached per service and identity for the run, refreshed before `expires_in`, and re-acquired once if the service answers `401` (for example after a test revoked it). Failures say who and where: `login as 'mallory' on 'svc' failed: status 401: {"error":"bad credentials"}`.
 - **Login flows are configured once per service.** The default is to `POST` the contract operation `login` with `{username, password}` and read the token from `/token` or `/access_token`.
+- **Second factor:** a login flow with `mfa:` answers a TOTP challenge. When the login response has a value at the `challenge_id` pointer, whatever its status, the current code goes to the `mfa.path` endpoint and the token is read from that response; without it, the login response is used as before. The secret is masked in all output. Each code is used once per process: a second sign-in with the same secret within one 30 s step waits for the next step, so a re-login can take up to 30 s. Separate processes (nextest) do not see each other's codes.
 - **OAuth2 client credentials** use form or Basic client authentication, `scope` and `audience`, and are cached until shortly before they expire.
 - **Precedence:** an explicit `Authorization` header (or `bearer`) on the request, then the request's `.auth(..)`, then the actor, then the named actor in `{ as }`, then the scope.
 - **Scripts:** `cx.bearer(..)`, `cx.basic(..)`, `cx.auth({ type: "login", … })`, plus `{ as: "hub_admin" }` or `{ auth: { type: "basic", … } }` per request.
@@ -377,6 +378,15 @@ auth:
     body:
       email: "{username}"
       password: "{password}"
+  staff:
+    path: /auth/login
+    mfa:
+      type: totp
+      secret: "${STAFF_TOTP_SECRET}"
+      path: /auth/mfa                      # challenge endpoint
+      body: { challenge_id: "{challenge_id}", code: "{code}" }
+      challenge_id: /challenge/id          # JSON pointer into the login response
+      token: /access_token                 # JSON pointer into the challenge response
 actors:
   hub_admin:
     service: hub
@@ -421,7 +431,7 @@ let session = cx.http("POST", "/auth/mfa", #{ json: #{
 | `Options { digits: 8, ..Options::default() }` | `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256" })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8)` |
 | `totp::from_uri(uri)?` | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
 
-`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI; other parameters (`issuer`, …) are ignored, and an `otpauth://hotp/…` URI, a URI without `secret` or a value that cannot be read is an error. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next.
+`totp_uri` reads secret, digits, period and algorithm from an `otpauth://totp/…` enrollment URI; other parameters (`issuer`, …) are ignored, and an `otpauth://hotp/…` URI, a URI without `secret` or a value that cannot be read is an error. `time` (Unix seconds) computes the code for another moment. In scripts the secret is registered with the run's redactor; the code itself is not masked. A server accepts each code once, so a second sign-in with the same secret within one period has to wait for the next. `cx.totp` does not track that; a login flow with `mfa:` (see [Authentication](#authentication)) does.
 
 ### Variables, `.env` files and redaction
 

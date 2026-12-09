@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.2
+@schema apitest-config@0.2.3
 @root Config
 
 record Config:
@@ -111,6 +111,27 @@ record LoginFlow:
   header?: string
   # Scheme before the token (Bearer); null sends the raw token.
   scheme?: string?
+  # Second factor, answered when the login response holds `challenge_id`.
+  mfa?: Mfa
+
+# A second sign-in step. A login response with a value at `challenge_id`
+# (whatever its status) is a challenge: the current code is POSTed to `path`
+# and the token read from that response.
+record Mfa:
+  type: MfaType
+  # Base32 TOTP secret; may reference variables: "${STAFF_TOTP_SECRET}".
+  secret: string @len(1..)
+  # Raw POST path of the challenge endpoint on the login service.
+  path: string @len(1..)
+  # Request body; "{challenge_id}" and "{code}" in strings are replaced.
+  # Default: {challenge_id: "{challenge_id}", code: "{code}"}
+  body?: any
+  # JSON pointer to the challenge id in the login response.
+  challenge_id: string @len(1..)
+  # JSON pointer to the token in the challenge response. Default: /token
+  token?: string
+
+enum MfaType = totp
 
 record Actor:
   service?: string

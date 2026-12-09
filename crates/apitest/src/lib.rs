@@ -86,13 +86,13 @@ pub use anyhow as __private_anyhow;
 #[doc(hidden)]
 pub use serde_json as __serde_json;
 
-pub use auth::{Auth, ClientCredentials, LoginFlow};
+pub use auth::{Auth, ClientCredentials, LoginFlow, Mfa};
 pub use context::current;
 pub use dsl::Actor;
 
 /// Re-exports for writing suites in Rust.
 pub mod prelude {
-    pub use crate::auth::{Auth, ClientCredentials, LoginFlow};
+    pub use crate::auth::{Auth, ClientCredentials, LoginFlow, Mfa};
     pub use crate::context::{Ctx, Scope};
     pub use crate::contract::{Compat, Contract, DriftTarget};
     pub use crate::dsl::{

@@ -487,6 +487,34 @@ actors:
     }
 
     #[test]
+    fn mfa_in_a_login_flow() {
+        let text = r#"
+auth:
+  hub:
+    path: /auth/login
+    mfa:
+      type: totp
+      secret: "${STAFF_TOTP_SECRET}"
+      path: /auth/mfa
+      body: { challenge: "{challenge_id}", otp: "{code}" }
+      challenge_id: /challenge/id
+      token: /access_token
+"#;
+        let cfg: ProjectConfig = from_nova(text, CONFIG_SCHEMA, "apitest.nova").unwrap();
+        let mfa = cfg.auth["hub"].mfa.as_ref().unwrap();
+        assert_eq!(
+            (mfa.secret.as_str(), mfa.challenge_id.as_str()),
+            ("${STAFF_TOTP_SECRET}", "/challenge/id")
+        );
+        assert_eq!(mfa.body["otp"], "{code}");
+
+        let missing =
+            "auth:\n  hub:\n    mfa:\n      type: totp\n      secret: S\n      path: /mfa\n";
+        let err = from_nova::<ProjectConfig>(missing, CONFIG_SCHEMA, "x").unwrap_err();
+        assert!(format!("{err:#}").contains("challenge_id"), "{err:#}");
+    }
+
+    #[test]
     fn drift_targets_in_config() {
         let mut cfg = ProjectConfig::parse(
             "drift:\n  against: [prod, live]\n  targets:\n    prod:\n      billing: specs/billing-prod.yaml\n    dev:\n      billing: https://dev.example.test/openapi.json\n",
@@ -578,7 +606,7 @@ actors:
 
     #[test]
     fn older_schema_versions_still_load() {
-        for version in ["0.1.0", "0.2.0", "0.2.1"] {
+        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2"] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");
