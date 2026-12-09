@@ -172,6 +172,55 @@ async fn runtime_validation_catches_drift_when_drift_check_is_off() {
     assert_eq!(stats(&srv).await, json!({ "tokens": 0, "invoices": 0 }));
 }
 
+/// A cleanup registered inside a fixture's setup runs when that setup fails
+/// afterwards, at suite, VU and test scope, although the fixture's own
+/// teardown is never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanups_of_a_failing_fixture_setup_still_run() {
+    for scope in [Scope::Suite, Scope::Vu, Scope::Test] {
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let (c, t) = (cleaned.clone(), torn_down.clone());
+        let suite = Suite::new("half-built")
+            .fixture_with_teardown(
+                "account",
+                scope,
+                move |cx| {
+                    let c = c.clone();
+                    async move {
+                        cx.defer("delete account", move |_| async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        });
+                        Err::<(), _>(anyhow!("confirmation failed"))
+                    }
+                },
+                move |_| {
+                    let t = t.clone();
+                    async move {
+                        t.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .test("needs the account", |_| async move { Ok(()) });
+
+        let report = run_suite(&suite, &RunConfig::new("http://127.0.0.1:9").quiet(true)).await;
+
+        assert!(!report.passed(), "{scope}");
+        assert_eq!(
+            cleaned.load(Ordering::SeqCst),
+            1,
+            "{scope}: deferred cleanup"
+        );
+        assert_eq!(
+            torn_down.load(Ordering::SeqCst),
+            0,
+            "{scope}: fixture teardown"
+        );
+    }
+}
+
 /// Creates an invoice and defers its deletion, the cleanup the failing tests rely on.
 async fn create_invoice_with_cleanup(cx: Ctx) -> Result<()> {
     let inv = cx
