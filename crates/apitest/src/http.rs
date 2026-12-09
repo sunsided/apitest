@@ -567,7 +567,7 @@ impl<'a> Request<'a> {
         }
 
         let endpoint = target.resolve(&cx, opts.service.as_deref())?;
-        let auth = effective_auth(&cx, auth, &opts);
+        let auth = effective_auth(&cx, auth, &opts, &endpoint);
         let mut resp = send_authenticated(&cx, &endpoint, opts, auth.as_ref()).await?;
 
         if let Some(status) = expect {
@@ -624,7 +624,11 @@ fn apply_named_actor(
 /// The credentials to apply: the request's own, else the scope's. `None` when
 /// there are none, or when the request sets `Authorization` / a bearer itself
 /// (explicit headers always win over configured auth).
-fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts) -> Option<Auth> {
+///
+/// The scope's credentials go only to the base URL and configured services,
+/// like scope default headers; credentials given on the request itself (`auth`,
+/// `bearer`, `as`) go wherever the request goes.
+fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts, ep: &Endpoint) -> Option<Auth> {
     let manual = opts.bearer.is_some()
         || opts
             .headers
@@ -634,7 +638,12 @@ fn effective_auth(cx: &Ctx, auth: Option<Auth>, opts: &RequestOpts) -> Option<Au
         return None;
     }
 
-    auth.or_else(|| cx.scope_auth())
+    // A URL that does not render fails the request later with its own error.
+    let own_origin = || {
+        render_url(&ep.path, &opts.path, &ep.base)
+            .is_ok_and(|url| cx.shared.config.is_service_origin(&url))
+    };
+    auth.or_else(|| cx.scope_auth().filter(|_| own_origin()))
         .filter(|a| *a != Auth::None)
 }
 
