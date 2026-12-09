@@ -21,6 +21,12 @@ pub(super) struct Svc {
     logins: AtomicU64,
     /// Number of client-credentials tokens issued so far.
     cc_tokens: AtomicU64,
+    /// Users created through `POST /users`, who may sign in at `/strict-login`.
+    users: Mutex<HashSet<String>>,
+    /// Number of `POST /users` calls so far.
+    users_created: AtomicU64,
+    /// Number of `POST /users-flaky` calls so far; the first one fails.
+    flaky_calls: AtomicU64,
     /// TOTP time steps `/mfa` has accepted, each only once.
     mfa_steps: Mutex<HashSet<u64>>,
 }
@@ -38,6 +44,9 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
     let app = Router::new()
         .route("/echo", get(echo))
         .route("/login", post(login))
+        .route("/strict-login", post(strict_login))
+        .route("/users", post(create_user))
+        .route("/users-flaky", post(create_user_flaky))
         .route("/mfa-login", post(mfa_login))
         .route("/mfa", post(mfa))
         .route("/me", get(me))
@@ -49,7 +58,7 @@ pub(super) async fn start() -> (TestServer, Arc<Svc>) {
     (TestServer::axum(app).await.unwrap(), svc)
 }
 
-/// The login and token counters (`{"logins": n, "cc_tokens": n}`) of a running service.
+/// The counters (`{"logins": n, "cc_tokens": n, "users_created": n}`) of a running service.
 ///
 /// # Panics
 ///
@@ -101,6 +110,39 @@ async fn login(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse 
     Json(json!({ "token": token })).into_response()
 }
 
+/// `POST /strict-login`: like `/login`, but only for `admin` and for users
+/// created through `POST /users`.
+async fn strict_login(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse {
+    let user = b["username"].as_str().unwrap_or_default().to_string();
+    if user != "admin" && !s.users.lock().unwrap().contains(&user) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unknown user" })),
+        )
+            .into_response();
+    }
+
+    login(State(s), Json(b)).await
+}
+
+/// `POST /users`: `{username}` creates a user who may sign in at
+/// `/strict-login`; needs a valid bearer token.
+async fn create_user(State(s): State<Arc<Svc>>, h: HeaderMap, Json(b): Json<Value>) -> StatusCode {
+    let token = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !s.tokens.lock().unwrap().contains(token) {
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    s.users_created.fetch_add(1, Ordering::SeqCst);
+    let user = b["username"].as_str().unwrap_or_default().to_string();
+    s.users.lock().unwrap().insert(user);
+    StatusCode::CREATED
+}
+
 /// `POST /mfa-login`: like `/login`, but a right password gets a `401` with a
 /// challenge (`{"challenge": {"id": "c-<user>"}}`) instead of a token.
 async fn mfa_login(Json(b): Json<Value>) -> AxumResponse {
@@ -143,6 +185,19 @@ async fn mfa(State(s): State<Arc<Svc>>, Json(b): Json<Value>) -> AxumResponse {
     );
     s.tokens.lock().unwrap().insert(token.clone());
     Json(json!({ "token": token })).into_response()
+}
+
+/// `POST /users-flaky`: `503` on the first call, then like `POST /users`.
+async fn create_user_flaky(
+    State(s): State<Arc<Svc>>,
+    h: HeaderMap,
+    Json(b): Json<Value>,
+) -> StatusCode {
+    if s.flaky_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+
+    create_user(State(s), h, Json(b)).await
 }
 
 /// `GET /me`: echoes the bearer token if it is valid, `401` otherwise.
@@ -190,9 +245,11 @@ async fn oauth(State(s): State<Arc<Svc>>, Form(f): Form<BTreeMap<String, String>
     Json(json!({ "access_token": token, "token_type": "bearer", "expires_in": 3, "scope": f.get("scope") })).into_response()
 }
 
-/// `GET /stats`: the login and client-credentials counters.
+/// `GET /stats`: the login, client-credentials and user counters.
 async fn stats_handler(State(s): State<Arc<Svc>>) -> Json<Value> {
-    Json(
-        json!({ "logins": s.logins.load(Ordering::SeqCst), "cc_tokens": s.cc_tokens.load(Ordering::SeqCst) }),
-    )
+    Json(json!({
+        "logins": s.logins.load(Ordering::SeqCst),
+        "cc_tokens": s.cc_tokens.load(Ordering::SeqCst),
+        "users_created": s.users_created.load(Ordering::SeqCst),
+    }))
 }

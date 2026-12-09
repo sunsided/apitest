@@ -384,6 +384,40 @@ async fn login_failures_say_who_and_where() {
     assert!(message.contains("bad credentials"), "{message}");
 }
 
+/// A named actor whose first login fails is created by its `ensure` request,
+/// sent as another actor, and signs in on the second try. An `ensure` that does
+/// not help runs only once: later logins just fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn ensure_creates_an_actor_whose_first_login_fails() {
+    let (srv, _) = start().await;
+    let ensure = |user: &str| apitest::auth::Ensure {
+        as_actor: Some("admin".into()),
+        method: "POST".into(),
+        path: "/users".into(),
+        json: Some(json!({ "username": user })),
+        ..Default::default()
+    };
+    let mut c = cfg(&srv)
+        .login_flow("svc", LoginFlow::path("/strict-login"))
+        .actor("admin", "svc", Auth::login("svc", "admin", "pw"))
+        .actor("newbie", "svc", Auth::login("svc", "${NEWBIE}", "pw"))
+        .actor("ghost", "svc", Auth::login("svc", "ghost", "pw"))
+        .var("NEWBIE", "newbie");
+    c.actors.get_mut("newbie").unwrap().ensure = Some(ensure("${NEWBIE}"));
+    c.actors.get_mut("ghost").unwrap().ensure = Some(ensure("someone-else"));
+    let suite = Suite::new("ensure").test("t", |_| async move {
+        actor("newbie")?.get("/me").expect(200).await?;
+        actor("newbie")?.get("/me").expect(200).await?;
+        for _ in 0..2 {
+            let err = actor("ghost")?.get("/me").await.unwrap_err();
+            ensure!(format!("{err:#}").contains("unknown user"), "{err:#}");
+        }
+        Ok(())
+    });
+    run_suite(&suite, &c).await.assert_passed();
+    assert_eq!(stats(&srv).await["users_created"], 2, "once for each actor");
+}
+
 /// A login answered with a challenge id gets its token from the TOTP challenge
 /// endpoint, even though the challenge came with a `401`; a flow whose login
 /// response has no challenge id uses that response as before. The secret never
@@ -436,6 +470,37 @@ async fn a_login_challenge_is_answered_with_a_totp_code() {
         )
     };
     assert!(message.contains("leak check ***"), "{message}");
+}
+
+/// A failed `ensure` is reported as such, not as a login failure, and is sent
+/// again by the next login in the same process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_ensure_is_sent_again() {
+    let (srv, _) = start().await;
+    let mut c = cfg(&srv)
+        .login_flow("svc", LoginFlow::path("/strict-login"))
+        .actor("admin", "svc", Auth::login("svc", "admin", "pw"))
+        .actor("late", "svc", Auth::login("svc", "late", "pw"));
+    c.actors.get_mut("late").unwrap().ensure = Some(apitest::auth::Ensure {
+        as_actor: Some("admin".into()),
+        method: "POST".into(),
+        path: "/users-flaky".into(),
+        json: Some(json!({ "username": "late" })),
+        ..Default::default()
+    });
+    let suite = Suite::new("ensure").test("t", |_| async move {
+        let err = actor("late")?.get("/me").await.unwrap_err();
+        let err = format!("{err:#}");
+        ensure!(
+            err.contains("ensure for actor 'late' on 'svc' failed"),
+            "{err}"
+        );
+        ensure!(!err.contains("login as 'late'"), "{err}");
+        actor("late")?.get("/me").expect(200).await?;
+        Ok(())
+    });
+    run_suite(&suite, &c).await.assert_passed();
+    assert_eq!(stats(&srv).await["users_created"], 1);
 }
 
 /// A client-credentials token is reused until shortly before it expires, then refreshed.

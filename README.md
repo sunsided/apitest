@@ -365,6 +365,7 @@ cx.bearer(token);                                      // default auth for reque
 
 - **Logins are lazy and cached.** `.login(..)` makes no request. The first request logs in, and concurrent first requests share that single login. The token is cached per service and identity for the run, refreshed before `expires_in`, and re-acquired once if the service answers `401` (for example after a test revoked it). Failures say who and where: `login as 'mallory' on 'svc' failed: status 401: {"error":"bad credentials"}`.
 - **Login flows are configured once per service.** The default is to `POST` the contract operation `login` with `{username, password}` and read the token from `/token` or `/access_token`.
+- **Accounts that may not exist yet:** an actor in `apitest.nova` can carry `ensure:`, a raw request that creates its account (`as`, `method`, `path`, `json` / `form` / `body`, `headers`; `${NAME}` is resolved in path, header values and body strings). When the actor's first login fails, the request is sent once, as the actor named in `as` (without `as`, unauthenticated to the actor's service), and the login is tried once more. It succeeds at most once per actor and process (a failed `ensure` is sent again by the next login), and a re-login after a `401` never triggers it. Accounts it creates are not removed afterwards, so later runs against the same database find them.
 - **Second factor:** a login flow with `mfa:` answers a TOTP challenge. When the login response has a value at the `challenge_id` pointer, whatever its status, the current code goes to the `mfa.path` endpoint and the token is read from that response; without it, the login response is used as before. The secret is masked in all output. Each code is used once per process: a second sign-in with the same secret within one 30 s step waits for the next step, so a re-login can take up to 30 s. Separate processes (nextest) do not see each other's codes.
 - **OAuth2 client credentials** use form or Basic client authentication, `scope` and `audience`, and are cached until shortly before they expire.
 - **Precedence:** an explicit `Authorization` header (or `bearer`) on the request, then the request's `.auth(..)`, then the actor, then the named actor in `{ as }`, then the scope.
@@ -394,6 +395,17 @@ actors:
       type: login
       username: "${HUB_ADMIN_EMAIL}"
       password: "${HUB_ADMIN_PASSWORD}"
+  staff:
+    service: hub
+    auth:
+      type: login
+      username: "${STAFF_EMAIL}"
+      password: "${STAFF_PASSWORD}"
+    ensure:                              # creates the account if the first login fails
+      as: hub_admin
+      method: POST
+      path: /users
+      json: { email: "${STAFF_EMAIL}", password: "${STAFF_PASSWORD}", role: staff }
   reporting:
     service: reports
     auth:

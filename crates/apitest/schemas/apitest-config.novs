@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.3
+@schema apitest-config@0.2.4
 @root Config
 
 record Config:
@@ -138,6 +138,22 @@ record Actor:
   auth?: Auth
   headers?: map<string, string>
   user_agent?: string
+  # Creates the actor's account: sent once when its first login fails, then
+  # the login is tried once more.
+  ensure?: Ensure
+
+# A raw request; "${NAME}" in path, header values and body strings is resolved.
+record Ensure:
+  # Named actor to send it as; without it the request goes unauthenticated
+  # to the ensured actor's service.
+  as?: string @len(1..)
+  method: string @len(1..)
+  path: string @len(1..)
+  # Body: json wins over form, form over body.
+  json?: any
+  form?: map<string, any>
+  body?: string
+  headers?: map<string, string>
 
 # One record for all kinds; which fields apply depends on `type`.
 # Strings may reference variables: "${HUB_ADMIN_PASSWORD}".
