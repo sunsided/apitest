@@ -425,7 +425,8 @@ async fn ensure_creates_an_actor_whose_first_login_fails() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_challenge_is_answered_with_a_totp_code() {
     let (srv, _) = start().await;
-    let mfa = Mfa::totp("${MFA_TEST_SECRET}", "/mfa", "/challenge/id");
+    // The pointer without its leading `/` is read like the token pointer.
+    let mfa = Mfa::totp("${MFA_TEST_SECRET}", "/mfa", "challenge/id");
     let c = cfg(&srv)
         .service("plain", srv.base_url())
         .login_flow("svc", LoginFlow::path("/mfa-login").mfa(mfa.clone()))
