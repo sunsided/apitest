@@ -120,8 +120,10 @@ fn unknown_operations(file: &Path, suites: &[Suite]) -> Vec<String> {
 }
 
 /// The `(contract, operation)` pairs of the calls on `line` that give both as
-/// string literals: `.op("api", "login"`, `.call('api', 'login'`.
+/// string literals: `.op("api", "login"`, `.call('api', 'login'`. Calls in a
+/// `//` line comment are skipped.
 fn literal_calls(line: &str) -> Vec<(&str, &str)> {
+    let line = without_comment(line);
     let mut calls = vec![];
     for marker in [".op(", ".call("] {
         for (at, _) in line.match_indices(marker) {
@@ -136,6 +138,28 @@ fn literal_calls(line: &str) -> Vec<(&str, &str)> {
     }
 
     calls
+}
+
+/// `line` up to its `//` line comment, if any; a `//` inside a string literal
+/// (`"http://host"`) does not start one.
+fn without_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match quote {
+            _ if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
+            None if c == '/' && chars.peek().is_some_and(|&(_, n)| n == '/') => {
+                return &line[..at];
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    line
 }
 
 /// The string literal `text` starts with (after whitespace), and what follows it.
@@ -273,6 +297,22 @@ mod tests {
         assert_eq!(
             literal_calls(r#"cx.http("GET", "/x")"#),
             [] as [(&str, &str); 0]
+        );
+    }
+
+    #[test]
+    fn calls_in_line_comments_are_skipped() {
+        assert_eq!(
+            literal_calls(r#"  // cx.op("api", "login")  old flow"#),
+            [] as [(&str, &str); 0]
+        );
+        assert_eq!(
+            literal_calls(r#"cx.op("api", "me"); // cx.op("api", "login")"#),
+            [("api", "me")]
+        );
+        assert_eq!(
+            literal_calls(r#"let u = "http://x"; let q = 'a\' //'; cx.call('api', 'b')"#),
+            [("api", "b")]
         );
     }
 

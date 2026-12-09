@@ -353,12 +353,16 @@ fn project(common: &Common) -> Result<Option<ProjectConfig>> {
     }
 }
 
-/// The lockfile to use: `--lockfile`, else the project's, else none.
+/// The lockfile to use: `--lockfile`, else the project's configured
+/// `lockfile:` (resolved against the config), else `apitest.lock.nova` next to
+/// the config, else none. Matches what [`run_config`] picks.
 fn lockfile(common: &Common, project: Option<&ProjectConfig>) -> Option<PathBuf> {
-    common
-        .lockfile
-        .clone()
-        .or_else(|| project.map(|p| p.root.join("apitest.lock.nova")))
+    common.lockfile.clone().or_else(|| {
+        project.map(|p| match &p.lockfile {
+            Some(l) => p.resolve(l),
+            None => p.root.join("apitest.lock.nova"),
+        })
+    })
 }
 
 /// Builds the run configuration: defaults, then the project config, then the

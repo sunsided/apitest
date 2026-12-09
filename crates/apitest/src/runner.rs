@@ -289,6 +289,23 @@ impl RunConfig {
 /// Fails if the HTTP client cannot be built, a variable the configured actors
 /// use does not resolve (see [`RunConfig::check_variables`]) or the trace
 /// parent is malformed.
+///
+/// # Cryptography note
+///
+/// TLS comes from rustls with the aws-lc-rs provider, built with
+/// `prefer-post-quantum`: the client offers the hybrid X25519MLKEM768 key
+/// exchange first (ML-KEM-768, FIPS 203, combined with X25519) and falls back
+/// to X25519 and the NIST curves for servers without it.
+///
+/// - The hybrid stays at least as strong as X25519 alone, so it costs nothing
+///   against a server that is attacked classically; the price is a larger
+///   `ClientHello` (about 1.2 KB more).
+/// - Post-quantum: Shor's algorithm breaks X25519 and ECDHE, so recorded
+///   traffic of a plain X25519 session could be decrypted later. ML-KEM-768
+///   is a NIST post-quantum KEM (security category 3) and protects the session
+///   keys of servers that accept the hybrid. Server certificates are still
+///   classical signatures; that only matters for live impersonation, not for
+///   recorded traffic.
 pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>> {
     // The User-Agent is set per request (it is overridable at several levels).
     let http = reqwest::Client::builder()

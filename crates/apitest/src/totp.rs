@@ -24,10 +24,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use hmac::Hmac;
 use serde::Deserialize;
 
-/// The hash function of the HMAC a code is derived from.
+use crate::digest;
+
+/// The hash function of the HMAC a code is derived from: the subset of
+/// [`crate::digest::Algorithm`] RFC 6238 allows, as options and enrollment
+/// URIs name it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Algorithm {
@@ -43,13 +46,27 @@ pub enum Algorithm {
 impl TryFrom<String> for Algorithm {
     type Error = anyhow::Error;
 
-    /// Reads `SHA1`, `SHA256` or `SHA512` in any case, with or without a dash.
+    /// Reads `SHA1`, `SHA256` or `SHA512` in any case, with or without a dash,
+    /// through [`crate::digest::Algorithm`]'s parser, which also takes the bare
+    /// `SHA` for SHA-1. MD5, which that parser knows too, is refused: RFC 6238
+    /// allows only the SHA family.
     fn try_from(name: String) -> Result<Self> {
-        match name.to_ascii_uppercase().replace('-', "").as_str() {
-            "SHA1" => Ok(Algorithm::Sha1),
-            "SHA256" => Ok(Algorithm::Sha256),
-            "SHA512" => Ok(Algorithm::Sha512),
+        match name.parse() {
+            Ok(digest::Algorithm::Sha1) => Ok(Algorithm::Sha1),
+            Ok(digest::Algorithm::Sha256) => Ok(Algorithm::Sha256),
+            Ok(digest::Algorithm::Sha512) => Ok(Algorithm::Sha512),
             _ => bail!("unknown TOTP algorithm '{name}' (SHA1, SHA256, SHA512)"),
+        }
+    }
+}
+
+impl From<Algorithm> for digest::Algorithm {
+    /// The hash function [`crate::digest::hmac`] computes the code's HMAC with.
+    fn from(algorithm: Algorithm) -> Self {
+        match algorithm {
+            Algorithm::Sha1 => digest::Algorithm::Sha1,
+            Algorithm::Sha256 => digest::Algorithm::Sha256,
+            Algorithm::Sha512 => digest::Algorithm::Sha512,
         }
     }
 }
@@ -99,11 +116,7 @@ pub fn code(secret: &str, options: &Options) -> Result<String> {
     let time = options.time.unwrap_or_else(unix_now);
     let counter = (time / options.period).to_be_bytes();
 
-    let mac = match options.algorithm {
-        Algorithm::Sha1 => mac::<Hmac<sha1::Sha1>>(&key, &counter),
-        Algorithm::Sha256 => mac::<Hmac<sha2::Sha256>>(&key, &counter),
-        Algorithm::Sha512 => mac::<Hmac<sha2::Sha512>>(&key, &counter),
-    }?;
+    let mac = crate::digest::hmac(options.algorithm.into(), &key, &counter);
 
     // RFC 4226 dynamic truncation: the low nibble of the last byte picks four
     // bytes, whose low 31 bits are the number.
@@ -152,7 +165,7 @@ pub fn from_uri(uri: &str) -> Result<(String, Options)> {
 }
 
 /// Seconds since the Unix epoch on this machine's clock.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -169,14 +182,6 @@ fn decode_secret(secret: &str) -> Result<Vec<u8>> {
     data_encoding::BASE32_NOPAD
         .decode(cleaned.as_bytes())
         .map_err(|_| anyhow!("TOTP secret is not valid base32"))
-}
-
-/// The HMAC of `message` under `key` with the hash function of `M`.
-fn mac<M: hmac::Mac + hmac::KeyInit>(key: &[u8], message: &[u8]) -> Result<Vec<u8>> {
-    let mut mac = <M as hmac::KeyInit>::new_from_slice(key)
-        .map_err(|_| anyhow!("TOTP secret has an unusable length"))?;
-    mac.update(message);
-    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -294,5 +299,26 @@ mod tests {
         .unwrap();
         assert_eq!(code(&rfc_secret(64), &options).unwrap(), "90693936");
         assert!(serde_json::from_value::<Options>(serde_json::json!({ "digit": 8 })).is_err());
+    }
+
+    #[test]
+    fn algorithm_names_follow_the_digest_parser_without_md5() {
+        for (name, algorithm) in [
+            ("SHA1", Algorithm::Sha1),
+            ("sha", Algorithm::Sha1),
+            ("sha-256", Algorithm::Sha256),
+            ("Sha512", Algorithm::Sha512),
+        ] {
+            assert_eq!(
+                Algorithm::try_from(name.to_string()).unwrap(),
+                algorithm,
+                "{name}"
+            );
+        }
+
+        let e = Algorithm::try_from("md5".to_string())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "unknown TOTP algorithm 'md5' (SHA1, SHA256, SHA512)");
     }
 }

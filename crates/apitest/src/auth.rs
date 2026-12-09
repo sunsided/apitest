@@ -271,6 +271,8 @@ pub struct LoginFlow {
     pub header: String,
     /// Scheme written before the token (`Bearer`); `None` sends the raw token.
     pub scheme: Option<String>,
+    /// Second sign-in step, taken when the login response carries a challenge.
+    pub mfa: Option<Mfa>,
 }
 
 impl Default for LoginFlow {
@@ -284,7 +286,67 @@ impl Default for LoginFlow {
             expires_in: None,
             header: "Authorization".into(),
             scheme: Some("Bearer".into()),
+            mfa: None,
         }
+    }
+}
+
+/// The second factor of a [`LoginFlow`] (`mfa:` in `apitest.nova`).
+///
+/// A login response that has a value at [`challenge_id`](Mfa::challenge_id),
+/// whatever its status, is a challenge: the current TOTP code is posted to
+/// [`path`](Mfa::path), and the token is read from that response. Without it,
+/// the login response is used as is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mfa {
+    /// The kind of second factor.
+    #[serde(rename = "type")]
+    pub kind: MfaKind,
+    /// Base32 TOTP secret; may contain `${NAME}` placeholders.
+    pub secret: String,
+    /// Raw `POST` path of the challenge endpoint on the login service.
+    pub path: String,
+    /// Request body; `{challenge_id}` and `{code}` in strings are replaced.
+    #[serde(default = "Mfa::default_body")]
+    pub body: Value,
+    /// JSON pointer to the challenge id in the login response.
+    pub challenge_id: String,
+    /// JSON pointer to the token in the challenge response; `/access_token` is the fallback.
+    #[serde(default = "Mfa::default_token")]
+    pub token: String,
+}
+
+/// The kinds of second factor a [`LoginFlow`] can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MfaKind {
+    /// A time-based one-time password (RFC 6238, 6 digits, 30 s, SHA-1).
+    Totp,
+}
+
+impl Mfa {
+    /// A TOTP challenge: the code for `secret` goes to `path` as
+    /// `{"challenge_id": .., "code": ..}`, the token comes from `/token`.
+    #[must_use]
+    pub fn totp(secret: impl Into<String>, path: &str, challenge_id: &str) -> Self {
+        Mfa {
+            kind: MfaKind::Totp,
+            secret: secret.into(),
+            path: path.into(),
+            body: Mfa::default_body(),
+            challenge_id: challenge_id.into(),
+            token: Mfa::default_token(),
+        }
+    }
+
+    /// `{"challenge_id": "{challenge_id}", "code": "{code}"}`.
+    fn default_body() -> Value {
+        json!({ "challenge_id": "{challenge_id}", "code": "{code}" })
+    }
+
+    /// `/token`.
+    fn default_token() -> String {
+        "/token".into()
     }
 }
 
@@ -333,6 +395,13 @@ impl LoginFlow {
     #[must_use]
     pub fn expires_at(mut self, pointer: &str) -> Self {
         self.expires_in = Some(pointer.into());
+        self
+    }
+
+    /// Answers a second-factor challenge after the login.
+    #[must_use]
+    pub fn mfa(mut self, mfa: Mfa) -> Self {
+        self.mfa = Some(mfa);
         self
     }
 }
@@ -573,6 +642,22 @@ fn register_secret_variables(cx: &Ctx, auth: &Auth) {
     }
 }
 
+/// Interpolates a secret template. The values of the variables it refers to
+/// are registered with the redactor first, so they stay masked even when
+/// interpolation fails, and the resolved secret after.
+fn resolve_secret(cx: &Ctx, template: &str) -> Result<String> {
+    let redactor = &cx.config().redactor;
+    for name in references(template).unwrap_or_default() {
+        if let Some(v) = cx.env_opt(&name) {
+            redactor.secret(&v);
+        }
+    }
+
+    let value = interpolate(template, cx)?;
+    redactor.secret(&value);
+    Ok(value)
+}
+
 /// The header an interpolated [`Auth`] produces (see [`resolve`]).
 async fn resolve_header(
     cx: &Ctx,
@@ -617,7 +702,12 @@ async fn resolve_login(
     let service = service.ok_or_else(|| {
         anyhow!("login as '{username}': no service (use Actor::on(service).login(..))")
     })?;
-    let flow = cx.config().auth.get(service).cloned().unwrap_or_default();
+    let mut flow = cx.config().auth.get(service).cloned().unwrap_or_default();
+    if let Some(mfa) = &mut flow.mfa {
+        mfa.secret = resolve_secret(cx, &mfa.secret)
+            .with_context(|| format!("the `mfa.secret` of the login flow for '{service}'"))?;
+    }
+
     let base = cx
         .config()
         .service_url(Some(service))
@@ -809,38 +899,39 @@ fn expiry(seconds: Option<u64>) -> Option<Instant> {
     })
 }
 
-/// Replaces `{username}` / `{password}` in every string of a JSON template.
-fn substitute(v: &Value, username: &str, password: &str) -> Value {
+/// Replaces each `(placeholder, value)` in every string of a JSON template. A
+/// string that is exactly a placeholder becomes the value itself (a numeric
+/// challenge id stays a number); elsewhere strings are spliced in as text,
+/// other values as JSON text.
+fn substitute(v: &Value, vars: &[(&str, &Value)]) -> Value {
     match v {
-        Value::String(s) => Value::String(
-            s.replace("{username}", username)
-                .replace("{password}", password),
-        ),
-        Value::Array(a) => Value::Array(
-            a.iter()
-                .map(|x| substitute(x, username, password))
-                .collect(),
-        ),
+        Value::String(s) => {
+            if let Some((_, value)) = vars.iter().find(|(p, _)| p == s) {
+                return (*value).clone();
+            }
+
+            Value::String(vars.iter().fold(s.clone(), |s, (p, value)| {
+                s.replace(
+                    p,
+                    &value
+                        .as_str()
+                        .map_or_else(|| value.to_string(), str::to_string),
+                )
+            }))
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|x| substitute(x, vars)).collect()),
         Value::Object(o) => Value::Object(
             o.iter()
-                .map(|(k, x)| (k.clone(), substitute(x, username, password)))
+                .map(|(k, x)| (k.clone(), substitute(x, vars)))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
-/// Logs in through `flow` and extracts the token header and its expiry.
-async fn login(
-    cx: &Ctx,
-    service: &str,
-    flow: &LoginFlow,
-    username: &str,
-    password: &str,
-) -> Result<Cached> {
-    let body = substitute(&flow.body, username, password);
-    let req = login_request(cx, service, flow)?;
-    let req = if flow.form {
+/// Sends `req` with `body` as JSON, or as form fields when `form` is set.
+async fn send(req: Request<'static>, body: Value, form: bool) -> Result<Response> {
+    let req = if form {
         let fields = form_fields(&body);
         let refs: Vec<(&str, &str)> = fields
             .iter()
@@ -851,12 +942,45 @@ async fn login(
         req.json(body)
     };
 
-    let resp = ensure_success(req.await?)?;
+    req.await
+}
+
+/// Logs in through `flow`, answers its second-factor challenge if the service
+/// asks for one, and extracts the token header and its expiry.
+async fn login(
+    cx: &Ctx,
+    service: &str,
+    flow: &LoginFlow,
+    username: &str,
+    password: &str,
+) -> Result<Cached> {
+    let (username, password) = (json!(username), json!(password));
+    let body = substitute(
+        &flow.body,
+        &[("{username}", &username), ("{password}", &password)],
+    );
+    let resp = send(login_request(cx, service, flow)?, body, flow.form).await?;
+
+    let challenge = flow.mfa.as_ref().and_then(|mfa| {
+        let id = resp
+            .body
+            .pointer(&mfa.challenge_id)
+            .filter(|v| !v.is_null());
+        id.map(|id| (mfa, id.clone()))
+    });
+    let (resp, token_at) = match challenge {
+        Some((mfa, id)) => (
+            answer_challenge(cx, service, flow, mfa, &id).await?,
+            &mfa.token,
+        ),
+        None => (ensure_success(resp)?, &flow.token),
+    };
+
     let token: String = resp
-        .get(&flow.token)
+        .get(token_at)
         .or_else(|_| resp.get("/access_token"))
         // Not the cause: it quotes the body, which holds the token under another name.
-        .map_err(|_| anyhow!("no string token at '{}' in the login response", flow.token))?;
+        .map_err(|_| anyhow!("no string token at '{token_at}' in the login response"))?;
     let lifetime = flow
         .expires_in
         .as_deref()
@@ -871,6 +995,72 @@ async fn login(
         header: (flow.header.clone(), value),
         expires: expiry(lifetime),
     })
+}
+
+/// Posts a fresh TOTP code for challenge `id` to the challenge endpoint and
+/// returns its successful response.
+async fn answer_challenge(
+    cx: &Ctx,
+    service: &str,
+    flow: &LoginFlow,
+    mfa: &Mfa,
+    id: &Value,
+) -> Result<Response> {
+    let MfaKind::Totp = mfa.kind;
+    let code = json!(fresh_totp(&mfa.secret).await?);
+    let body = substitute(&mfa.body, &[("{challenge_id}", id), ("{code}", &code)]);
+    let req = Request::raw(Some(cx.clone()), "POST", &mfa.path).service(service);
+    ensure_success(send(req, body, flow.form).await?)
+        .with_context(|| format!("second factor at {}", mfa.path))
+}
+
+/// TOTP time steps used so far, per secret (keyed by [`digest`]).
+fn used_steps() -> &'static Mutex<HashMap<String, u64>> {
+    static U: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    U.get_or_init(Default::default)
+}
+
+/// The step to use next: the current one, unless it (or a later one) is
+/// already used, then the one after the last used.
+fn next_step(last_used: Option<u64>, now: u64) -> u64 {
+    last_used.map_or(now, |last| now.max(last + 1))
+}
+
+/// A TOTP code for `secret` from a time step this process has not used yet,
+/// since a server accepts each code once. When the current step is taken, this
+/// waits for the next one (at most one period per earlier sign-in). Other
+/// processes (nextest) are not seen.
+///
+/// # Cryptography note
+///
+/// The code is HMAC-SHA-1 per RFC 6238 (see [`crate::totp`]), chosen to
+/// interoperate with the service, not to protect anything of this tool's own.
+/// The secret is kept apart from the step table: entries are keyed by a
+/// truncated SHA-256 of it, which only has to tell secrets apart in this
+/// process and reveals nothing usable about them. Grover's algorithm halves
+/// SHA-256's preimage margin, which still leaves plenty for that purpose.
+async fn fresh_totp(secret: &str) -> Result<String> {
+    let options = crate::totp::Options::default();
+    let now = crate::totp::unix_now();
+    let step = {
+        let mut used = used_steps().lock().unwrap();
+        let step = next_step(used.get(&digest(secret)).copied(), now / options.period);
+        used.insert(digest(secret), step);
+        step
+    };
+
+    let start = step * options.period;
+    if start > now {
+        tokio::time::sleep(Duration::from_secs(start - now)).await;
+    }
+
+    crate::totp::code(
+        secret,
+        &crate::totp::Options {
+            time: Some(start),
+            ..options
+        },
+    )
 }
 
 /// The login request without a body: the contract operation if the service has
@@ -1020,12 +1210,40 @@ mod tests {
 
     #[test]
     fn substitutes_credentials() {
+        let (user, pw) = (json!("a@b"), json!("pw"));
         let v = substitute(
             &json!({ "email": "{username}", "nested": ["{password}"], "n": 1 }),
-            "a@b",
-            "pw",
+            &[("{username}", &user), ("{password}", &pw)],
         );
         assert_eq!(v, json!({ "email": "a@b", "nested": ["pw"], "n": 1 }));
+
+        let id = json!(42);
+        let v = substitute(
+            &json!({ "id": "{challenge_id}", "note": "challenge {challenge_id}" }),
+            &[("{challenge_id}", &id)],
+        );
+        assert_eq!(v, json!({ "id": 42, "note": "challenge 42" }));
+    }
+
+    #[test]
+    fn a_totp_step_is_used_once() {
+        assert_eq!(next_step(None, 100), 100);
+        assert_eq!(next_step(Some(99), 100), 100);
+        assert_eq!(
+            next_step(Some(100), 100),
+            101,
+            "same step: wait for the next"
+        );
+        assert_eq!(next_step(Some(101), 100), 102);
+    }
+
+    #[test]
+    fn mfa_defaults_and_shape() {
+        let mfa: Mfa = serde_json::from_value(json!({
+            "type": "totp", "secret": "${S}", "path": "/auth/mfa", "challenge_id": "/challenge/id"
+        }))
+        .unwrap();
+        assert_eq!(mfa, Mfa::totp("${S}", "/auth/mfa", "/challenge/id"));
     }
 
     #[test]

@@ -125,6 +125,7 @@ dependencies = [
  "reqwest",
  "rhai",
  "rquickjs",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
