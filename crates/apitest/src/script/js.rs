@@ -685,11 +685,9 @@ fn worker_main(
             continue;
         }
 
-        let result = super::with_cancel(
-            job.stop.clone(),
-            job.sync.cx.config().redactor.clone(),
-            || run_job(&context, &job, pool, idx),
-        );
+        let result = super::with_cancel(job.stop.clone(), job.sync.cx.clone(), || {
+            run_job(&context, &job, pool, idx)
+        });
         let _ = job.reply.send(result);
     }
 }
@@ -702,7 +700,7 @@ fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
             .set(
                 "__print",
                 Function::new(ctx.clone(), |m: String| {
-                    eprintln!("{}", crate::redact::console(&format!("  [js] {m}")));
+                    super::print(&format!("[js] {m}"));
                 })?,
             )
             .map_err(|e| js_error(&ctx, &e))?;

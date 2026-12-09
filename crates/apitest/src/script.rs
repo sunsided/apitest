@@ -17,7 +17,6 @@ use tokio::runtime::Handle;
 
 use crate::context::Ctx;
 use crate::http::Response;
-use crate::redact::Redactor;
 use crate::suite::{BoxFut, CtxFn, Suite};
 
 #[cfg(feature = "js")]
@@ -28,9 +27,10 @@ pub mod rhai;
 thread_local! {
     /// The stop flag of the script callback running on this thread, if any.
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    /// The redactor of the run the script callback on this thread belongs to,
-    /// so helpers without a `cx` (`hmac`) can register secrets.
-    static REDACTOR: RefCell<Option<Redactor>> = const { RefCell::new(None) };
+    /// The context of the script callback on this thread, so helpers without
+    /// a `cx` can register secrets (`hmac`) and send `print` output to the
+    /// run's event sink.
+    static CX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
 
 /// Sets its flag when dropped.
@@ -46,18 +46,31 @@ impl Drop for CancelOnDrop {
 }
 
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
-/// the run's `redactor` as the one [`hmac()`] registers keys with.
-pub(crate) fn with_cancel<T>(
-    flag: Arc<AtomicBool>,
-    redactor: Redactor,
-    f: impl FnOnce() -> T,
-) -> T {
+/// `cx` as the callback's context: its run's redactor is the one [`hmac()`]
+/// registers keys with, and its event sink gets [`print()`] output.
+pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
-    let previous_redactor = REDACTOR.with(|r| r.replace(Some(redactor)));
+    let previous_cx = CX.with(|c| c.replace(Some(cx)));
     let out = f();
     CANCEL.with(|c| *c.borrow_mut() = previous);
-    REDACTOR.with(|r| *r.borrow_mut() = previous_redactor);
+    CX.with(|c| *c.borrow_mut() = previous_cx);
     out
+}
+
+/// Script `print`, `debug` and `console.log` output, `line` tagged with
+/// the engine: a `Log` event when the callback's run has an event sink,
+/// otherwise a masked line on stderr.
+pub(crate) fn print(line: &str) {
+    let sent = CX.with(|c| match c.borrow().as_ref() {
+        Some(cx) if cx.config().events.is_some() => {
+            cx.log_event(line.to_string());
+            true
+        }
+        _ => false,
+    });
+    if !sent {
+        eprintln!("{}", crate::redact::console(&format!("  {line}")));
+    }
 }
 
 /// Whether the script callback running on this thread was given up on (it
@@ -116,9 +129,9 @@ pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
 pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let algorithm = algorithm.parse()?;
     if let Ok(text) = std::str::from_utf8(key) {
-        REDACTOR.with(|r| {
-            if let Some(redactor) = r.borrow().as_ref() {
-                redactor.secret(text);
+        CX.with(|c| {
+            if let Some(cx) = c.borrow().as_ref() {
+                cx.config().redactor.secret(text);
             }
         });
     }
@@ -367,8 +380,8 @@ where
             let sync = SyncCtx::new(cx);
             let stop = Arc::new(AtomicBool::new(false));
             let _stop_on_drop = CancelOnDrop(stop.clone());
-            let redactor = sync.cx.config().redactor.clone();
-            tokio::task::spawn_blocking(move || with_cancel(stop, redactor, || f(sync))).await?
+            let cx = sync.cx.clone();
+            tokio::task::spawn_blocking(move || with_cancel(stop, cx, || f(sync))).await?
         })
     })
 }

@@ -105,13 +105,27 @@ where
             cx.log(format!("▸ {name}"));
         }
 
+        let ids = cx
+            .as_ref()
+            .and_then(|cx| crate::events::step_started(cx, &name));
         let started = Instant::now();
-        let result = work.await;
+        let result = match ids {
+            Some((id, _)) => crate::events::in_step(id, work).await,
+            None => work.await,
+        };
         if let Some(cx) = &cx {
+            let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let error = result.as_ref().err().map(|e| format!("{e:#}"));
+            if let Some((id, _)) = ids {
+                crate::events::step_finished(cx, id, duration_ms, error.clone());
+            }
+
             cx.record_step(StepReport {
                 name: name.clone(),
-                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                error: result.as_ref().err().map(|e| format!("{e:#}")),
+                duration_ms,
+                error,
+                id: ids.map(|(id, _)| id),
+                parent: ids.and_then(|(_, parent)| parent),
             });
         }
 

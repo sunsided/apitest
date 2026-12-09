@@ -177,3 +177,59 @@ fn run_fixtures_reach_every_suite() {
     assert_eq!(err.matches("set up shared").count(), 1, "{err}");
     assert_eq!(err.matches("tore down shared").count(), 1, "{err}");
 }
+
+/// The `--events ndjson` lines on stderr, parsed; other lines are skipped.
+fn events(stderr: &str) -> Vec<serde_json::Value> {
+    stderr
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// `--events ndjson` streams the run to stderr: script output and `cx.log`
+/// become `Log` events, masked like the console.
+#[test]
+fn events_stream_to_stderr_with_secrets_masked() {
+    let p = project("events");
+    let o = apitest_run(&p.0, &["--var", "KEY=k-secret-123", "--events", "ndjson"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(!err.contains("k-secret-123"), "{err}");
+
+    let ev = events(&err);
+    assert_eq!(ev[0]["event"], "run_started", "{err}");
+    assert_eq!(ev.last().unwrap()["event"], "run_finished", "{err}");
+    assert_eq!(ev.last().unwrap()["outcome"]["status"], "passed", "{err}");
+    let lines: Vec<&str> = ev
+        .iter()
+        .filter(|e| e["event"] == "log")
+        .filter_map(|e| e["line"].as_str())
+        .collect();
+    assert_eq!(lines, ["[rhai] printed ***", "logged ***"], "{err}");
+}
+
+/// `--events ndjson=PATH` writes a file; `--quiet` silences `cx.log` there
+/// too, but not script `print`.
+#[test]
+fn events_go_to_a_file_and_quiet_drops_cx_log() {
+    let p = project("events-file");
+    let o = apitest_run(
+        &p.0,
+        &[
+            "--var",
+            "KEY=k-secret-456",
+            "--quiet",
+            "--events",
+            "ndjson=out/ev.ndjson",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = std::fs::read_to_string(p.0.join("out/ev.ndjson")).unwrap();
+    let ev = events(&text);
+    assert_eq!(text.lines().count(), ev.len(), "only events in the file");
+    let logs: Vec<&serde_json::Value> = ev.iter().filter(|e| e["event"] == "log").collect();
+    assert_eq!(logs.len(), 1, "{text}");
+    assert_eq!(logs[0]["line"], "[rhai] printed ***");
+    assert_eq!(ev.last().unwrap()["event"], "run_finished");
+}

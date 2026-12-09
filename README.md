@@ -1102,6 +1102,22 @@ With the `diagnostics` feature (part of `full`, and always on in the CLI), `Suit
 
 The CLI uses it for suite output and for its own errors. `--color auto|always|never` decides about colour, in the diagnostics and in the pass, fail and skip marks of the results; `auto` is the default. With `auto`, colour is off unless the stream is a terminal, `CLICOLOR_FORCE` turns it on anyway, and `NO_COLOR`, `CLICOLOR` and `TERM=dumb` turn it off (`apitest::diagnostic::use_color`). `render`, JUnit, JSON, `assert_passed` and the libtest harness messages stay plain text, because CI and IDE tooling parses them. The cause chain is kept on `Outcome::Failed` and `SuiteReport::setup_chain`, but it is not serialized.
 
+### Live progress: `--events ndjson`
+
+`apitest run --events ndjson` streams what the run does as newline-delimited JSON on stderr, one event per line: `run_started`, `suite_started`, `drift_checked`, `scope_started`/`scope_finished` (fixtures, hooks, test setup and teardown), `test_waiting`, `test_started`, `step_started`/`step_finished`, `request`, `log`, `cleanup_finished`, `test_finished`, `suite_finished`, `dropped`, `truncated` and `run_finished`. `--events ndjson=PATH` writes them to a file instead. Stdout keeps the usual report, and JUnit and JSON reports don't change, except that steps in the JSON report gain `id` and `parent` while events are on.
+
+```bash
+cd demo && cargo run -p apitest-cli -- run --events ndjson=../target/apitest/events.ndjson
+```
+
+- **Complete only with `run_finished`.** It is the last event of every run, also when the runner panics (`"outcome": {"status": "crashed", "message": "..."}`); a stream that ends without it is incomplete. Every event before it is in order.
+- **Logs move into the stream.** With events on, `cx.log` and script `print`, `debug` and `console.log` become `log` events instead of stderr lines. `--quiet` still silences `cx.log`. On stderr, CLI messages such as warnings or `wrote …` can appear before and after the stream; use `ndjson=PATH` for a file with nothing else in it.
+- **Masked like everything else.** Every string goes through the run's redactor before it leaves the runner.
+- **Bounded.** The runner never waits for a slow reader. `request` and `log` events beyond 8 MiB of unread events are dropped and counted, and lifecycle events stop at 64 MiB with one `truncated` event. `dropped` carries the cumulative counts, at most once a second and once more before `run_finished`.
+- **Versioned.** `run_started.version` is 1. It goes up only for changes that break readers, so a reader ignores event types and fields it doesn't know. The reports in `test_finished` and `suite_finished` are the JSON report's, with the failure's cause chain next to them (`chain`, `setup_chain`).
+
+In Rust, set `RunConfig::events` to an `apitest::events::EventSink` and read `apitest::events::Event`s from its receiver; `run_suite` and `run_suites` send the run boundaries, and `apitest::events::observe_run` wraps a run that drives `run_suite_in` itself.
+
 ### One-off requests: `apitest call`
 
 `apitest call <service> <method> <path>` sends a single request without a suite or an OpenAPI spec. It reads the same `apitest.nova`, so services, named actors, vars, the User-Agent and tracing all apply.

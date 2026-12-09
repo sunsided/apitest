@@ -148,7 +148,7 @@ fn blobs_as_arrays(d: &Dynamic) -> Dynamic {
 /// Builds an engine with the suite, `cx` and assertion APIs registered.
 ///
 /// `print` and `debug` go to stderr, prefixed with `[rhai]`, with secrets
-/// masked (see [`crate::redact::console`]).
+/// masked (see [`crate::redact::console`]), or to the run's event sink.
 ///
 /// `import` paths resolve against `base_dir`, the suite file's directory, in
 /// the file itself, in its closures and in the modules it imports.
@@ -158,13 +158,8 @@ fn build_engine(base_dir: &Path) -> Engine {
     engine.set_max_expr_depths(128, 64);
     // A callback the runner gave up on (timeout) is terminated, loops included.
     engine.on_progress(|_| super::cancelled().then(|| "timed out".into()));
-    engine.on_print(|s| eprintln!("{}", crate::redact::console(&format!("  [rhai] {s}"))));
-    engine.on_debug(|s, _source, pos| {
-        eprintln!(
-            "{}",
-            crate::redact::console(&format!("  [rhai debug {pos}] {s}"))
-        );
-    });
+    engine.on_print(|s| super::print(&format!("[rhai] {s}")));
+    engine.on_debug(|s, _source, pos| super::print(&format!("[rhai debug {pos}] {s}")));
 
     register_suite_api(&mut engine);
     register_hook_api(&mut engine);

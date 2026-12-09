@@ -36,6 +36,7 @@ pub mod cucumber;
 pub mod digest;
 pub mod dotenv;
 pub mod dsl;
+pub mod events;
 pub mod http;
 pub mod interactive;
 pub mod lifecycle;

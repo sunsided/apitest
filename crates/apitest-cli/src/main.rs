@@ -9,6 +9,7 @@
 mod call;
 mod check;
 mod drift;
+mod events;
 mod lifecycle;
 mod vars;
 
@@ -21,6 +22,7 @@ use clap::{Args, ColorChoice, Parser, Subcommand};
 use apitest::config::ProjectConfig;
 use apitest::contract::{Contract, DriftReport, Spec};
 use apitest::diagnostic;
+use apitest::events::observe_run;
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
@@ -240,6 +242,10 @@ struct RunArgs {
     /// until `apitest teardown`.
     #[arg(long)]
     keep: bool,
+    /// Stream run events as newline-delimited JSON: `ndjson` to stderr,
+    /// `ndjson=PATH` to a file.
+    #[arg(long, value_name = "ndjson[=PATH]", value_parser = events::parse)]
+    events: Option<events::EventsOut>,
 }
 
 /// `--vus` when it is not given.
@@ -552,8 +558,12 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
 /// requested `JUnit`/JSON files. Every variable the configured actors use must
 /// resolve before any suite starts.
 async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    // Before the config: it holds the sink, which must go first for the
+    // writer to see the end of the queue.
+    let (writer, sink) = events::Writer::start(args.events.as_ref())?;
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
+    cfg.events = sink;
     cfg.check_variables()?;
     cfg.only = args.only;
     cfg.update_lock = args.update_lock;
@@ -586,14 +596,26 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
         Some(s) => s.setup(&cfg).await,
         None => Ok(()),
     };
-    let (reports, setup, fixtures_torn_down) =
-        run_and_print(&suites, &cfg, setup, selected, color).await;
+    let (owned, c) = (suites.clone(), cfg.clone());
+    let (reports, setup, fixture_errors) = observe_run(&suites, &cfg, async move {
+        let out = run_and_print(&owned, &c, setup, selected, color).await;
+        let passed = out.2.is_empty() && out.0.iter().all(apitest::SuiteReport::passed);
+        (out, passed)
+    })
+    .await;
+    for e in &fixture_errors {
+        eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
+    }
 
     // A setup that failed half-way is never kept.
     let torn_down = match session {
         Some(s) => s.end(&cfg, args.keep && setup.is_ok()).await,
         None => true,
-    } && fixtures_torn_down;
+    } && fixture_errors.is_empty();
+
+    if let Some(w) = writer {
+        w.finish()?;
+    }
 
     write_reports(&reports, args.junit, args.json, project.as_ref())?;
     if args.update_lock
@@ -609,14 +631,14 @@ async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Re
 /// or skips them when `setup` failed. With a test `selected`, the run
 /// fixtures are set up before the first suite and torn down after the last.
 /// Returns the reports, the setup outcome including the run fixtures, and
-/// whether their teardown worked.
+/// the errors of their teardown.
 async fn run_and_print(
     suites: &[Suite],
     cfg: &RunConfig,
     setup: Result<()>,
     selected: bool,
     color: bool,
-) -> (Vec<apitest::SuiteReport>, Result<()>, bool) {
+) -> (Vec<apitest::SuiteReport>, Result<()>, Vec<String>) {
     let (setup, run) = match setup {
         Ok(()) if selected => match RunFixtures::setup(suites, cfg).await {
             Ok(run) => (Ok(()), run),
@@ -637,11 +659,7 @@ async fn run_and_print(
     }
 
     let errors = run.teardown().await;
-    for e in &errors {
-        eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
-    }
-
-    (reports, setup, errors.is_empty())
+    (reports, setup, errors)
 }
 
 /// Writes the `JUnit` and JSON reports of a run, to the paths given on the
