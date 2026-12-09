@@ -26,7 +26,7 @@ All script code is synchronous: a request blocks and returns the response. Every
 | Live spec option | `live_spec` | `liveSpec` or `live_spec` | `live_spec` (keyword only) |
 | Mode option | `mode` | `mode` | `mode` (keyword only) |
 | Service option | `service` | `service` | `service` (keyword only) |
-| Relative `path` | Resolved against the directory of the suite file. | Resolved against the directory of the suite file. | Passed on unchanged, so it is relative to the working directory of the process. |
+| Relative `path` | Resolved against the directory of the suite file. | Resolved against the directory of the suite file. | Resolved against the directory of the file that calls `contract`. |
 
 - `name` is the contract name used in `cx.op` / `cx.call`.
 - `live_spec` is a URL, or a path relative to the base URL, of the spec the service serves now. It is compared with the pinned spec before the tests run.

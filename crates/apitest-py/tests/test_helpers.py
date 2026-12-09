@@ -1,4 +1,4 @@
-"""The helpers that need no service: unique test data, retries and TOTP codes."""
+"""What needs no service: unique test data, retries, TOTP codes and contract paths."""
 
 import apitest
 import pytest
@@ -60,3 +60,11 @@ def test_totp_gives_rfc_6238_codes_and_masks_the_secret():
     leak = outcomes["leak"]
     assert leak["status"] == "failed", outcomes
     assert "secret was ***" in leak["message"] and secret not in leak["message"]
+
+
+def test_relative_contract_paths_resolve_against_the_calling_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    s = apitest.Suite("paths")
+    s.contract("billing", "../../../demo/specs/billing-1.0.yaml")
+    with pytest.raises(Exception, match="nope.yaml"):
+        s.contract("other", "nope.yaml")
