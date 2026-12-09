@@ -106,9 +106,13 @@ class Suite:
     def tests(self) -> list[str]:
         return self._native.tests
 
-    def contract(self, name: str, path: str, *, live_spec: Optional[str] = None, mode: Optional[str] = None) -> "Suite":
-        """Pins an OpenAPI document. Calls go through ``cx.call(name, operationId)``."""
-        self._native.contract(name, path, live_spec, mode)
+    def contract(self, name: str, path: str, *, live_spec: Optional[str] = None, mode: Optional[str] = None, service: Optional[str] = None) -> "Suite":
+        """Pins an OpenAPI document. Calls go through ``cx.call(name, operationId)``.
+
+        They are sent to ``service``; without it to the service named like the
+        contract if one is configured, else to the base URL.
+        """
+        self._native.contract(name, path, live_spec, mode, service)
         return self
 
     def fixture(

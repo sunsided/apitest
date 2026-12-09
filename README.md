@@ -619,6 +619,24 @@ The failure then reads `unconfirmed sign-in must be refused: expected status 401
 - Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
 - JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
 
+### Contracts for several services
+
+A suite can pin one contract per service. A contract's calls go to the service with the contract's name if `services:` has one, and to `base_url` otherwise. The `service` option names another one:
+
+```rhai
+let s = suite("signup");
+s.contract("auth", "../docs/openapi-auth.json");                     // → services.auth
+s.contract("api", "../docs/openapi.json", #{ service: "backend" });  // → services.backend
+
+s.test("sign up and read the profile", |cx| {
+    let token = cx.op("auth", "login", #{ json: #{ email: "a@b.test", password: "pw" } }).expect(200).body.token;
+    cx.op("api", "get_profile", #{ bearer: token }).expect(200);
+});
+s
+```
+
+JavaScript takes `{ service: "backend" }`, Python `service="backend"`, Rust `Contract::pinned(..)?.service("backend")`. Calls to both services are validated against their own spec and recorded in the lockfile.
+
 ### Waiting for something to happen
 
 For effects that arrive later (a mail in a mailbox, a flag a background job sets), retry a block until it passes instead of sleeping for a guessed time:

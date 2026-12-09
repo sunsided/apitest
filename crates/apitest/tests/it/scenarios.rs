@@ -1030,6 +1030,33 @@ async fn redirects_to_another_host_carry_no_credentials() {
         .assert_passed();
 }
 
+/// The `service` contract option of the script frontends reaches the contract.
+#[test]
+fn script_contracts_take_a_service() {
+    // Forward slashes: the path is written into script string literals,
+    // where a Windows backslash would start an escape sequence.
+    let spec = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../demo/specs/billing-1.0.yaml"
+    )
+    .replace('\\', "/");
+    let rhai = format!(
+        r#"let s = suite("r"); s.contract("billing", "{spec}", #{{ service: "pay" }}); s.contract("other", "{spec}"); s"#
+    );
+    let js = format!(
+        r#"const s = suite("j"); s.contract("billing", "{spec}", {{ service: "pay" }}); s.contract("other", "{spec}"); s"#
+    );
+    let dir = std::path::Path::new(".");
+    let mut suites = apitest::script::rhai::load_str(&rhai, dir).unwrap();
+    suites.extend(apitest::script::js::load_str(&js, dir, 1).unwrap());
+
+    assert_eq!(suites.len(), 2);
+    for s in suites {
+        assert_eq!(s.contracts[0].service.as_deref(), Some("pay"), "{}", s.name);
+        assert_eq!(s.contracts[1].service, None, "{}", s.name);
+    }
+}
+
 /// `eventually` retries a failing block in Rhai and JavaScript, returns its
 /// value, and reports the last error once the time is up.
 #[tokio::test(flavor = "multi_thread")]

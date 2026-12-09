@@ -59,7 +59,7 @@ globalThis.suite = function (name) {
   const hook = (kind) => (f) => { def.hooks.push({ kind, id: __reg(f, kind) }); return api; };
   const api = {
     contract(name, path, opts = {}) {
-      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, mode: opts.mode ?? null });
+      def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, service: opts.service ?? null, mode: opts.mode ?? null });
       return api;
     },
     fixture(name, scope, setup, teardown) {
@@ -575,6 +575,8 @@ struct JsContract {
     path: String,
     /// URL or path of the live spec to compare against, if any.
     live_spec: Option<String>,
+    /// Service the contract's operations are sent to, if not the default.
+    service: Option<String>,
     /// Compatibility mode, parsed as [`Compat`].
     mode: Option<String>,
 }
@@ -708,6 +710,10 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
         let mut contract = Contract::pinned(&c.name, resolve_relative(base, &c.path))?;
         if let Some(u) = c.live_spec {
             contract = contract.live_spec(u);
+        }
+
+        if let Some(s) = c.service {
+            contract = contract.service(s);
         }
 
         if let Some(m) = c.mode {
