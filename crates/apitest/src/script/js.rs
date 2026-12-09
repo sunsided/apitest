@@ -117,9 +117,14 @@ globalThis.__invoke = function (id, n) {
   return JSON.stringify(r === undefined ? null : r);
 };
 globalThis.assert = (c, m) => { if (!c) throw new Error(m ?? "assertion failed"); };
+// Compares as JSON values: objects by their members in any order, arrays in order.
+const __canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x)
+  ? Object.fromEntries(Object.entries(x).sort(([k], [l]) => (k < l ? -1 : k > l ? 1 : 0)))
+  : x));
 globalThis.assertEq = (a, b, m) => {
-  const x = JSON.stringify(a), y = JSON.stringify(b);
-  if (x !== y) throw new Error(`${m ?? "assertEq failed"}: ${x} !== ${y}`);
+  if (__canon(a) !== __canon(b)) {
+    throw new Error(`${m ?? "assertEq failed"}: ${JSON.stringify(a)} !== ${JSON.stringify(b)}`);
+  }
 };
 globalThis.unique = (prefix) => __unique(String(prefix));
 globalThis.uniqueEmail = (prefix) => `${__unique(String(prefix))}@example.test`;
