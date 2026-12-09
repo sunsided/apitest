@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::auth::Auth;
 use crate::context::{Ctx, Scope};
-use crate::contract::{Contract, OpUsage};
+use crate::contract::{Contract, OpUsage, call_base};
 use crate::trace::SpanContext;
 
 /// Request options. This is the shape every frontend passes in
@@ -277,7 +277,7 @@ impl Target {
                 Ok(Endpoint {
                     method: o.method.clone(),
                     path: o.path.clone(),
-                    base: cx.config().contract_url(&c)?.to_string(),
+                    base: call_base(cx.config().contract_url(&c)?, &c.pinned.server_path),
                     op: Some((c.clone(), op)),
                 })
             }
@@ -777,15 +777,21 @@ impl Ctx {
         let validate = self.should_validate(op.is_some());
         if let Some((c, id)) = &op {
             self.record_usage(c, OpUsage::of_request(id, &opts));
-            if validate && let Some(body) = &opts.json {
+        }
+
+        // The scope's default headers depend on where the request goes, and
+        // the parameter check needs the headers, hence this order.
+        let url = render_url(path, &opts.path, base_url)?;
+        let mut headers = self.explicit_headers(&opts, &url);
+        if validate && let Some((c, id)) = &op {
+            c.validate_params(id, &opts.path, &opts.query, &headers)?;
+            if let Some(body) = &opts.json {
                 c.validate_request(id, body)?;
             }
         }
 
-        let url = render_url(path, &opts.path, base_url)?;
         let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow!("invalid HTTP method '{method}'"))?;
-        let mut headers = self.explicit_headers(&opts);
         let span = self.add_trace_headers(&mut headers, opts.trace);
         let sent = SentRequest {
             method: method.to_string(),
@@ -841,10 +847,16 @@ impl Ctx {
 
     /// Headers in precedence order, later ones replacing earlier ones
     /// case-insensitively: run `User-Agent` → scope defaults → request/actor → bearer.
-    fn explicit_headers(&self, opts: &RequestOpts) -> Vec<(String, String)> {
+    ///
+    /// Scope defaults often hold a tenant id or an API key, so they go only to
+    /// `url`s on the origin of a configured service or the base URL (see
+    /// [`RunConfig::is_service_origin`](crate::RunConfig::is_service_origin)).
+    fn explicit_headers(&self, opts: &RequestOpts, url: &str) -> Vec<(String, String)> {
         let mut headers = vec![("User-Agent".into(), self.shared.config.user_agent.clone())];
-        for (n, v) in self.default_headers() {
-            put_header(&mut headers, &n, v);
+        if self.shared.config.is_service_origin(url) {
+            for (n, v) in self.default_headers() {
+                put_header(&mut headers, &n, v);
+            }
         }
 
         for (n, v) in &opts.headers {

@@ -218,7 +218,9 @@ impl PyCtx {
         }
     }
 
-    /// Default header for every request from this scope and below.
+    /// Default header for every request from this scope and below that goes
+    /// to a configured service or the base URL. Requests to other hosts do
+    /// not carry it.
     fn header(&self, name: &str, value: &str) {
         self.sync.header(name, value);
     }

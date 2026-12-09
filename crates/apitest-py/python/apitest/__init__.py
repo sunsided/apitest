@@ -30,12 +30,13 @@ from __future__ import annotations
 
 import functools
 import inspect
+import time
 from typing import Any, Callable, Iterable, Optional
 
 from ._native import Ctx, Response, unique, unique_email
 from ._native import Suite as _NativeSuite
 
-__all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "unique", "unique_email"]
+__all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "eventually", "unique", "unique_email"]
 
 
 class SuiteFailed(AssertionError):
@@ -61,6 +62,30 @@ def _generator_fixture(fn: Callable[[Ctx], Any]) -> Callable[[Ctx], Any]:
         return value
 
     return setup
+
+
+def eventually(fn: Callable[[], Any], *, timeout: float = 10.0, interval: Optional[float] = None) -> Any:
+    """Calls ``fn`` until it returns without raising and passes its value on.
+
+    It tries for ``timeout`` seconds and waits 50 ms, growing by 1.5x up to 1 s,
+    between attempts; ``interval`` (seconds) waits a fixed time instead. When
+    the time is up it raises ``AssertionError`` from the last error, with the
+    number of attempts.
+    """
+    started = time.monotonic()
+    delay = 0.05 if interval is None else interval
+    attempts = 0
+    while True:
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - any failure of the attempt is retried
+            attempts += 1
+            elapsed = time.monotonic() - started
+            if elapsed + delay > timeout:
+                raise AssertionError(f"still failing after {attempts} attempts in {elapsed:.1f}s: {e}") from e
+        time.sleep(delay)
+        if interval is None:
+            delay = min(delay * 1.5, 1.0)
 
 
 def _name(fn: Callable, name: Optional[str]) -> str:
