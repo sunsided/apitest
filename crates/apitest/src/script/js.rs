@@ -25,6 +25,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
+use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime};
 use serde::Deserialize;
 use serde_json::Value;
@@ -235,11 +236,11 @@ fn js_error(ctx: &Ctx<'_>, e: &rquickjs::Error) -> anyhow::Error {
         let v = ctx.catch();
         if let Some(ex) = v.as_exception() {
             let msg = ex.message().unwrap_or_default();
-            let stack = ex.stack().unwrap_or_default();
-            return if stack.trim().is_empty() {
+            let stack = suite_frames(&ex.stack().unwrap_or_default());
+            return if stack.is_empty() {
                 anyhow!("{msg}")
             } else {
-                anyhow!("{msg}\n{}", stack.trim_end())
+                anyhow!("{msg}\n{stack}")
             };
         }
 
@@ -252,6 +253,37 @@ fn js_error(ctx: &Ctx<'_>, e: &rquickjs::Error) -> anyhow::Error {
     }
 
     anyhow!("{e}")
+}
+
+/// The file name the prelude is evaluated under; frames in it are apitest's
+/// own and are left out of reported stacks.
+const PRELUDE_NAME: &str = "apitest:prelude";
+
+/// The frames of a `QuickJS` stack that lie in the suite file: frames of the
+/// prelude and of native functions are dropped, so the first line is the
+/// suite's own call site and not the helper that carried the call.
+fn suite_frames(stack: &str) -> String {
+    stack
+        .lines()
+        .filter(|frame| {
+            // Judge the location only (`at f (file:1:2)` or `at file:1:2`), so
+            // a suite path or function name that mentions the prelude stays.
+            let frame = frame.trim();
+            let location = frame
+                .strip_suffix(')')
+                .and_then(|f| f.rsplit_once(" ("))
+                .map_or_else(|| frame.strip_prefix("at ").unwrap_or(frame), |(_, l)| l);
+            location != "native" && !location.starts_with(PRELUDE_NAME)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Evaluation options that name the evaluated source `name` in stack frames.
+fn named(name: &str) -> EvalOptions {
+    let mut options = EvalOptions::default();
+    options.filename = Some(name.to_string());
+    options
 }
 
 /// Throws `e` (with its cause chain) as a JS exception from a native function.
@@ -461,7 +493,7 @@ fn install_defer_native<'js>(
 }
 
 /// Body of worker thread `idx`: builds a runtime, evaluates the prelude and
-/// `src`, reports the result on `init`, then serves jobs from `rx` until the
+/// `src` (named `name` in stack frames), reports the result on `init`, then serves jobs from `rx` until the
 /// pool drops its sender.
 ///
 /// Only worker 0 reports the suite definitions; the others report `None` so the
@@ -469,6 +501,7 @@ fn install_defer_native<'js>(
 fn worker_main(
     idx: usize,
     src: &str,
+    name: &str,
     pool: &Weak<Pool>,
     rx: &mpsc::Receiver<Job>,
     init: &mpsc::Sender<Result<Option<String>>>,
@@ -486,7 +519,7 @@ fn worker_main(
         }
     };
 
-    let defs = evaluate_script(&context, src);
+    let defs = evaluate_script(&context, src, name);
     let ok = defs.is_ok();
     let _ = init.send(defs.map(|d| (idx == 0).then_some(d)));
     if !ok {
@@ -507,8 +540,8 @@ fn worker_main(
 }
 
 /// Evaluates the prelude and the user script, returning the suite definitions
-/// as a JSON string.
-fn evaluate_script(context: &Context, src: &str) -> Result<String> {
+/// as a JSON string. Stack frames of the script carry `name` as their file.
+fn evaluate_script(context: &Context, src: &str, name: &str) -> Result<String> {
     context.with(|ctx| -> Result<String> {
         ctx.globals()
             .set(
@@ -536,10 +569,10 @@ fn evaluate_script(context: &Context, src: &str) -> Result<String> {
                 })?,
             )
             .map_err(|e| js_error(&ctx, &e))?;
-        ctx.eval::<(), _>(PRELUDE)
+        ctx.eval_with_options::<(), _>(PRELUDE, named(PRELUDE_NAME))
             .map_err(|e| js_error(&ctx, &e))
             .context("prelude")?;
-        ctx.eval::<(), _>(src.as_bytes().to_vec())
+        ctx.eval_with_options::<(), _>(src.as_bytes().to_vec(), named(name))
             .map_err(|e| js_error(&ctx, &e))?;
         ctx.eval::<String, _>("JSON.stringify(__suites)")
             .map_err(|e| js_error(&ctx, &e))
@@ -642,12 +675,18 @@ struct JsSuite {
 pub fn load(path: &Path, workers: usize) -> Result<Vec<Suite>> {
     let src =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    load_str(&src, path.parent().unwrap_or(Path::new(".")), workers)
-        .with_context(|| format!("loading {}", path.display()))
+    let name = path.display().to_string();
+    load_named(
+        &src,
+        &name,
+        path.parent().unwrap_or(Path::new(".")),
+        workers,
+    )
+    .with_context(|| format!("loading {name}"))
 }
 
 /// Evaluates JS source in `workers` runtimes (at least one); relative contract
-/// paths resolve against `base`.
+/// paths resolve against `base`. Stack frames name the source `inline.js`.
 ///
 /// # Errors
 ///
@@ -655,7 +694,12 @@ pub fn load(path: &Path, workers: usize) -> Result<Vec<Suite>> {
 /// parse in any worker, it defines no suites, or a suite is invalid (unreadable
 /// contract, unknown fixture scope, hook kind or contract mode, bad test options).
 pub fn load_str(src: &str, base: &Path, workers: usize) -> Result<Vec<Suite>> {
-    let (pool, defs) = start_pool(src, workers.max(1))?;
+    load_named(src, "inline.js", base, workers)
+}
+
+/// [`load_str`] for source that stack frames name `name`, the suite file's path.
+fn load_named(src: &str, name: &str, base: &Path, workers: usize) -> Result<Vec<Suite>> {
+    let (pool, defs) = start_pool(src, name, workers.max(1))?;
     let defs: Vec<JsSuite> = serde_json::from_str(&defs)?;
     if defs.is_empty() {
         anyhow::bail!("script defined no suites (call `suite(\"name\")`)");
@@ -666,7 +710,7 @@ pub fn load_str(src: &str, base: &Path, workers: usize) -> Result<Vec<Suite>> {
 
 /// Spawns `workers` worker threads that each evaluate `src`, waits until all of
 /// them finished init, and returns the pool with worker 0's suite definitions.
-fn start_pool(src: &str, workers: usize) -> Result<(Arc<Pool>, String)> {
+fn start_pool(src: &str, name: &str, workers: usize) -> Result<(Arc<Pool>, String)> {
     let mut receivers = vec![];
     let mut senders = vec![];
     for _ in 0..workers {
@@ -681,10 +725,11 @@ fn start_pool(src: &str, workers: usize) -> Result<(Arc<Pool>, String)> {
     });
     let (init_tx, init_rx) = mpsc::channel();
     for (idx, rx) in receivers.into_iter().enumerate() {
-        let (src, weak, init) = (src.to_string(), Arc::downgrade(&pool), init_tx.clone());
+        let (src, name) = (src.to_string(), name.to_string());
+        let (weak, init) = (Arc::downgrade(&pool), init_tx.clone());
         std::thread::Builder::new()
             .name(format!("apitest-js-{idx}"))
-            .spawn(move || worker_main(idx, &src, &weak, &rx, &init))?;
+            .spawn(move || worker_main(idx, &src, &name, &weak, &rx, &init))?;
     }
 
     drop(init_tx);
@@ -750,4 +795,31 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
 
     s.keep_alive(pool.clone());
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suite_frames_drop_prelude_and_native_frames_by_location() {
+        let stack = [
+            "    at fetchProfile (/s/frames.js:3:12)",
+            "    at http (apitest:prelude:103:24)",
+            "    at apitest:prelude:52:28",
+            "    at JSON.parse (native)",
+            "    at apitest_prelude_helper (/s/apitest:prelude-tests/a.js:1:1)",
+            "    at /s/frames.js:6:3",
+        ]
+        .join("\n");
+        assert_eq!(
+            suite_frames(&stack),
+            [
+                "    at fetchProfile (/s/frames.js:3:12)",
+                "    at apitest_prelude_helper (/s/apitest:prelude-tests/a.js:1:1)",
+                "    at /s/frames.js:6:3",
+            ]
+            .join("\n")
+        );
+    }
 }

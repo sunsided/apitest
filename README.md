@@ -570,6 +570,14 @@ s.test("create invoice", { parallel: true }, (cx) => {
 });
 ```
 
+A failing test reports the suite file's own lines, innermost call first; apitest's runtime frames are left out:
+
+```text
+GET http://localhost:8080/profile failed: error sending request
+    at fetchProfile (suites/account.js:3:13)
+    at <anonymous> (suites/account.js:6:3)
+```
+
 ### Python suite
 
 pytest-style `yield` fixtures.
@@ -1067,7 +1075,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Source spans in diagnostics.** Failures render with miette on the terminal (see [Terminal diagnostics](#terminal-diagnostics)), but without source spans yet. In order of effort:
   - Rhai errors already carry line and column, so failures can point at the `cx.op(..)` call in the `.rhai` file.
   - NOVA config errors get spans through `novafile-text`'s `miette` feature.
-  - JS needs scripts evaluated with their file names.
+  - JS frames name the suite file and line, so the same is possible for `.js` files.
   - Rust tests need the caller's location recorded on the request.
   - Pointing into the OpenAPI document needs a position-preserving YAML parser.
 - **Ergonomics in Rhai, JS and Python.** Actors, `step`, `eventually`, `rollback` and partial JSON matching exist in Rust only so far. Scripts can already target other services with `{ service: "mail" }` in the request options.
