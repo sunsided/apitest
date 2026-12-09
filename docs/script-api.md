@@ -29,7 +29,7 @@ All script code is synchronous: a request blocks and returns the response. Every
 | Relative `path` | Resolved against the directory of the suite file. | Resolved against the directory of the suite file. | Resolved against the directory of the file that calls `contract`. |
 
 - `name` is the contract name used in `cx.op` / `cx.call`.
-- `live_spec` is a URL, or a path relative to the base URL, of the spec the service serves now. It is compared with the pinned spec before the tests run.
+- `live_spec` points at the spec the service serves now; it is compared with the pinned spec before the tests run. It is an absolute URL or a reference resolved against the contract's base URL the way a browser resolves a link: with base `http://h/api`, `/openapi.json` fetches `http://h/openapi.json` (a leading `/` is relative to the origin) and `openapi.json` fetches `http://h/api/openapi.json` (a bare name is relative to the base path).
 - `mode` is `"tolerant"` (default, additive changes are fine) or `"strict"` (any change to the used surface is breaking). Any other value is an error.
 - `service` names the service (`services:` in the configuration) the contract's calls go to. Without it they go to the service with the contract's name if there is one, and to the base URL otherwise.
 - When the pinned spec's first server URL has a path (`/api`), contract calls go to the base URL followed by that path, unless the base URL already ends with it.
