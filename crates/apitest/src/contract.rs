@@ -429,6 +429,9 @@ pub struct Contract {
     /// Compiled validators keyed by `<op>#request` or `<op>#<status key>`, so
     /// each schema compiles once.
     validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
+    /// Operation id and status of the 2xx responses that came with a JSON object or array the
+    /// pinned spec has no schema for.
+    unvalidated: Mutex<BTreeSet<(String, u16)>>,
 }
 
 impl std::fmt::Debug for Contract {
@@ -469,6 +472,7 @@ impl Contract {
             mode: Compat::Tolerant,
             usage: Mutex::default(),
             validators: Mutex::default(),
+            unvalidated: Mutex::default(),
         }
     }
 
@@ -531,6 +535,19 @@ impl Contract {
     #[must_use]
     pub fn usage(&self) -> Vec<OpUsage> {
         self.usage.lock().unwrap().values().cloned().collect()
+    }
+
+    /// The 2xx responses that came with a JSON object or array the pinned spec gives no schema
+    /// for (often only an `example`), as operation id and status. Their bodies
+    /// were not validated.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned, i.e. a thread panicked while
+    /// validating a response.
+    #[must_use]
+    pub fn unvalidated(&self) -> Vec<(String, u16)> {
+        self.unvalidated.lock().unwrap().iter().cloned().collect()
     }
 
     /// Adds `used` to the usage recorded for its operation.
@@ -614,15 +631,24 @@ impl Contract {
             );
         };
 
-        match op.responses.get(key).cloned().flatten() {
-            Some(schema) => self.check(
+        if let Some(schema) = op.responses.get(key).cloned().flatten() {
+            return self.check(
                 format!("{id}#{key}"),
                 &format!("response {status} of {id}"),
                 &schema,
                 body,
-            ),
-            None => Ok(()),
+            );
         }
+
+        // Error responses rarely carry a schema; only a JSON success body
+        // nobody checked is a gap worth reporting. Text that is not JSON (an
+        // HTML page, CSV) could not be held against a schema anyway.
+        if (200..300).contains(&status) && (body.is_object() || body.is_array()) {
+            let mut unvalidated = self.unvalidated.lock().unwrap();
+            unvalidated.insert((id.to_string(), status));
+        }
+
+        Ok(())
     }
 }
 
@@ -637,6 +663,31 @@ fn usage_entry<'a>(usage: &'a mut BTreeMap<String, OpUsage>, id: &str) -> &'a mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_success_body_without_a_schema_is_remembered_once() {
+        let doc = json!({
+            "info": { "version": "1" },
+            "paths": { "/e": { "post": { "operationId": "createEvent", "responses": {
+                "200": { "content": { "application/json": { "example": { "id": 1 } } } },
+                "204": { "description": "nothing" },
+                "404": { "description": "gone" }
+            } } } }
+        });
+        let c = Contract::from_spec("api", Spec::from_value(&doc, String::new()).unwrap());
+
+        for (status, body) in [(200, json!({ "id": 1 })), (200, json!({ "id": 2 }))] {
+            c.validate_response("createEvent", status, &body).unwrap();
+        }
+        c.validate_response("createEvent", 204, &json!("<html/>"))
+            .unwrap();
+        c.validate_response("createEvent", 204, &Value::Null)
+            .unwrap();
+        c.validate_response("createEvent", 404, &json!("gone"))
+            .unwrap();
+
+        assert_eq!(c.unvalidated(), [("createEvent".to_string(), 200)]);
+    }
 
     #[test]
     fn a_schema_that_refers_to_itself_twice_stays_small() {
