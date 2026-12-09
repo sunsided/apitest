@@ -429,7 +429,7 @@ pub struct Contract {
     /// Compiled validators keyed by `<op>#request` or `<op>#<status key>`, so
     /// each schema compiles once.
     validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
-    /// Operation id and status of the 2xx responses that came with a body the
+    /// Operation id and status of the 2xx responses that came with a JSON object or array the
     /// pinned spec has no schema for.
     unvalidated: Mutex<BTreeSet<(String, u16)>>,
 }
@@ -537,7 +537,7 @@ impl Contract {
         self.usage.lock().unwrap().values().cloned().collect()
     }
 
-    /// The 2xx responses that came with a body the pinned spec gives no schema
+    /// The 2xx responses that came with a JSON object or array the pinned spec gives no schema
     /// for (often only an `example`), as operation id and status. Their bodies
     /// were not validated.
     ///
@@ -640,9 +640,10 @@ impl Contract {
             );
         }
 
-        // Error responses rarely carry a schema; only a success body nobody
-        // checked is a gap worth reporting.
-        if (200..300).contains(&status) && !body.is_null() {
+        // Error responses rarely carry a schema; only a JSON success body
+        // nobody checked is a gap worth reporting. Text that is not JSON (an
+        // HTML page, CSV) could not be held against a schema anyway.
+        if (200..300).contains(&status) && (body.is_object() || body.is_array()) {
             let mut unvalidated = self.unvalidated.lock().unwrap();
             unvalidated.insert((id.to_string(), status));
         }
@@ -678,6 +679,8 @@ mod tests {
         for (status, body) in [(200, json!({ "id": 1 })), (200, json!({ "id": 2 }))] {
             c.validate_response("createEvent", status, &body).unwrap();
         }
+        c.validate_response("createEvent", 204, &json!("<html/>"))
+            .unwrap();
         c.validate_response("createEvent", 204, &Value::Null)
             .unwrap();
         c.validate_response("createEvent", 404, &json!("gone"))
