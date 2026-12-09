@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod call;
+mod check;
 mod drift;
 mod lifecycle;
 mod vars;
@@ -157,6 +158,18 @@ enum Cmd {
     /// Prints the response body to stdout. Exits 0 for a 2xx status (or the
     /// --expect status), 1 for any other status, 2 for errors.
     Call(call::Args),
+    /// Check suites, pinned specs and the lockfile against each other without
+    /// a running service: every suite file loads, the operations script suites
+    /// call exist, and the usage recorded in the lockfile is still documented.
+    ///
+    /// Exits 0 when nothing was found, 1 for problems, 2 for config errors.
+    Check {
+        /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
+        files: Vec<PathBuf>,
+        /// Shared options (boxed: they dwarf the other commands).
+        #[command(flatten)]
+        common: Box<Common>,
+    },
     /// Contract operations.
     Contract {
         /// The contract operation to run.
@@ -259,6 +272,18 @@ enum ContractCmd {
         #[command(flatten)]
         common: Box<Common>,
     },
+    /// Move the lockfile's pins (version and sha256) to the spec files as
+    /// they are now, without running a test. Recorded usage is kept.
+    Pin {
+        /// Pin only this contract. Default: every contract in the lockfile.
+        contract: Option<String>,
+        /// Drop recorded usage the spec no longer has, instead of failing on it.
+        #[arg(long)]
+        prune: bool,
+        /// Shared options (boxed: they dwarf `Diff`).
+        #[command(flatten)]
+        common: Box<Common>,
+    },
     /// Diff two spec files (pinned → candidate), e.g. in CI before deploying.
     Diff {
         /// The pinned spec file.
@@ -326,6 +351,14 @@ fn project(common: &Common) -> Result<Option<ProjectConfig>> {
         Some(p) => ProjectConfig::load(p).map(Some),
         None => ProjectConfig::discover(&std::env::current_dir()?),
     }
+}
+
+/// The lockfile to use: `--lockfile`, else the project's, else none.
+fn lockfile(common: &Common, project: Option<&ProjectConfig>) -> Option<PathBuf> {
+    common
+        .lockfile
+        .clone()
+        .or_else(|| project.map(|p| p.root.join("apitest.lock.nova")))
 }
 
 /// Builds the run configuration: defaults, then the project config, then the
@@ -445,9 +478,26 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
         Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
         Cmd::Teardown { common } => run_teardown(&common, redactor, cli.color).await,
         Cmd::Call(args) => call::call(args, redactor).await,
+        Cmd::Check { files, common } => {
+            let project = project(&common)?;
+            let files = suite_files(&files, project.as_ref())?;
+            check::check(&files, lockfile(&common, project.as_ref()).as_deref())
+        }
         Cmd::Contract {
             cmd: ContractCmd::Check { files, common },
         } => contract_check(&files, &common, redactor).await,
+        Cmd::Contract {
+            cmd:
+                ContractCmd::Pin {
+                    contract,
+                    prune,
+                    common,
+                },
+        } => {
+            let lockfile = lockfile(&common, project(&common)?.as_ref())
+                .ok_or_else(|| anyhow!("no lockfile: pass --lockfile or run inside a project"))?;
+            check::pin(&lockfile, contract.as_deref(), prune)
+        }
         Cmd::Contract {
             cmd:
                 ContractCmd::Diff {

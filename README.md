@@ -809,6 +809,18 @@ suite billing-rust
 - **Runtime validation** still catches drift when the live spec lies or isn't published: `contract violation: response 200 of getInvoice does not match pinned 'billing' v1.0.0: /id: "2" is not of type "integer"`. Under load it is sampled (`validate_every`).
 - **utoipa:** pass the generated document directly, with no HTTP fetch: `Contract::pinned("api", "contracts/api-3.2.yaml")?.live_document(serde_json::to_value(ApiDoc::openapi())?)`.
 - **CI without a running service:** `apitest contract diff pinned.yaml candidate.yaml` exits 1 on breaking changes.
+- **Moving to a new spec without a running service.** Two commands cover it:
+
+  ```text
+  $ apitest check
+  suites/account.rhai:14  unknown operation 'login' in contract 'api' (did you mean 'login_password'?)
+  apitest.lock.nova  contract 'api': op 'register' records status 500, not documented in the pinned spec
+  FAILED: 2 problem(s)
+  ```
+
+  `apitest check` loads every suite file (syntax errors, unreadable specs), looks up the operations that Rhai and JavaScript suites call with literal names (`cx.op("api", "login", ..)`) in the pinned spec, and compares what the lockfile records as used (operations, parameters, request fields, statuses) with it. It exits 0, 1 (problems) or 2 (config error). Calls with computed names and Python or Rust suites are not scanned.
+
+  `apitest contract pin [CONTRACT]` rewrites `version` and `sha256` in the lockfile from the spec file, so the pin moves without `apitest run --update-lock` against a live service. The recorded usage stays. If it names something the new spec no longer has, the command lists it and writes nothing; `--prune` drops those entries instead. It never adds usage: only test runs do.
 - **Comparison specs (drift targets).** The live spec is one target, `live`. Name others in `apitest.nova`, one spec per contract, as a file path (relative to the config) or an `http(s)://` URL:
 
   ```text
