@@ -17,7 +17,6 @@ use tokio::runtime::Handle;
 
 use crate::context::Ctx;
 use crate::http::Response;
-use crate::redact::Redactor;
 use crate::suite::{BoxFut, CtxFn, Suite};
 
 #[cfg(feature = "js")]
@@ -28,9 +27,10 @@ pub mod rhai;
 thread_local! {
     /// The stop flag of the script callback running on this thread, if any.
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    /// The redactor of the run the script callback on this thread belongs to,
-    /// so helpers without a `cx` (`hmac`) can register secrets.
-    static REDACTOR: RefCell<Option<Redactor>> = const { RefCell::new(None) };
+    /// The context of the script callback running on this thread, for helpers
+    /// without a `cx`: `hmac` registers its key with the run's redactor, and
+    /// `verify_signature` reads the run's signing keys.
+    static CALLBACK: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
 
 /// Sets its flag when dropped.
@@ -46,18 +46,19 @@ impl Drop for CancelOnDrop {
 }
 
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
-/// the run's `redactor` as the one [`hmac()`] registers keys with.
-pub(crate) fn with_cancel<T>(
-    flag: Arc<AtomicBool>,
-    redactor: Redactor,
-    f: impl FnOnce() -> T,
-) -> T {
+/// `cx` as the context [`hmac()`] and [`verify_signature()`] use.
+pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
-    let previous_redactor = REDACTOR.with(|r| r.replace(Some(redactor)));
+    let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
     let out = f();
     CANCEL.with(|c| *c.borrow_mut() = previous);
-    REDACTOR.with(|r| *r.borrow_mut() = previous_redactor);
+    CALLBACK.with(|c| *c.borrow_mut() = previous_cx);
     out
+}
+
+/// The context of the script callback running on this thread, if any.
+fn callback_cx() -> Option<Ctx> {
+    CALLBACK.with(|c| c.borrow().clone())
 }
 
 /// Whether the script callback running on this thread was given up on (it
@@ -115,12 +116,10 @@ pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
 /// services that still use them.
 pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let algorithm = algorithm.parse()?;
-    if let Ok(text) = std::str::from_utf8(key) {
-        REDACTOR.with(|r| {
-            if let Some(redactor) = r.borrow().as_ref() {
-                redactor.secret(text);
-            }
-        });
+    if let Ok(text) = std::str::from_utf8(key)
+        && let Some(cx) = callback_cx()
+    {
+        cx.config().redactor.secret(text);
     }
 
     Ok(crate::digest::hmac(algorithm, key, data))
@@ -142,6 +141,56 @@ pub fn verify_digest(headers: &Value, bytes: &[u8]) -> Result<()> {
         })
         .unwrap_or_default();
     crate::digest::verify(&headers, bytes)
+}
+
+/// `r.verify_signature()` of the script frontends:
+/// [`Response::verify_signature`] with the run's configured keys
+/// ([`Ctx::signing_keys`]).
+///
+/// # Errors
+///
+/// Fails outside a fixture, hook, test or cleanup, when no keys are
+/// configured or a key's variable is not set, and like
+/// [`Response::verify_signature`].
+pub fn verify_signature(response: &Response) -> Result<()> {
+    let cx = callback_cx().ok_or_else(|| {
+        anyhow::anyhow!("verify_signature works inside a fixture, hook, test or cleanup only")
+    })?;
+    response.verify_signature(&cx.signing_keys()?)
+}
+
+/// The parts of a response value ([`Response::to_value`]) a signature can
+/// cover, as a [`Response`]: status, headers and the request.
+///
+/// # Errors
+///
+/// Fails when the value has no readable status or request.
+pub(crate) fn signed_parts(value: &Value) -> Result<Response> {
+    let status = value["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .ok_or_else(|| anyhow::anyhow!("verify_signature: the response has no status"))?;
+    let headers = value["headers"]
+        .as_object()
+        .map(|h| {
+            h.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let request = serde_json::from_value(value["request"].clone())
+        .map_err(|e| anyhow::anyhow!("verify_signature: the response's request: {e}"))?;
+    Ok(Response {
+        status,
+        headers,
+        body: Value::Null,
+        text: String::new(),
+        bytes: bytes::Bytes::new(),
+        elapsed_ms: 0.0,
+        operation: None,
+        request,
+        trace: None,
+    })
 }
 
 /// How long [`sleep`] blocks at a time before it looks at the stop flag again.
@@ -355,6 +404,11 @@ impl SyncCtx {
 /// A blocking thread cannot be aborted. When the runner gives up on the
 /// callback (timeout), requests it makes from then on fail (and a Rhai script
 /// is terminated), so it ends instead of going on behind the cleanups.
+///
+/// The blocking thread also carries the callback's [`Ctx`] (see
+/// [`with_cancel`]), so helpers that take no `cx` reach the run: [`hmac()`]
+/// registers its key with the run's redactor, and [`verify_signature()`] reads
+/// the run's signing keys.
 pub fn blocking_fn<T, F>(f: F) -> CtxFn<T>
 where
     T: Send + 'static,
@@ -367,8 +421,8 @@ where
             let sync = SyncCtx::new(cx);
             let stop = Arc::new(AtomicBool::new(false));
             let _stop_on_drop = CancelOnDrop(stop.clone());
-            let redactor = sync.cx.config().redactor.clone();
-            tokio::task::spawn_blocking(move || with_cancel(stop, redactor, || f(sync))).await?
+            let cx = sync.cx.clone();
+            tokio::task::spawn_blocking(move || with_cancel(stop, cx, || f(sync))).await?
         })
     })
 }

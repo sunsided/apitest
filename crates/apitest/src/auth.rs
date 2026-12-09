@@ -473,7 +473,7 @@ pub(crate) struct TemplateField<'a> {
 
 impl<'a> TemplateField<'a> {
     /// A field at `path` holding `template`.
-    fn new(path: impl Into<String>, template: &'a str, secret: bool) -> Self {
+    pub(crate) fn new(path: impl Into<String>, template: &'a str, secret: bool) -> Self {
         TemplateField {
             path: path.into(),
             template,
