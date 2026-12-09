@@ -1,6 +1,7 @@
-"""The helpers that need no service: unique test data."""
+"""The helpers that need no service: unique test data, retries and TOTP codes."""
 
 import apitest
+import pytest
 
 
 def test_unique_values_differ_and_keep_their_prefix():
@@ -15,3 +16,47 @@ def test_unique_email_is_on_the_reserved_test_domain():
 
     assert mail.startswith("user-") and mail.endswith("@example.test")
     assert mail != apitest.unique_email("user")
+
+
+def test_eventually_retries_until_the_call_succeeds():
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        assert len(calls) >= 3, "not yet"
+        return "done"
+
+    assert apitest.eventually(flaky, interval=0.001) == "done"
+    assert len(calls) == 3
+
+
+def test_eventually_gives_up_with_the_last_error():
+    def never():
+        raise ValueError("flag still off")
+
+    with pytest.raises(AssertionError, match=r"still failing after \d+ attempts in .*flag still off"):
+        apitest.eventually(never, timeout=0.05, interval=0.01)
+
+
+def test_totp_gives_rfc_6238_codes_and_masks_the_secret():
+    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    s = apitest.Suite("totp")
+
+    @s.test
+    def codes(cx):
+        assert cx.totp(secret, digits=8, time=59) == "94287082"
+        assert len(cx.totp(secret)) == 6
+        assert len(cx.totp_uri(f"otpauth://totp/a?secret={secret}")) == 6
+
+    @s.test
+    def leak(cx):
+        cx.totp(secret)
+        raise ValueError(f"secret was {secret}")
+
+    # Nothing listens on the discard port; these tests send no request.
+    report = s.run("http://127.0.0.1:9", quiet=True)
+    outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
+    assert outcomes["codes"]["status"] == "passed", outcomes
+    leak = outcomes["leak"]
+    assert leak["status"] == "failed", outcomes
+    assert "secret was ***" in leak["message"] and secret not in leak["message"]

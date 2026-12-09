@@ -218,7 +218,9 @@ impl PyCtx {
         }
     }
 
-    /// Default header for every request from this scope and below.
+    /// Default header for every request from this scope and below that goes
+    /// to a configured service or the base URL. Requests to other hosts do
+    /// not carry it.
     fn header(&self, name: &str, value: &str) {
         self.sync.header(name, value);
     }
@@ -246,6 +248,41 @@ impl PyCtx {
     /// HTTP Basic credentials for the rest of this scope.
     fn basic(&self, username: &str, password: &str) {
         self.sync.basic(username, password);
+    }
+
+    /// The current TOTP code for the base32 `secret` (6 digits, 30 s, SHA-1
+    /// unless said otherwise; `time` is Unix seconds, default now). The secret
+    /// is registered with the run's redactor.
+    #[pyo3(signature = (secret, *, digits=None, period=None, algorithm=None, time=None))]
+    fn totp(
+        &self,
+        secret: &str,
+        digits: Option<u32>,
+        period: Option<u64>,
+        algorithm: Option<&str>,
+        time: Option<u64>,
+    ) -> PyResult<String> {
+        let mut opts = serde_json::Map::new();
+        let given = [
+            ("digits", digits.map(Value::from)),
+            ("period", period.map(Value::from)),
+            ("algorithm", algorithm.map(Value::from)),
+            ("time", time.map(Value::from)),
+        ];
+        for (key, value) in given {
+            if let Some(value) = value {
+                opts.insert(key.into(), value);
+            }
+        }
+
+        self.sync
+            .totp(secret, Value::Object(opts))
+            .map_err(|e| rt_err(&e))
+    }
+
+    /// The current TOTP code for an `otpauth://totp/...` enrollment URI.
+    fn totp_uri(&self, uri: &str) -> PyResult<String> {
+        self.sync.totp_uri(uri).map_err(|e| rt_err(&e))
     }
 
     /// Any credentials for this scope, e.g. `{"type": "login", "service": "hub", "username": ..., "password": ...}`.
@@ -438,15 +475,21 @@ impl PySuite {
 
     /// Pins the spec at `path` as contract `name`; `live_spec` is compared
     /// against it before the run, under `mode` (`tolerant` or `strict`).
-    #[pyo3(signature = (name, path, live_spec=None, mode=None))]
+    /// `service` names the service the operations are sent to.
+    #[pyo3(signature = (name, path, live_spec=None, mode=None, service=None))]
     fn contract(
         &self,
         name: &str,
         path: &str,
         live_spec: Option<String>,
         mode: Option<&str>,
+        service: Option<String>,
     ) -> PyResult<()> {
         let mut c = Contract::pinned(name, path).map_err(|e| rt_err(&e))?;
+        if let Some(s) = service {
+            c = c.service(s);
+        }
+
         if let Some(u) = live_spec {
             c = c.live_spec(u);
         }

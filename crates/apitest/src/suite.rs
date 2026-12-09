@@ -300,6 +300,10 @@ impl Suite {
 
     /// Like [`Suite::fixture`] with an explicit teardown. The teardown runs when the
     /// fixture's scope ends (LIFO with other cleanups) and only if `setup` succeeded.
+    ///
+    /// A setup that creates something in several steps should register the
+    /// cleanup of each step with [`Ctx::defer`] as soon as the step is done:
+    /// those cleanups run when the scope ends even if a later step fails.
     #[must_use]
     pub fn fixture_with_teardown<T, F, Fut, G, GFut>(
         mut self,
