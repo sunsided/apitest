@@ -438,15 +438,21 @@ impl PySuite {
 
     /// Pins the spec at `path` as contract `name`; `live_spec` is compared
     /// against it before the run, under `mode` (`tolerant` or `strict`).
-    #[pyo3(signature = (name, path, live_spec=None, mode=None))]
+    /// `service` names the service the operations are sent to.
+    #[pyo3(signature = (name, path, live_spec=None, mode=None, service=None))]
     fn contract(
         &self,
         name: &str,
         path: &str,
         live_spec: Option<String>,
         mode: Option<&str>,
+        service: Option<String>,
     ) -> PyResult<()> {
         let mut c = Contract::pinned(name, path).map_err(|e| rt_err(&e))?;
+        if let Some(s) = service {
+            c = c.service(s);
+        }
+
         if let Some(u) = live_spec {
             c = c.live_spec(u);
         }

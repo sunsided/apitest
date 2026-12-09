@@ -521,7 +521,7 @@ fn convert(d: RSuite, rt: &Arc<Runtime>, base: &Path) -> Result<Suite> {
 }
 
 /// Pins a contract from `path` (relative to `base`) with the optional
-/// `live_spec` URL and compatibility `mode` from `opts`.
+/// `live_spec` URL, target `service` and compatibility `mode` from `opts`.
 fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<Contract> {
     let mut c = Contract::pinned(name, resolve_relative(base, path))?;
     if let Some(u) = opts
@@ -529,6 +529,13 @@ fn convert_contract(name: &str, path: &str, opts: &Map, base: &Path) -> Result<C
         .and_then(|v| v.clone().into_string().ok())
     {
         c = c.live_spec(u);
+    }
+
+    if let Some(s) = opts
+        .get("service")
+        .and_then(|v| v.clone().into_string().ok())
+    {
+        c = c.service(s);
     }
 
     if let Some(m) = opts.get("mode").and_then(|v| v.clone().into_string().ok()) {

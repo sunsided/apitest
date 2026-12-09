@@ -131,6 +131,8 @@ declare namespace apitest {
   interface ContractOpts {
     /** URL or path (relative to the base URL) of the service's current spec. */
     liveSpec?: string;
+    /** Service the contract's operations are sent to. Default: the service named like the contract if one is configured, else the base URL. */
+    service?: string;
     /** `tolerant` (default): additive changes are fine. `strict`: any change to the used surface is breaking. */
     mode?: "tolerant" | "strict";
   }
