@@ -20,7 +20,7 @@ cargo install apitest-cli
 
 | Command | Does |
 |---|---|
-| `apitest run [suites…]` | Runs suites functionally; without arguments, the suites listed in `./apitest.nova` |
+| `apitest run [suites…]` | Runs suites functionally; without arguments, the suites of the project (see below) |
 | `apitest load <file> -t <test>` | Runs one test as a load scenario with VUs, stages and thresholds |
 | `apitest setup` | Runs the `setup:` steps of `./apitest.nova` and leaves them in place for later runs |
 | `apitest teardown` | Runs the `teardown:` steps: after `apitest setup`, `run --keep` or an aborted run |
@@ -30,7 +30,12 @@ cargo install apitest-cli
 | `apitest contract diff <old> <new>` | Compares two OpenAPI documents; exits 1 on breaking changes |
 | `apitest call <service> <method> <path>` | Sends one request, no suite or spec needed |
 
+**Which suites run.** Arguments may be suite files, directories of suite files (the files directly in them; subdirectories such as `lib/` with Rhai modules are not entered), or a project: its directory or its `apitest.nova`, whose `suites` then run. Without arguments, apitest uses the `apitest.nova` in the current directory or the nearest parent; if there is none, the one project in a subdirectory (up to four levels down, skipping hidden directories, `target` and `node_modules`), and it says which. With several projects below, it lists them and asks for one.
+
 ```bash
+apitest run                                                # the project here, above or (the only one) below
+apitest run tests/apitest                                  # a project directory, or tests/apitest/apitest.nova
+apitest run tests/apitest/suites                           # every suite file in a directory
 apitest run --update-lock                                  # suites from ./apitest.nova
 apitest load suites/billing.js -t "create and fetch invoice" \
   --stages "10s:20,30s:20,10s:0" --threshold "http.p95 < 50ms"
