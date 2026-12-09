@@ -43,7 +43,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sfv::{BareItem, Dictionary, FieldType as _, InnerList, Item, ListEntry, Parser};
 
 use crate::http::Response;
@@ -54,8 +54,8 @@ const CLOCK_SKEW_SECS: i64 = 60;
 
 /// The signature algorithm of a key, by its RFC 9421 name (`ml-dsa-*` are
 /// this crate's names for FIPS 204, which the registry does not list yet).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum KeyAlgorithm {
     /// `ed25519`: `EdDSA` over Curve25519.
     Ed25519,
@@ -135,6 +135,13 @@ impl FromStr for KeyAlgorithm {
     }
 }
 
+impl From<KeyAlgorithm> for String {
+    /// The algorithm's name ([`KeyAlgorithm::name`]).
+    fn from(alg: KeyAlgorithm) -> Self {
+        alg.name().to_string()
+    }
+}
+
 impl TryFrom<String> for KeyAlgorithm {
     type Error = anyhow::Error;
 
@@ -145,7 +152,7 @@ impl TryFrom<String> for KeyAlgorithm {
 }
 
 /// A key a service signs responses with.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SigningKey {
     /// The algorithm the key is used with. A signature whose `alg` parameter
@@ -181,14 +188,14 @@ impl Response {
     /// signature base, have a `created` time not in the future and, if it
     /// has one, an `expires` time not passed.
     ///
-    /// The signature base covers `@status`, `@method`, `@scheme`,
-    /// `@authority`, `@path` and header fields. Header fields come from the
-    /// response, or with `;req` from the request that produced it. Request
-    /// components (`@method`, `@scheme`, `@authority`, `@path`) are resolved
-    /// against that request with or without `;req`, since some services leave
-    /// the parameter out. `@query`, `@query-param`, `@target-uri` and
-    /// `@request-target` are refused: the request's query string is not
-    /// recorded.
+    /// The signature base covers `@status`, the request components
+    /// `@method`, `@scheme`, `@authority`, `@path`, `@query`,
+    /// `@query-param;name=..`, `@target-uri` and `@request-target`, and header
+    /// fields. Header fields come from the response, or with `;req` from the
+    /// request that produced it. Request components are resolved against that
+    /// request with or without `;req`, since some services leave the
+    /// parameter out. The query is the one recorded as sent
+    /// ([`crate::http::SentRequest::query`]).
     ///
     /// The `nonce` parameter is not checked: replay protection needs the
     /// nonces seen per `keyid` kept across responses, which this check does
@@ -221,6 +228,18 @@ impl Response {
         }
 
         Ok(())
+    }
+
+    /// [`Response::verify_signature`] with the run's configured keys
+    /// (`signing_keys:` in `apitest.nova`, see [`crate::Ctx::signing_keys`]),
+    /// for use inside a fixture, hook, test or cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Fails outside a run, when no keys are configured or a key's variable
+    /// is not set, and like [`Response::verify_signature`].
+    pub fn verify_signature_with_run_keys(&self) -> Result<()> {
+        self.verify_signature(&crate::context::current()?.signing_keys()?)
     }
 
     /// The signatures `Signature-Input` lists, each with its `Signature`.
@@ -314,16 +333,23 @@ impl Response {
             bail!("component {id} is not a string");
         };
         let name = name.as_str();
-        let req = match component.params.iter().next() {
-            None => false,
-            Some((key, BareItem::Boolean(true)))
-                if key.as_str() == "req" && component.params.len() == 1 =>
-            {
-                true
+        let (mut req, mut param_name) = (false, None);
+        for (key, value) in &component.params {
+            match (key.as_str(), value) {
+                ("req", BareItem::Boolean(true)) => req = true,
+                ("name", BareItem::String(n)) if name == "@query-param" => {
+                    param_name = Some(n.as_str());
+                }
+                _ => bail!(
+                    "component {id}: only the req parameter (and name on @query-param) is supported"
+                ),
             }
-            Some(_) => bail!("component {id}: only the req parameter is supported"),
-        };
+        }
 
+        if name == "@query-param" {
+            let param = param_name.ok_or_else(|| anyhow!("{id} needs a name parameter"))?;
+            return query_param(self.request_query().as_deref(), param);
+        }
         if name.starts_with('@') {
             return self.derived_value(name, req);
         }
@@ -365,12 +391,74 @@ impl Response {
                 url.path()
             }
             .to_string()),
-            "@query" | "@query-param" | "@target-uri" | "@request-target" => {
-                bail!("{name} is not supported: the request's query string is not recorded")
+            "@query" => Ok(format!("?{}", self.request_query().unwrap_or_default())),
+            "@request-target" => Ok(match self.request_query() {
+                Some(query) => format!("{}?{query}", url.path()),
+                None => url.path().to_string(),
+            }),
+            "@target-uri" => {
+                let mut target = url.clone();
+                let _ = target.set_username("");
+                let _ = target.set_password(None);
+                target.set_query(self.request_query().as_deref());
+                target.set_fragment(None);
+                Ok(target.to_string())
             }
             _ => bail!("unknown derived component {name}"),
         }
     }
+
+    /// The query string the request was sent with: [`SentRequest::query`], or
+    /// the one in its URL for requests recorded without it.
+    ///
+    /// Requests apitest sends always record their query, so the fallback only
+    /// serves a [`SentRequest`] built by hand with the query in `url`; there
+    /// it is a best-effort reconstruction, right when `url` holds the query as
+    /// sent. The path of `@path`, `@request-target` and `@target-uri` comes
+    /// from `url`, parsed by the same URL parser `reqwest` sent it with.
+    ///
+    /// [`SentRequest`]: crate::http::SentRequest
+    /// [`SentRequest::query`]: crate::http::SentRequest::query
+    fn request_query(&self) -> Option<String> {
+        self.request.query.clone().or_else(|| {
+            reqwest::Url::parse(&self.request.url)
+                .ok()
+                .and_then(|u| u.query().map(str::to_string))
+        })
+    }
+}
+
+/// The `@query-param` value of the parameter whose encoded name is `name`
+/// (RFC 9421 section 2.2.8): parsed as form data, then percent-encoded.
+fn query_param(query: Option<&str>, name: &str) -> Result<String> {
+    let mut parsed = reqwest::Url::parse("http://query.invalid/")?;
+    parsed.set_query(query);
+    let mut values = parsed
+        .query_pairs()
+        .filter(|(n, _)| form_encode(n) == name)
+        .map(|(_, v)| form_encode(&v));
+    let value = values
+        .next()
+        .ok_or_else(|| anyhow!("query parameter {name} is not in the request"))?;
+    ensure!(
+        values.next().is_none(),
+        "query parameter {name} occurs more than once, so it cannot be covered on its own"
+    );
+
+    Ok(value)
+}
+
+/// `s` percent-encoded as RFC 9421 `@query-param` wants it: every byte but
+/// ASCII letters, digits and `*-._` as `%XX`, spaces too.
+fn form_encode(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
 }
 
 /// Parses a structured-field dictionary header.
@@ -538,6 +626,7 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
                 method: "POST".into(),
                 url: "http://example.com/foo".into(),
                 headers: BTreeMap::from([("Host".into(), "example.com".into())]),
+                query: Some("param=Value&Pet=dog".into()),
             },
             trace: None,
         }
@@ -569,7 +658,8 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
 
     /// A response carrying the test-request's header fields and one of the
     /// RFC's request signatures, which then cover `@method`, `@path` and
-    /// `@authority` without `;req`: the form some services send.
+    /// `@authority` without `;req`: the form some services send. It carries the
+    /// test-request's `Content-Digest` too, for B.2.2 and B.2.3.
     fn signed_like_the_request(input: &str, signature: &str) -> Response {
         response(
             200,
@@ -577,6 +667,10 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
                 ("date", "Tue, 20 Apr 2021 02:07:55 GMT"),
                 ("content-type", "application/json"),
                 ("content-length", "18"),
+                (
+                    "content-digest",
+                    "sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:",
+                ),
                 ("signature-input", input),
                 ("signature", signature),
             ],
@@ -609,6 +703,79 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
         )
         .verify_signature(&keys)
         .unwrap();
+        // B.2.2: @query-param, rsa-pss-sha512.
+        signed_like_the_request(
+            r#"sig-b22=("@authority" "content-digest" "@query-param";name="Pet");created=1618884473;keyid="test-key-rsa-pss";tag="header-example""#,
+            "sig-b22=:LjbtqUbfmvjj5C5kr1Ugj4PmLYvx9wVjZvD9GsTT4F7GrcQEdJzgI9qHxICagShLRiLMlAJjtq6N4CDfKtjvuJyE5qH7KT8UCMkSowOB4+ECxCmT8rtAmj/0PIXxi0A0nxKyB09RNrCQibbUjsLS/2YyFYXEu4TRJQzRw1rLEuEfY17SARYhpTlaqwZVtR8NV7+4UKkjqpcAoFqWFQh62s7Cl+H2fjBSpqfZUJcsIk4N6wiKYd4je2U/lankenQ99PZfB4jY3I5rSV2DSBVkSFsURIjYErOs0tFTQosMTAoxk//0RoKUqiYY8Bh0aaUEb0rQl3/XaVe4bXTugEjHSw==:",
+        )
+        .verify_signature(&keys)
+        .unwrap();
+        // B.2.3: @query and full coverage, rsa-pss-sha512.
+        signed_like_the_request(
+            r#"sig-b23=("date" "@method" "@path" "@query" "@authority" "content-type" "content-digest" "content-length");created=1618884473;keyid="test-key-rsa-pss""#,
+            "sig-b23=:bbN8oArOxYoyylQQUU6QYwrTuaxLwjAC9fbY2F6SVWvh0yBiMIRGOnMYwZ/5MR6fb0Kh1rIRASVxFkeGt683+qRpRRU5p2voTp768ZrCUb38K0fUxN0O0iC59DzYx8DFll5GmydPxSmme9v6ULbMFkl+V5B1TP/yPViV7KsLNmvKiLJH1pFkh/aYA2HXXZzNBXmIkoQoLd7YfW91kE9o/CCoC1xMy7JA1ipwvKvfrs65ldmlu9bpG6A9BmzhuzF8Eim5f8ui9eH8LZH896+QIF61ka39VBrohr9iyMUJpvRX2Zbhl5ZJzSRxpJyoEZAFL2FUo5fTIztsDZKEgM4cUA==:",
+        )
+        .verify_signature(&keys)
+        .unwrap();
+    }
+
+    #[test]
+    fn query_components_follow_rfc_9421() {
+        let mut r = response(200, &[]);
+        r.request.url = "https://user:pw@www.example.com/parameters".into();
+        r.request.query = Some(
+            "var=this%20is%20a%20big%0Amultiline%20value&bar=with+plus+whitespace&fa%C3%A7ade%22%3A%20=something&qux=&d=1&d=2"
+                .into(),
+        );
+        let value = |r: &Response, id: &str| {
+            let Ok(Some(ListEntry::InnerList(list))) =
+                parse_dictionary("x", &format!("s=({id})")).map(|mut d| d.swap_remove("s"))
+            else {
+                unreachable!()
+            };
+            r.component_value(&list.items[0])
+        };
+        // RFC 9421 section 2.2.8's examples.
+        assert_eq!(
+            value(&r, r#""@query-param";name="var""#).unwrap(),
+            "this%20is%20a%20big%0Amultiline%20value"
+        );
+        assert_eq!(
+            value(&r, r#""@query-param";name="bar""#).unwrap(),
+            "with%20plus%20whitespace"
+        );
+        assert_eq!(
+            value(&r, r#""@query-param";name="fa%C3%A7ade%22%3A%20""#).unwrap(),
+            "something"
+        );
+        assert_eq!(value(&r, r#""@query-param";name="qux""#).unwrap(), "");
+        assert!(
+            format!("{:#}", value(&r, r#""@query-param";name="d""#).unwrap_err())
+                .contains("more than once")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                value(&r, r#""@query-param";name="nope""#).unwrap_err()
+            )
+            .contains("not in the request")
+        );
+        assert!(value(&r, r#""@query-param""#).is_err());
+        assert!(value(&r, r#""@query";name="var""#).is_err());
+
+        r.request.query = Some("param=value".into());
+        assert_eq!(value(&r, r#""@query""#).unwrap(), "?param=value");
+        assert_eq!(
+            value(&r, r#""@request-target""#).unwrap(),
+            "/parameters?param=value"
+        );
+        assert_eq!(
+            value(&r, r#""@target-uri""#).unwrap(),
+            "https://www.example.com/parameters?param=value"
+        );
+        r.request.query = None;
+        assert_eq!(value(&r, r#""@query""#).unwrap(), "?");
+        assert_eq!(value(&r, r#""@request-target""#).unwrap(), "/parameters");
     }
 
     #[test]
@@ -668,9 +835,9 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
             "{e}"
         );
         let e = failure(&with_input(
-            r#"sig-b24=("@query");keyid="test-key-ecc-p256""#,
+            r#"sig-b24=("content-type";sf);keyid="test-key-ecc-p256""#,
         ));
-        assert!(e.contains("@query is not supported"), "{e}");
+        assert!(e.contains("only the req parameter"), "{e}");
         let e = failure(&with_input(
             r#"sig-b24=("@status" "@status");keyid="test-key-ecc-p256""#,
         ));

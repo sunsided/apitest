@@ -27,10 +27,11 @@ pub mod rhai;
 thread_local! {
     /// The stop flag of the script callback running on this thread, if any.
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-    /// The context of the script callback on this thread, so helpers without
-    /// a `cx` can register secrets (`hmac`) and send `print` output to the
-    /// run's event sink.
-    static CX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    /// The context of the script callback running on this thread, for helpers
+    /// without a `cx`: `hmac` registers its key with the run's redactor, and
+    /// `verify_signature` reads the run's signing keys, and `print` output goes
+    /// to the run's event sink.
+    static CALLBACK: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
 
 /// Sets its flag when dropped.
@@ -46,22 +47,28 @@ impl Drop for CancelOnDrop {
 }
 
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
-/// `cx` as the callback's context: its run's redactor is the one [`hmac()`]
-/// registers keys with, and its event sink gets [`print()`] output.
+/// `cx` as the callback's context: [`hmac()`] registers keys with its run's
+/// redactor, [`verify_signature()`] reads its signing keys, and its event sink
+/// gets [`print()`] output.
 pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
-    let previous_cx = CX.with(|c| c.replace(Some(cx)));
+    let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
     let out = f();
     CANCEL.with(|c| *c.borrow_mut() = previous);
-    CX.with(|c| *c.borrow_mut() = previous_cx);
+    CALLBACK.with(|c| *c.borrow_mut() = previous_cx);
     out
+}
+
+/// The context of the script callback running on this thread, if any.
+fn callback_cx() -> Option<Ctx> {
+    CALLBACK.with(|c| c.borrow().clone())
 }
 
 /// Script `print`, `debug` and `console.log` output, `line` tagged with
 /// the engine: a `Log` event when the callback's run has an event sink,
 /// otherwise a masked line on stderr.
 pub(crate) fn print(line: &str) {
-    let sent = CX.with(|c| match c.borrow().as_ref() {
+    let sent = CALLBACK.with(|c| match c.borrow().as_ref() {
         Some(cx) if cx.config().events.is_some() => {
             cx.log_event(line.to_string());
             true
@@ -128,12 +135,10 @@ pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
 /// services that still use them.
 pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let algorithm = algorithm.parse()?;
-    if let Ok(text) = std::str::from_utf8(key) {
-        CX.with(|c| {
-            if let Some(cx) = c.borrow().as_ref() {
-                cx.config().redactor.secret(text);
-            }
-        });
+    if let Ok(text) = std::str::from_utf8(key)
+        && let Some(cx) = callback_cx()
+    {
+        cx.config().redactor.secret(text);
     }
 
     Ok(crate::digest::hmac(algorithm, key, data))
@@ -155,6 +160,56 @@ pub fn verify_digest(headers: &Value, bytes: &[u8]) -> Result<()> {
         })
         .unwrap_or_default();
     crate::digest::verify(&headers, bytes)
+}
+
+/// `r.verify_signature()` of the script frontends:
+/// [`Response::verify_signature`] with the run's configured keys
+/// ([`Ctx::signing_keys`]).
+///
+/// # Errors
+///
+/// Fails outside a fixture, hook, test or cleanup, when no keys are
+/// configured or a key's variable is not set, and like
+/// [`Response::verify_signature`].
+pub fn verify_signature(response: &Response) -> Result<()> {
+    let cx = callback_cx().ok_or_else(|| {
+        anyhow::anyhow!("verify_signature works inside a fixture, hook, test or cleanup only")
+    })?;
+    response.verify_signature(&cx.signing_keys()?)
+}
+
+/// The parts of a response value ([`Response::to_value`]) a signature can
+/// cover, as a [`Response`]: status, headers and the request.
+///
+/// # Errors
+///
+/// Fails when the value has no readable status or request.
+pub(crate) fn signed_parts(value: &Value) -> Result<Response> {
+    let status = value["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .ok_or_else(|| anyhow::anyhow!("verify_signature: the response has no status"))?;
+    let headers = value["headers"]
+        .as_object()
+        .map(|h| {
+            h.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let request = serde_json::from_value(value["request"].clone())
+        .map_err(|e| anyhow::anyhow!("verify_signature: the response's request: {e}"))?;
+    Ok(Response {
+        status,
+        headers,
+        body: Value::Null,
+        text: String::new(),
+        bytes: bytes::Bytes::new(),
+        elapsed_ms: 0.0,
+        operation: None,
+        request,
+        trace: None,
+    })
 }
 
 /// How long [`sleep`] blocks at a time before it looks at the stop flag again.
@@ -368,6 +423,11 @@ impl SyncCtx {
 /// A blocking thread cannot be aborted. When the runner gives up on the
 /// callback (timeout), requests it makes from then on fail (and a Rhai script
 /// is terminated), so it ends instead of going on behind the cleanups.
+///
+/// The blocking thread also carries the callback's [`Ctx`] (see
+/// [`with_cancel`]), so helpers that take no `cx` reach the run: [`hmac()`]
+/// registers its key with the run's redactor, and [`verify_signature()`] reads
+/// the run's signing keys.
 pub fn blocking_fn<T, F>(f: F) -> CtxFn<T>
 where
     T: Send + 'static,
@@ -442,8 +502,22 @@ pub fn load_suites(path: &Path, opts: &LoadOptions) -> Result<Vec<Suite>> {
     }
 }
 
+/// Whether [`load_suites`] has a frontend in this build for `path`'s
+/// extension (`.rhai`, `.js`/`.mjs`, `.feature`).
+#[must_use]
+pub fn is_suite_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    (cfg!(feature = "rhai") && ext == "rhai")
+        || (cfg!(feature = "js") && matches!(ext, "js" | "mjs"))
+        || (cfg!(feature = "cucumber") && ext == "feature")
+}
+
 /// Human-readable list of the script extensions compiled into this build.
-fn enabled_frontends() -> String {
+#[must_use]
+pub fn enabled_frontends() -> String {
     let on: Vec<&str> = [
         (cfg!(feature = "rhai"), ".rhai"),
         (cfg!(feature = "js"), ".js"),

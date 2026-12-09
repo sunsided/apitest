@@ -106,8 +106,9 @@ impl RunConfig {
             .cloned())
     }
 
-    /// Checks that every `${NAME}` in the configured actors resolves, and
-    /// registers their secret values with the [`RunConfig::redactor`].
+    /// Checks that every `${NAME}` in the configured actors and signing keys
+    /// resolves, and registers their secret values (`hmac-sha256` keys among
+    /// them) with the [`RunConfig::redactor`].
     ///
     /// All problems are reported at once: missing variables with every field
     /// that uses them, malformed templates, and variables that are set but empty
@@ -125,6 +126,12 @@ impl RunConfig {
                 let place = format!("actors.{name}.{}", field.path);
                 self.check_field(&place, &field, &mut problems);
             }
+        }
+
+        for (keyid, key) in &self.signing_keys {
+            let secret = key.alg == crate::signature::KeyAlgorithm::HmacSha256;
+            let field = TemplateField::new("key", &key.key, secret);
+            self.check_field(&format!("signing_keys.{keyid}.key"), &field, &mut problems);
         }
 
         problems.into_result()
@@ -301,6 +308,29 @@ mod tests {
             .var("K", "abcdef123");
         c.check_variables().unwrap();
         assert_eq!(c.redactor.redact("abcdef123 key=abcdef123"), "*** ***");
+    }
+
+    #[test]
+    fn signing_keys_are_checked_and_hmac_secrets_registered() {
+        let key = |alg, key: &str| crate::signature::SigningKey {
+            alg,
+            key: key.into(),
+        };
+        let mut c = RunConfig::default().var("SECRET", "c2lnbmluZy1zZWNyZXQ=");
+        c.signing_keys.insert(
+            "h".into(),
+            key(crate::signature::KeyAlgorithm::HmacSha256, "${SECRET}"),
+        );
+        c.signing_keys.insert(
+            "e".into(),
+            key(crate::signature::KeyAlgorithm::Ed25519, "${PUBLIC_KEY}"),
+        );
+        let e = c.check_variables().unwrap_err().to_string();
+        assert!(
+            e.contains("PUBLIC_KEY") && e.contains("signing_keys.e.key"),
+            "{e}"
+        );
+        assert_eq!(c.redactor.redact("c2lnbmluZy1zZWNyZXQ="), "***");
     }
 
     #[test]

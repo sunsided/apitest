@@ -11,6 +11,7 @@ mod check;
 mod drift;
 mod events;
 mod lifecycle;
+mod targets;
 mod vars;
 
 use std::path::{Path, PathBuf};
@@ -197,7 +198,7 @@ enum Cmd {
     ///
     /// Exits 0 when nothing was found, 1 for problems, 2 for config errors.
     Check {
-        /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
+        /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
         files: Vec<PathBuf>,
         /// Shared options (boxed: they dwarf the other commands).
         #[command(flatten)]
@@ -214,7 +215,7 @@ enum Cmd {
 /// Arguments of `apitest run`.
 #[derive(Args)]
 struct RunArgs {
-    /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
+    /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
     files: Vec<PathBuf>,
     /// Shared options.
     #[command(flatten)]
@@ -303,7 +304,7 @@ enum ContractCmd {
     /// Diff the suites' contracts against their pins (no tests run): the live
     /// specs, or the drift targets chosen with --against.
     Check {
-        /// Suite files (.rhai, .js, .feature). Default: `suites` from the config.
+        /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
         files: Vec<PathBuf>,
         /// Shared options (boxed: they dwarf `Diff`).
         #[command(flatten)]
@@ -388,6 +389,29 @@ fn project(common: &Common) -> Result<Option<ProjectConfig>> {
         Some(p) => ProjectConfig::load(p).map(Some),
         None => ProjectConfig::discover(&std::env::current_dir()?),
     }
+}
+
+/// [`project`], and when there is none and no suite file is given either, the
+/// one project below the current directory, announced on stderr.
+///
+/// # Errors
+///
+/// As [`project`]; also fails when nothing is given and below the current
+/// directory there is no project or more than one.
+fn project_or_below(common: &mut Common, files: &[PathBuf]) -> Result<Option<ProjectConfig>> {
+    if let Some(p) = project(common)? {
+        return Ok(Some(p));
+    }
+
+    if !files.is_empty() {
+        return Ok(None);
+    }
+
+    let cwd = std::env::current_dir()?;
+    let found = targets::single_below(&cwd)?;
+    eprintln!("using {}", targets::relative(&found, &cwd).display());
+    common.config = Some(found);
+    project(common)
 }
 
 /// The lockfile to use: `--lockfile`, else the project's configured
@@ -518,19 +542,27 @@ fn write(path: &Path, content: &str) -> Result<()> {
 /// is masked with `redactor`.
 async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
     match cli.cmd {
-        Cmd::Run(args) => run_tests(args, redactor, cli.color).await,
+        Cmd::Run(mut args) => {
+            args.files = targets::sort(&mut args.common.config, args.files)?;
+            run_tests(args, redactor, cli.color).await
+        }
         Cmd::Load(args) => run_load_test(args, redactor, cli.color).await,
         Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
         Cmd::Teardown { common } => run_teardown(&common, redactor, cli.color).await,
         Cmd::Call(args) => call::call(args, redactor).await,
-        Cmd::Check { files, common } => {
-            let project = project(&common)?;
+        Cmd::Check { files, mut common } => {
+            let files = targets::sort(&mut common.config, files)?;
+            let project = project_or_below(&mut common, &files)?;
             let files = suite_files(&files, project.as_ref())?;
             check::check(&files, lockfile(&common, project.as_ref()).as_deref())
         }
         Cmd::Contract {
-            cmd: ContractCmd::Check { files, common },
-        } => contract_check(&files, &common, redactor).await,
+            cmd: ContractCmd::Check { files, mut common },
+        } => {
+            let files = targets::sort(&mut common.config, files)?;
+            let project = project_or_below(&mut common, &files)?;
+            contract_check(&files, &common, project, redactor).await
+        }
         Cmd::Contract {
             cmd:
                 ContractCmd::Pin {
@@ -557,11 +589,11 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
 /// `apitest run`: runs every suite, prints the reports and writes the
 /// requested `JUnit`/JSON files. Every variable the configured actors use must
 /// resolve before any suite starts.
-async fn run_tests(args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     // Before the config: it holds the sink, which must go first for the
     // writer to see the end of the queue.
     let (writer, sink) = events::Writer::start(args.events.as_ref())?;
-    let project = project(&args.common)?;
+    let project = project_or_below(&mut args.common, &args.files)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.events = sink;
     cfg.check_variables()?;
@@ -868,8 +900,12 @@ fn pick_suite(mut suites: Vec<Suite>, name: Option<&str>) -> Result<Suite> {
 
 /// `apitest contract check`: diffs each suite's live specs against their pins.
 /// Target URLs, versions and findings are masked like reports.
-async fn contract_check(files: &[PathBuf], common: &Common, redactor: &Redactor) -> Result<bool> {
-    let project = project(common)?;
+async fn contract_check(
+    files: &[PathBuf],
+    common: &Common,
+    project: Option<ProjectConfig>,
+    redactor: &Redactor,
+) -> Result<bool> {
     let cfg = run_config(common, project.as_ref(), redactor)?;
     let suites = load_all(files, project.as_ref(), &LoadOptions::default())?;
     drift::check_targets(&cfg, &suites, extra_project(files, project.as_ref()))?;
