@@ -980,3 +980,83 @@ async fn redirects_to_another_host_carry_no_credentials() {
         .await
         .assert_passed();
 }
+
+/// A fresh directory under the system temp dir for Rhai suite files, unique to `name`.
+fn rhai_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("apitest-rhai-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    dir
+}
+
+/// Rhai imports resolve against the suite file's directory, whatever the
+/// working directory, and a top-level import is usable inside test closures
+/// and inside imported modules.
+#[tokio::test(flavor = "multi_thread")]
+async fn rhai_imports_resolve_next_to_the_suite_and_reach_closures() {
+    let dir = rhai_dir("imports");
+    std::fs::write(dir.join("lib/base.rhai"), "fn one() { 1 }").unwrap();
+    std::fs::write(
+        dir.join("lib/util.rhai"),
+        r#"import "lib/base" as base; fn two() { base::one() + 1 }"#,
+    )
+    .unwrap();
+    let file = dir.join("t.rhai");
+    std::fs::write(
+        &file,
+        r#"import "lib/util" as u;
+let s = suite("imports");
+let top = u::two();
+s.test("module in a closure", |cx| {
+    assert_eq(u::two(), 2, "top-level import");
+    assert_eq(top, 2, "captured");
+    import "lib/base" as b;
+    assert_eq(b::one(), 1, "import inside the closure");
+});
+s
+"#,
+    )
+    .unwrap();
+
+    let suites = apitest::script::rhai::load(&file).unwrap();
+    let c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+    run_suite(&suites[0], &c).await.assert_passed();
+}
+
+/// Rhai load errors name the file and position, and code after the final
+/// suite expression gets a hint.
+#[test]
+fn rhai_load_errors_name_the_file() {
+    let dir = rhai_dir("errors");
+    let load = |name: &str, src: &str| {
+        let file = dir.join(name);
+        std::fs::write(&file, src).unwrap();
+        let e = apitest::script::rhai::load(&file)
+            .err()
+            .expect("load error");
+        (format!("{e:#}"), file.display().to_string())
+    };
+
+    let (e, file) = load("reserved.rhai", "let s = suite(\"x\");\nlet case = 1;\ns\n");
+    assert!(e.starts_with(&format!("{file}:2:5: ")), "{e}");
+    assert!(e.contains("reserved") && !e.contains("hint"), "{e}");
+
+    let (e, file) = load(
+        "trailing.rhai",
+        "let s = suite(\"x\");\ns\n\ns.test(\"late\", |cx| {});\n",
+    );
+    assert!(e.starts_with(&format!("{file}:4:1: ")), "{e}");
+    assert!(
+        e.contains("hint: did you add code after the suite's final expression?"),
+        "{e}"
+    );
+
+    let (e, file) = load("runtime.rhai", "let s = suite(\"x\");\nnope();\ns\n");
+    assert!(e.starts_with(&format!("{file}:2:1: ")), "{e}");
+
+    let (e, file) = load("missing.rhai", "import \"lib/nope\" as n;\nsuite(\"x\")\n");
+    assert!(
+        e.starts_with(&format!("{file}:1:")) && e.contains("lib/nope"),
+        "{e}"
+    );
+}

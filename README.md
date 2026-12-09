@@ -502,6 +502,12 @@ async fn create_invoice(user: Actor) -> Result<()> {
 
 `cx.op` instead of `cx.call`, because `call` is reserved in Rhai.
 
+Three things to know about Rhai suite files:
+
+- **Reserved words.** Rhai reserves more words than it uses, among them `call`, `case`, `match`, `new`, `default`, `public`, `static`, `go` and `spawn`. A variable named like one fails to compile (`'case' is a reserved keyword`).
+- **The file ends with its suite.** A suite file evaluates to its suite (the final `s`) or to an array of suites. Tests added after that line produce a load error, which names the file and position: `suites/patient.rhai:92:1: Expecting ';' to terminate this statement`, with a hint about the final expression.
+- **Imports.** `import "lib/signup" as signup;` looks for `lib/signup.rhai` next to the suite file, whatever directory apitest runs from; imports inside a module are relative to the suite file's directory too. A module imported at the top of the file can be used inside the suite's tests, fixtures and hooks. For that, write the import on its own unindented line with an alias, as above.
+
 ```rhai
 let s = suite("billing");
 s.contract("billing", "../specs/billing-1.0.yaml",
