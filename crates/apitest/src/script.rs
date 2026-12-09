@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -64,6 +65,31 @@ fn ensure_running() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// How long [`sleep`] blocks at a time before it looks at the stop flag again.
+const SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+/// Blocks this thread for `duration` in slices of about 50 ms, the `sleep` and
+/// `eventually` waits of the script frontends. A callback the runner gave up
+/// on stops waiting within one slice, so its thread is free for the next test
+/// and the cleanups pinned to it.
+///
+/// # Errors
+///
+/// Fails with `stopped: this callback timed out` as soon as the script
+/// callback running on this thread is cancelled.
+pub fn sleep(duration: Duration) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        ensure_running()?;
+        let left = duration.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(());
+        }
+
+        std::thread::sleep(left.min(SLEEP_SLICE));
+    }
 }
 
 /// Blocking facade over [`Ctx`] for script engines.

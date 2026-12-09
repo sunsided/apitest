@@ -1012,6 +1012,67 @@ async fn a_script_that_times_out_is_stopped() {
     }
 }
 
+/// `sleep` and `eventually` stop when their test times out: the test ends
+/// near its timeout, and the cleanup it deferred runs on the freed worker
+/// instead of timing out behind the sleep.
+#[tokio::test(flavor = "multi_thread")]
+async fn sleep_and_eventually_stop_when_the_test_times_out() {
+    let js = r#"
+        const s = suite("js");
+        s.test("sleeps", { timeout_ms: 300 }, (cx) => {
+          cx.defer(() => { throw new Error("cleanup ran"); });
+          sleep(60000);
+        });
+        s.test("retries", { timeout_ms: 300 }, (cx) => {
+          cx.defer(() => { throw new Error("cleanup ran"); });
+          eventually(() => { throw new Error("never"); }, { timeoutMs: 60000, intervalMs: 1000 });
+        });
+    "#;
+    let rhai = r#"
+        let s = suite("rhai");
+        s.test("sleeps", #{ timeout_ms: 300 }, |cx| {
+          cx.defer(|cx| { throw "cleanup ran"; });
+          sleep(60000);
+        });
+        s.test("retries", #{ timeout_ms: 300 }, |cx| {
+          cx.defer(|cx| { throw "cleanup ran"; });
+          eventually(#{ timeout_ms: 60000, interval_ms: 1000 }, || { throw "never"; });
+        });
+        s
+    "#;
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(js, here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(rhai, here).unwrap());
+
+    let c = RunConfig::default().quiet(true);
+    for s in &suites {
+        let started = Instant::now();
+        let report = run_suite(s, &c).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{}: {:?}",
+            s.name,
+            started.elapsed()
+        );
+        for t in &report.tests {
+            assert!(
+                matches!(&t.outcome, Outcome::Failed { message, .. } if message.contains("timed out")),
+                "{}/{}: {:?}",
+                s.name,
+                t.name,
+                t.outcome
+            );
+            assert!(
+                matches!(t.teardown_errors.as_slice(), [e] if e.contains("cleanup ran")),
+                "{}/{}: {:?}",
+                s.name,
+                t.name,
+                t.teardown_errors
+            );
+        }
+    }
+}
+
 /// A redirect to another host is not followed, so an API key stays with the
 /// service it was meant for. `visit` follows it, without the scope's credentials.
 #[tokio::test(flavor = "multi_thread")]
