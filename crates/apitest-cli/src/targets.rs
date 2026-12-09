@@ -21,12 +21,15 @@ const SKIPPED: [&str; 2] = ["target", "node_modules"];
 /// config (it must not contradict `--config`) and adds no files: the
 /// project's `suites` run. Any other directory stands for the suite files
 /// directly in it, in name order; its subdirectories (`lib/` with Rhai
-/// modules, for example) are not entered. Files are kept as they are.
+/// modules, for example) are not entered. A directory without suite files
+/// stands for the one `apitest.nova` below it (`tests/` for
+/// `tests/apitest/apitest.nova`), announced on stderr. Files are kept as they
+/// are.
 ///
 /// # Errors
 ///
-/// Fails when two different configs are named, or a directory cannot be read
-/// or holds no suite file.
+/// Fails when two different configs are named, or a directory cannot be read,
+/// holds no suite file and has no single `apitest.nova` below it.
 pub fn sort(config: &mut Option<PathBuf>, args: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
     for arg in args {
@@ -34,6 +37,14 @@ pub fn sort(config: &mut Option<PathBuf>, args: Vec<PathBuf>) -> Result<Vec<Path
             Some(arg.join(CONFIG)).filter(|c| c.is_file())
         } else {
             Some(arg.clone()).filter(|a| a.file_name().is_some_and(|n| n == CONFIG))
+        };
+        let (named, suites) = match named {
+            Some(n) => (Some(n), vec![]),
+            None if arg.is_dir() => match suites_in(&arg)? {
+                found if found.is_empty() => (Some(config_below(&arg)?), vec![]),
+                found => (None, found),
+            },
+            None => (None, vec![]),
         };
 
         if let Some(named) = named {
@@ -46,7 +57,7 @@ pub fn sort(config: &mut Option<PathBuf>, args: Vec<PathBuf>) -> Result<Vec<Path
                 _ => *config = Some(named),
             }
         } else if arg.is_dir() {
-            files.extend(suites_in(&arg)?);
+            files.extend(suites);
         } else {
             files.push(arg);
         }
@@ -64,15 +75,31 @@ fn suites_in(dir: &Path) -> Result<Vec<PathBuf>> {
         .filter(|p| p.is_file() && apitest::script::is_suite_file(p))
         .collect();
     found.sort();
-    if found.is_empty() {
-        bail!(
-            "no suite files ({}) in {}",
+    Ok(found)
+}
+
+/// The one `apitest.nova` below `dir`, which has no suite files of its own,
+/// announced on stderr.
+fn config_below(dir: &Path) -> Result<PathBuf> {
+    match below(dir).as_slice() {
+        [one] => {
+            eprintln!("using {}", one.display());
+            Ok(one.clone())
+        }
+        [] => bail!(
+            "no suite files ({}) in {}, and no {CONFIG} below it",
             apitest::script::enabled_frontends(),
             dir.display()
-        );
+        ),
+        many => bail!(
+            "no suite files in {}, and several {CONFIG} below it:\n{}\nhelp: name one of their directories",
+            dir.display(),
+            many.iter()
+                .map(|p| format!("  {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
     }
-
-    Ok(found)
 }
 
 /// Whether `a` and `b` name the same file (compared canonically when both exist).
@@ -175,16 +202,13 @@ mod tests {
         touch(&project.join("suites/lib/helpers.rhai"));
         touch(&project.join("suites/README.md"));
 
+        let none: Vec<PathBuf> = vec![];
         let mut config = None;
-        assert!(sort(&mut config, vec![project.clone()]).unwrap().is_empty());
+        assert_eq!(sort(&mut config, vec![project.clone()]).unwrap(), none);
         assert_eq!(config, Some(project.join(CONFIG)));
 
         let mut config = None;
-        assert!(
-            sort(&mut config, vec![project.join(CONFIG)])
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(sort(&mut config, vec![project.join(CONFIG)]).unwrap(), none);
         assert_eq!(config, Some(project.join(CONFIG)));
 
         let mut config = None;
@@ -198,11 +222,17 @@ mod tests {
         let mut config = Some(root.join("other.nova"));
         assert!(sort(&mut config, vec![project.clone()]).is_err());
 
+        // A parent directory without suites stands for the project below it.
+        let mut config = None;
+        assert_eq!(sort(&mut config, vec![root.join("tests")]).unwrap(), none);
+        assert_eq!(config, Some(project.join(CONFIG)));
+
         touch(&root.join("docs/README.md"));
         let e = sort(&mut None, vec![root.join("docs")])
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("no suite files"), "{e}");
+        assert!(e.contains("no apitest.nova below"), "{e}");
 
         std::fs::remove_dir_all(root).ok();
     }

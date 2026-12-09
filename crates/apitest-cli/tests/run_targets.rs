@@ -80,10 +80,15 @@ fn a_project_in_a_subdirectory_is_found_and_can_be_named() {
     let found = apitest_run(&r.0, &[]);
     assert_ran_both(&found, "found below");
     let err = String::from_utf8_lossy(&found.stderr);
-    assert!(err.contains("using tests/apitest/apitest.nova"), "{err}");
+    let config = Path::new("tests").join("apitest").join("apitest.nova");
+    assert!(
+        err.contains(&format!("using {}", config.display())),
+        "{err}"
+    );
 
     assert_ran_both(&apitest_run(&r.0, &["tests/apitest"]), "project directory");
     assert_ran_both(&apitest_run(&r.0, &["tests/apitest/"]), "with a slash");
+    assert_ran_both(&apitest_run(&r.0, &["tests"]), "a parent directory");
     assert_ran_both(
         &apitest_run(&r.0, &["tests/apitest/apitest.nova"]),
         "config file",
@@ -104,8 +109,12 @@ fn several_projects_below_are_listed() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "{err}");
     assert!(err.contains("several projects"), "{err}");
+    let (a, b) = (
+        Path::new("tests").join("apitest").join("apitest.nova"),
+        Path::new("web").join("e2e").join("apitest.nova"),
+    );
     assert!(
-        err.contains("tests/apitest/apitest.nova") && err.contains("web/e2e/apitest.nova"),
+        err.contains(&a.display().to_string()) && err.contains(&b.display().to_string()),
         "{err}"
     );
 }

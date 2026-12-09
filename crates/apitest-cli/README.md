@@ -30,7 +30,7 @@ cargo install apitest-cli
 | `apitest contract diff <old> <new>` | Compares two OpenAPI documents; exits 1 on breaking changes |
 | `apitest call <service> <method> <path>` | Sends one request, no suite or spec needed |
 
-**Which suites run.** Arguments may be suite files, directories of suite files (the files directly in them; subdirectories such as `lib/` with Rhai modules are not entered), or a project: its directory or its `apitest.nova`, whose `suites` then run. Without arguments, apitest uses the `apitest.nova` in the current directory or the nearest parent; if there is none, the one project in a subdirectory (up to four levels down, skipping hidden directories, `target` and `node_modules`), and it says which. With several projects below, it lists them and asks for one.
+**Which suites run.** Arguments may be suite files, directories of suite files (the files directly in them; subdirectories such as `lib/` with Rhai modules are not entered), or a project: its directory or its `apitest.nova`, whose `suites` then run. Without arguments, apitest uses the `apitest.nova` in the current directory or the nearest parent; if there is none, the one `apitest.nova` in a subdirectory (up to four levels down, skipping hidden directories, `target` and `node_modules`), and it says which. With several below, it lists them and asks for one. Any `apitest.nova` counts, so keep templates or fixtures under another name. A directory argument without suite files of its own stands for the one `apitest.nova` below it, so `apitest run tests` works too.
 
 ```bash
 apitest run                                                # the project here, above or (the only one) below

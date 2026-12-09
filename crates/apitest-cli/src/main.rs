@@ -196,7 +196,7 @@ enum Cmd {
     ///
     /// Exits 0 when nothing was found, 1 for problems, 2 for config errors.
     Check {
-        /// Suite files (.rhai, .js, .feature), directories of them, or a project directory or its apitest.nova. Default: `suites` from the config.
+        /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
         files: Vec<PathBuf>,
         /// Shared options (boxed: they dwarf the other commands).
         #[command(flatten)]
@@ -213,7 +213,7 @@ enum Cmd {
 /// Arguments of `apitest run`.
 #[derive(Args)]
 struct RunArgs {
-    /// Suite files (.rhai, .js, .feature), directories of them, or a project directory or its apitest.nova. Default: `suites` from the config.
+    /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
     files: Vec<PathBuf>,
     /// Shared options.
     #[command(flatten)]
@@ -298,7 +298,7 @@ enum ContractCmd {
     /// Diff the suites' contracts against their pins (no tests run): the live
     /// specs, or the drift targets chosen with --against.
     Check {
-        /// Suite files (.rhai, .js, .feature), directories of them, or a project directory or its apitest.nova. Default: `suites` from the config.
+        /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
         files: Vec<PathBuf>,
         /// Shared options (boxed: they dwarf `Diff`).
         #[command(flatten)]
@@ -554,8 +554,8 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
             cmd: ContractCmd::Check { files, mut common },
         } => {
             let files = targets::sort(&mut common.config, files)?;
-            project_or_below(&mut common, &files)?;
-            contract_check(&files, &common, redactor).await
+            let project = project_or_below(&mut common, &files)?;
+            contract_check(&files, &common, project, redactor).await
         }
         Cmd::Contract {
             cmd:
@@ -882,8 +882,12 @@ fn pick_suite(mut suites: Vec<Suite>, name: Option<&str>) -> Result<Suite> {
 
 /// `apitest contract check`: diffs each suite's live specs against their pins.
 /// Target URLs, versions and findings are masked like reports.
-async fn contract_check(files: &[PathBuf], common: &Common, redactor: &Redactor) -> Result<bool> {
-    let project = project(common)?;
+async fn contract_check(
+    files: &[PathBuf],
+    common: &Common,
+    project: Option<ProjectConfig>,
+    redactor: &Redactor,
+) -> Result<bool> {
     let cfg = run_config(common, project.as_ref(), redactor)?;
     let suites = load_all(files, project.as_ref(), &LoadOptions::default())?;
     drift::check_targets(&cfg, &suites, extra_project(files, project.as_ref()))?;
