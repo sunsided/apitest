@@ -41,6 +41,11 @@ apitest call hub GET /users/me --as hub_admin              # one request, no sui
 apitest run --env-file .env.ci --redact 'cust-[0-9]+'      # variables from a .env file, extra masking
 ```
 
+Tests that need a person follow one policy per run: `--interactive` asks at the terminal (and fails without
+one), `--skip-interactive` (alias `--non-interactive`) skips them. Without a flag, `APITEST_INTERACTIVE=ask|skip|fail`
+decides, then `interactive:` in `apitest.nova`, then detection: ask only in a terminal outside CI and coding
+agents. See [Interactive runs](https://github.com/sunsided/apitest#interactive-runs).
+
 A flag that takes one value may be repeated, and the last one wins, so a task runner can set defaults and pass
 the caller's flags after them (`apitest load --duration 30s {{.CLI_ARGS}}`). Repeatable flags such as `--var`,
 `--only` and `--threshold` collect every value. `apitest load` picks its load profile from `--stages`, else

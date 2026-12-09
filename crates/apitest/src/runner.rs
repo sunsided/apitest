@@ -90,6 +90,10 @@ pub struct RunConfig {
     /// Directory for caching drift-check results across processes of one run
     /// (set automatically by the harness under nextest, where every test is a process).
     pub drift_cache: Option<PathBuf>,
+    /// What the run does with tests that need a person. Defaults to `Skip`, so
+    /// a run never blocks; the CLI, the harness and Python resolve it with
+    /// [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process).
+    pub interactive: crate::interactive::InteractivePolicy,
 }
 
 impl Default for RunConfig {
@@ -117,6 +121,7 @@ impl Default for RunConfig {
             tracing: crate::trace::TracingConfig::default(),
             auth: BTreeMap::new(),
             actors: BTreeMap::new(),
+            interactive: crate::interactive::InteractivePolicy::Skip,
         }
     }
 }

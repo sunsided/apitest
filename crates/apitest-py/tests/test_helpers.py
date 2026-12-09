@@ -97,3 +97,17 @@ def test_sleep_and_eventually_stop_when_the_test_times_out():
     while len(ended) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
     assert len(ended) == 2 and max(ended) - started < 5, ended
+
+
+def test_interactive_option_is_checked():
+    s = apitest.Suite("policy")
+
+    @s.test
+    def noop(cx):
+        pass
+
+    for mode in ("skip", "fail", None):
+        report = s.run("http://127.0.0.1:9", quiet=True, interactive=mode)
+        assert report["passed"], report
+    with pytest.raises(ValueError, match="maybe"):
+        s.run("http://127.0.0.1:9", quiet=True, interactive="maybe")

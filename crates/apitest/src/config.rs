@@ -17,6 +17,7 @@
 //!   - suites/billing.rhai
 //!   - suites/billing.js
 //! user_agent: my-api-tests/1.0
+//! interactive: skip           # ask, skip or fail; the flags and APITEST_INTERACTIVE win
 //! tracing:
 //!   formats: [w3c, xray]
 //!   scope: test
@@ -200,6 +201,10 @@ pub struct ProjectConfig {
     pub teardown: Vec<RunStep>,
     /// What to do about an aborted earlier run.
     pub stale: Stale,
+    /// Whether tests may pause for a person. Below the command-line flags and
+    /// `APITEST_INTERACTIVE`, so [`ProjectConfig::apply`] leaves it alone; see
+    /// [`InteractivePolicy::resolve`](crate::interactive::InteractivePolicy::resolve).
+    pub interactive: Option<crate::interactive::InteractivePolicy>,
     /// Directory the file was loaded from; relative paths resolve against it.
     #[serde(skip)]
     pub root: PathBuf,
@@ -311,7 +316,8 @@ impl ProjectConfig {
     /// equal keys. Drift targets are merged per contract, and a non-empty
     /// `drift.against` replaces the base selection. `redact:` patterns are added
     /// to the base's redactor. `.env` files are not read here (see
-    /// [`ProjectConfig::env_files`] and [`RunConfig::load_env_file`]).
+    /// [`ProjectConfig::env_files`] and [`RunConfig::load_env_file`]), and
+    /// `interactive:` is not applied, since the environment outranks it.
     ///
     /// # Errors
     ///
@@ -628,6 +634,12 @@ auth:
         assert_eq!(cfg.setup[1].to_string(), "suite: suites/bootstrap.rhai");
         assert_eq!((cfg.teardown.len(), cfg.stale), (1, Stale::Fail));
         assert_eq!(ProjectConfig::default().stale, Stale::Teardown);
+        assert_eq!(ProjectConfig::default().interactive, None);
+        let cfg = ProjectConfig::parse("interactive: fail\n", "apitest.nova").unwrap();
+        assert_eq!(
+            cfg.interactive,
+            Some(crate::interactive::InteractivePolicy::Fail)
+        );
 
         for bad in ["setup:\n  - run: a\n    suite: b\n", "teardown:\n  - {}\n"] {
             let err = ProjectConfig::parse(bad, "apitest.nova").unwrap_err();
@@ -637,7 +649,7 @@ auth:
 
     #[test]
     fn older_schema_versions_still_load() {
-        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3"] {
+        for version in ["0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4"] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");
