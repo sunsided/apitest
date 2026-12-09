@@ -113,6 +113,16 @@ run teardown                                      (LIFO)
 ```
 
 - Teardown steps run even if their setup counterpart, the body or another teardown failed. A fixture's teardown is registered only after its setup succeeded.
+- A fixture setup that fails partway leaves no teardown, but it does not have to leave half-built state: a cleanup registered inside the setup (`cx.defer(..)`, `undo(..)`, a request's rollback) belongs to the fixture's scope and runs when that scope ends, also when a later step of the same setup fails. So register the cleanup of each thing right after creating it, and keep the fixture's teardown for what only makes sense once the whole setup stood.
+
+  ```rhai
+  s.fixture("account", "suite", |cx| {
+    let id = cx.http("POST", "/accounts", #{ json: #{ email: unique_email("a") } }).expect(201).body.id;
+    cx.defer(|cx| { cx.http("DELETE", `/accounts/${id}`).expect(204); });   // runs even if the next line fails
+    cx.http("POST", `/accounts/${id}/confirm`).expect(204);
+    id
+  });
+  ```
 - A failed cleanup fails the test (`passed with cleanup errors` is not a pass).
 - Bodies run on their own task with a timeout, so a panic or hang becomes a reported failure and the cleanups still run.
 - A suite in which a filter (`--only`, a libtest filter) selects no test does not run at all: no drift check, no fixtures, no hooks. The console says `no test selected, suite not run` instead of a verdict, and the JSON report marks the suite with `"not_run": true`. It still counts as passed, since a filter that leaves a suite out is not a failure.
@@ -607,6 +617,24 @@ The failure then reads `unconfirmed sign-in must be refused: expected status 401
 - Dates are text in UTC: `2026-12-08` and `2026-12-08T14:30:00Z`. `date_add` takes `days`, `hours`, `minutes` and `seconds` (negative moves back); a date moved by whole days stays a date. This is the runner's clock: when a test needs the service's notion of now, read the `Date` header of a response.
 - JavaScript and Python bring their own regular expressions and dates, so only `unique` was added there.
 
+### Waiting for something to happen
+
+For effects that arrive later (a mail in a mailbox, a flag a background job sets), retry a block until it passes instead of sleeping for a guessed time:
+
+| Rust | Rhai | JavaScript | Python |
+|---|---|---|---|
+| `eventually!(within: Duration::from_secs(30), { .. })?` | `eventually(#{ timeout_ms: 30000 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000 })` | `apitest.eventually(fn, timeout=30)` |
+
+```js
+const profile = eventually(() => {
+  const p = cx.http("GET", "/v1/profile").expect(200).body;
+  assert(p.verified, "not verified yet");
+  return p;
+}, { timeoutMs: 30000 });
+```
+
+The block is retried while it fails (throws, or a failing `expect`/`assert`), and its value is the result. The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, or a fixed `interval_ms` / `intervalMs` / `interval` apart. When the time is up, the last error is reported together with the number of attempts. For a plain wait there is `sleep(ms)` in Rhai and JavaScript (also as `cx.sleep(ms)`); Python has `time.sleep`.
+
 ### Per-test setup and teardown
 
 Per-test setup/teardown and resource locks look like this in Rhai (other languages are equivalent):
@@ -719,6 +747,7 @@ suite billing-rust
   ```
 - **Only passing tests are recorded.** What a failed test called shows what went wrong, not what the suite depends on, so it stays out of the lockfile: a 500 from a misconfigured server does not become part of the recorded surface. Calls made by suite fixtures, hooks and suite-level cleanups are recorded when the suite's setup and teardown succeeded.
 - **Which directory a path is relative to.** A spec path in a script suite (`s.contract("api", "../docs/openapi.json")`) is relative to the suite file. Paths in `apitest.nova` (suites, lockfile, drift targets, reports, setup suites) are relative to the config. The `spec:` a lockfile records is relative to the lockfile's directory, so the same file can read `../../docs/openapi.json` in a suite and `../docs/openapi.json` in the lockfile. In Rust, `Contract::pinned` takes the path as it is, relative to the working directory, which under cargo is the package directory.
+- **The live spec is a link.** `live_spec` is an absolute URL or a reference that is resolved against the base URL of the contract's service the way a browser resolves a link: with `http://localhost:8081/api` as base, `/api-docs/openapi.json` is fetched from `http://localhost:8081/api-docs/openapi.json` and `openapi.json` from `http://localhost:8081/api/openapi.json`. Suite files therefore need no host in them.
 - **A contract that is not compared says so.** Without a live spec (and without a spec in the selected drift targets) the suite header prints `! contract auth: pinned v1.18.0, no live spec (drift check skipped)`; the JSON report lists it under `notes`. With `--no-drift-check` (`RunConfig::check_drift = false`) a live spec that cannot be fetched becomes such a note as well, and the tests run.
 - **A response without a schema says so.** When a 2xx response comes with a body but the pinned spec documents that status without a JSON schema (generated specs often give only an `example`), nothing can be validated. The suite prints `! contract api: response 200 of create_event has no schema; body not validated` once per operation and status, and the JSON report lists it under `notes`. It never fails the run.
 - **Runtime validation** still catches drift when the live spec lies or isn't published: `contract violation: response 200 of getInvoice does not match pinned 'billing' v1.0.0: /id: "2" is not of type "integer"`. Under load it is sampled (`validate_every`).
