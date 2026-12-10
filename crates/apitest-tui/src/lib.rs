@@ -38,7 +38,7 @@ use apitest::suite::Suite;
 
 use app::{Action, App};
 use driver::{ActiveRun, Runner};
-use terminal::Screen;
+use terminal::{Console, Screen};
 
 /// How often the screen redraws without an event, for spinners and
 /// elapsed times.
@@ -99,22 +99,31 @@ fn refusal(terminal: bool, agent: bool) -> Result<()> {
 /// conflicting selection in `cfg`, or when the terminal fails.
 pub async fn run(opts: Options) -> Result<()> {
     preflight()?;
-    let mut cfg = opts.cfg;
-    let base = cfg.selection()?;
-    // The terminal belongs to the UI: a test can't ask the person at it.
-    if cfg.interactive == InteractivePolicy::Ask {
-        cfg.interactive = InteractivePolicy::Skip;
-    }
-
-    let runner = Runner::new(opts.suites, cfg);
+    let (mut app, runner) = prepare(opts)?;
     let mut screen = Screen::enter()?;
-    let result = event_loop(&mut screen, &mut App::new(base, opts.files), &runner).await;
+    let result = event_loop(&mut screen, &mut app, &runner).await;
     screen.leave()?;
     result
 }
 
+/// The UI's first state and the runner of `opts`, the terminal left to the
+/// UI: tests that would ask the person at it skip instead.
+///
+/// # Errors
+///
+/// Fails on a conflicting selection in the configuration.
+fn prepare(opts: Options) -> Result<(App, Runner)> {
+    let mut cfg = opts.cfg;
+    let base = cfg.selection()?;
+    if cfg.interactive == InteractivePolicy::Ask {
+        cfg.interactive = InteractivePolicy::Skip;
+    }
+
+    Ok((App::new(base, opts.files), Runner::new(opts.suites, cfg)))
+}
+
 /// Draws, reads keys and run events, and starts runs, until the user quits.
-async fn event_loop(screen: &mut Screen, app: &mut App, runner: &Runner) -> Result<()> {
+async fn event_loop(screen: &mut impl Console, app: &mut App, runner: &Runner) -> Result<()> {
     let mut active = Some(runner.start(app.base.clone()));
     app.run_started(Instant::now());
     let mut tick = tokio::time::interval(TICK);
@@ -182,7 +191,249 @@ fn fold(app: &mut App, mut active: Option<&mut ActiveRun>, event: Option<Event>)
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::path::Path;
+
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use apitest::context::Scope;
+    use apitest::dsl::step;
+    use apitest::events::RunOutcome;
+    use apitest::runner::Selection;
+    use apitest::suite::TestOpts;
+
     use super::*;
+    use crate::app::tests::{finished, key};
+
+    /// A console that draws on ratatui's `TestBackend` and presses each
+    /// scripted key once the screen shows its cue.
+    struct Scripted {
+        /// The cue to wait for and the key to press then, in order.
+        script: VecDeque<(&'static str, KeyEvent)>,
+        /// Every screen drawn, one string per frame.
+        frames: Vec<String>,
+        /// The files `e` asked to open.
+        edits: Vec<PathBuf>,
+    }
+
+    impl Scripted {
+        /// A console that plays `script`; the input ends after it.
+        fn new(script: &[(&'static str, KeyEvent)]) -> Self {
+            Self {
+                script: script.iter().copied().collect(),
+                frames: vec![],
+                edits: vec![],
+            }
+        }
+
+        /// Whether any frame drawn so far contains `text`.
+        fn showed(&self, text: &str) -> bool {
+            self.frames.iter().any(|f| f.contains(text))
+        }
+    }
+
+    impl Console for Scripted {
+        /// Draws `app` 100 by 30 and keeps the frame.
+        fn draw(&mut self, app: &App, now: Instant) -> Result<()> {
+            self.frames
+                .push(crate::ui::tests::screen(app, now, 100, 30));
+            Ok(())
+        }
+
+        /// The next scripted key once the last frame shows its cue: until
+        /// then pending, and polled again after the next redraw.
+        async fn next_key(&mut self) -> Option<KeyEvent> {
+            let (cue, key) = *self.script.front()?;
+            if !self.frames.last().is_some_and(|f| f.contains(cue)) {
+                std::future::pending::<()>().await;
+            }
+
+            self.script.pop_front();
+            Some(key)
+        }
+
+        /// Records `path` and fails, as without an editor.
+        fn edit(&mut self, path: &Path) -> Result<()> {
+            self.edits.push(path.to_path_buf());
+            bail!("no editor here")
+        }
+    }
+
+    /// A key press of `code` without modifiers.
+    fn code(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Suite `s`, with a run fixture whose teardown fails, a test with
+    /// nested steps, a log line and a failing cleanup, a failing test and
+    /// one that asks the person at the terminal; and suite `broken`, whose
+    /// setup fails.
+    fn suites() -> Vec<Suite> {
+        let s = Suite::new("s")
+            .fixture_with_teardown(
+                "db",
+                Scope::Run,
+                |_cx| async { Ok(1) },
+                |_cx| async { bail!("db gone") },
+            )
+            .test("ok", |cx| async move {
+                cx.log("hello from ok");
+                cx.defer("drop", |_| async { bail!("cleanup boom") });
+                step("outer", step("inner", async { Ok(()) })).await
+            })
+            .test("bad", |_cx| async { bail!("boom") })
+            .test_with("ask", TestOpts::interactive(), |_cx| async { Ok(()) });
+        let broken = Suite::new("broken")
+            .setup(|_cx| async { bail!("no db") })
+            .test("never", |_cx| async { Ok(()) });
+        vec![s, broken]
+    }
+
+    /// Options for `suites`, with `s` loaded from `s.rhai`, asking the
+    /// person at the terminal as `--interactive ask` would.
+    fn options(suites: Vec<Suite>) -> Options {
+        let cfg = RunConfig {
+            interactive: InteractivePolicy::Ask,
+            ..RunConfig::default()
+        };
+        Options {
+            suites,
+            cfg,
+            files: [("s".to_string(), PathBuf::from("s.rhai"))].into(),
+        }
+    }
+
+    /// Runs the event loop on `console` until it ends, or fails the test
+    /// after 20 s with the last frame.
+    async fn drive(console: &mut Scripted, opts: Options) -> (App, Result<()>) {
+        let (mut app, runner) = prepare(opts).unwrap();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(20),
+            event_loop(console, &mut app, &runner),
+        )
+        .await;
+        let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
+        (app, result)
+    }
+
+    /// A whole session: the first run, `e` on a suite, walking and
+    /// filtering the tree, scrolling the detail, `f` for a second run, `q`.
+    #[tokio::test]
+    async fn keys_drive_runs_and_the_screen_shows_them() {
+        let mut console = Scripted::new(&[
+            ("db gone", key('e')),
+            ("no editor here", key('j')),
+            ("", key('j')),
+            ("", key('j')),
+            ("", key('j')),
+            ("", key('/')),
+            ("", key('n')),
+            ("", key('x')),
+            ("", code(KeyCode::Backspace)),
+            ("", code(KeyCode::Tab)),
+            ("", code(KeyCode::Enter)),
+            ("", code(KeyCode::Tab)),
+            ("", code(KeyCode::PageDown)),
+            ("", code(KeyCode::Down)),
+            ("", code(KeyCode::Up)),
+            ("", code(KeyCode::PageUp)),
+            ("", code(KeyCode::BackTab)),
+            ("", key('k')),
+            ("", code(KeyCode::Left)),
+            ("", code(KeyCode::Right)),
+            ("", key('/')),
+            ("", code(KeyCode::Esc)),
+            ("", key('x')),
+            ("", key('f')),
+            ("run #2 · failed", key('q')),
+        ]);
+        let (app, result) = drive(&mut console, options(suites())).await;
+        result.unwrap();
+
+        assert!(app.done());
+        assert_eq!(app.run.number, 2);
+        assert_eq!(console.edits, [PathBuf::from("s.rhai")]);
+        for shown in [
+            "run #1 · failed",
+            "3 tests: 0 passed, 2 failed, 1 skipped",
+            "hello from ok",
+            "cleanup failed: cleanup 'drop'",
+            "    ✓ inner",
+            "skipped:",
+            "▸ ✗ broken",
+            "Setup",
+            "no db",
+            " Suites  /n▏ ",
+            " Suites  /n ",
+            "run #2 · failed · 2/2 · 2 failed",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+    }
+
+    /// `q` while a test still runs waits for the run, then quits.
+    #[tokio::test]
+    async fn q_during_a_run_quits_once_it_finished() {
+        let slow = Suite::new("slow").test("waits", |_cx| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        });
+        // The second cue never shows: the loop must end without that key.
+        let mut console = Scripted::new(&[("running", key('q')), ("never", key('x'))]);
+        let (app, result) = drive(&mut console, options(vec![slow])).await;
+        result.unwrap();
+
+        assert!(app.done());
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
+        assert!(console.showed("quitting once the run finished"));
+    }
+
+    /// Without more keys the loop stops with an error instead of spinning.
+    #[tokio::test]
+    async fn the_loop_fails_once_the_input_ended() {
+        let mut console = Scripted::new(&[]);
+        let (_, result) = drive(&mut console, options(vec![])).await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "the terminal's input ended");
+    }
+
+    /// `--only` and an explicit selection together fail before the screen
+    /// is set up; either alone is fine, whatever the interactive policy.
+    #[test]
+    fn a_conflicting_selection_fails_before_the_screen() {
+        let mut opts = options(vec![]);
+        opts.cfg.interactive = InteractivePolicy::Fail;
+        opts.cfg.only = vec!["x".into()];
+        assert!(prepare(opts).is_ok());
+
+        let mut opts = options(vec![]);
+        opts.cfg.only = vec!["x".into()];
+        opts.cfg.select = Selection::Exact(["s::x".to_string()].into());
+        let err = prepare(opts).err().unwrap().to_string();
+        assert!(err.contains("both `only` and `select`"), "{err}");
+    }
+
+    /// A closed stream ends the run as crashed; `RunFinished` ends it, and
+    /// any other event without a queue behind it does not.
+    #[test]
+    fn a_stream_that_closed_ends_the_run_as_crashed() {
+        let mut app = App::new(Selection::All, HashMap::new());
+        app.run_started(Instant::now());
+        assert!(fold(&mut app, None, None));
+        assert!(matches!(
+            app.run.ended,
+            Some((_, RunOutcome::Crashed { .. }))
+        ));
+
+        let mut app = App::new(Selection::All, HashMap::new());
+        app.run_started(Instant::now());
+        assert!(fold(&mut app, None, Some(finished(RunOutcome::Passed))));
+        assert!(!fold(
+            &mut app,
+            None,
+            Some(Event::TestStarted { id: "x".into() })
+        ));
+    }
 
     #[test]
     fn refuses_without_a_terminal_or_under_an_agent() {

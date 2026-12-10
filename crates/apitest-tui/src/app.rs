@@ -234,6 +234,32 @@ pub(crate) mod tests {
         assert!(app.done());
     }
 
+    /// `e` on a suite without a single file and `f` without failures leave
+    /// a notice; keys that need a row do nothing without one.
+    #[test]
+    fn keys_without_a_target_leave_a_notice_or_nothing() {
+        let mut app = crate::sample::app(Instant::now());
+        assert_eq!(app.on_key(key('e')), Action::None);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("suite billing has no single file to open")
+        );
+        app.on_key(key('j'));
+        assert_eq!(app.on_key(KeyEvent::from(KeyCode::Right)), Action::None);
+
+        let mut app = App::new(Selection::All, HashMap::new());
+        for k in [key('e'), key('r'), KeyEvent::from(KeyCode::Left)] {
+            assert_eq!(app.on_key(k), Action::None);
+        }
+
+        assert_eq!(app.notice, None);
+        assert_eq!(app.on_key(key('f')), Action::None);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("no test failed in its latest run")
+        );
+    }
+
     #[test]
     fn a_stream_without_run_finished_is_a_crash() {
         let mut app = App::new(Selection::All, HashMap::new());

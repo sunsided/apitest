@@ -95,6 +95,8 @@ async fn run_all(suites: &[Suite], cfg: &RunConfig) -> (Vec<String>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apitest::Outcome;
+    use apitest::context::Scope;
     use apitest::events::{Event, RunOutcome};
 
     /// A suite with one passing and one failing test, no HTTP.
@@ -106,7 +108,12 @@ mod tests {
 
     /// Every event of a run of `select`.
     async fn events(select: Selection) -> Vec<Event> {
-        let runner = Runner::new(vec![suite()], RunConfig::default());
+        run_events(suite(), select).await
+    }
+
+    /// Every event of a run of `select` in `suite`.
+    async fn run_events(suite: Suite, select: Selection) -> Vec<Event> {
+        let runner = Runner::new(vec![suite], RunConfig::default());
         let mut run = runner.start(select);
         let mut out = vec![];
         while let Some(e) = run.rx.recv().await {
@@ -134,6 +141,39 @@ mod tests {
             events.last(),
             Some(Event::RunFinished {
                 outcome: RunOutcome::Failed,
+                ..
+            })
+        ));
+    }
+
+    /// A run fixture that fails skips every suite; a run that selects no
+    /// test doesn't set it up at all.
+    #[tokio::test]
+    async fn a_failing_run_fixture_skips_the_suites() {
+        let failing = || {
+            suite().fixture("db", Scope::Run, |_cx| async {
+                Err::<u8, _>(anyhow::anyhow!("no db"))
+            })
+        };
+        let events = run_events(failing(), Selection::All).await;
+        let skipped = events.iter().any(|e| {
+            matches!(e, Event::SuiteFinished { report, .. }
+                if report.tests.iter().all(|t| matches!(t.outcome, Outcome::Skipped { .. })))
+        });
+        assert!(skipped, "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(Event::RunFinished {
+                outcome: RunOutcome::Failed,
+                ..
+            })
+        ));
+
+        let events = run_events(failing(), Selection::Exact([].into())).await;
+        assert!(matches!(
+            events.last(),
+            Some(Event::RunFinished {
+                outcome: RunOutcome::Passed,
                 ..
             })
         ));

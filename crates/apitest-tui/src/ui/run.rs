@@ -405,7 +405,155 @@ fn float(n: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use apitest::Outcome;
+    use apitest::contract::{DriftReport, Finding, Severity};
+    use apitest::events::{Event, RunOutcome, StepId};
+    use apitest::report::{SuiteReport, TestReport};
+
     use super::*;
+    use crate::app::tests::{finished, key};
+    use crate::sample::{self, TESTS, id};
+    use crate::ui::tests::screen;
+
+    /// A request of `void_invoice` with `status`, `validation`, an
+    /// operation and a trace id.
+    fn request(status: Option<u16>, validation: Validation, op: Option<&str>) -> Event {
+        Event::Request(RequestEvent {
+            test: Some(id(TESTS[2])),
+            step: Some(StepId(9)),
+            method: "POST".into(),
+            path_template: "/invoices/{id}/void".into(),
+            operation: op.map(Into::into),
+            status,
+            ms: 5.0,
+            trace_id: op.map(|_| "4bf9".into()),
+            validation,
+            capture: None,
+        })
+    }
+
+    /// The suite notes of a teardown error and two drift checks.
+    fn notes() -> [Event; 2] {
+        let report = SuiteReport {
+            suite: "billing".into(),
+            tests: vec![],
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec!["cleanup: 503".into()],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 1.0,
+            not_run: false,
+        };
+        let drift = |findings| DriftReport {
+            contract: "billing".into(),
+            target: "qa".into(),
+            pinned_version: "1".into(),
+            live_version: "2".into(),
+            source: "spec.yaml".into(),
+            scope: "all".into(),
+            findings,
+        };
+        let warning = Finding {
+            severity: Severity::Warning,
+            operation: "op".into(),
+            location: "-".into(),
+            message: "changed".into(),
+        };
+        [
+            Event::SuiteFinished {
+                report,
+                setup_chain: vec![],
+            },
+            Event::DriftChecked {
+                suite: "billing".into(),
+                reports: vec![drift(vec![]), drift(vec![warning])],
+            },
+        ]
+    }
+
+    /// The sample run at `at`, with `refund` waiting, `void_invoice` in a
+    /// step with two requests, and the suite's notes.
+    fn busy_app(t0: Instant, at: Instant) -> App {
+        let mut app = sample::app(t0);
+        let started = Event::StepStarted {
+            test: id(TESTS[2]),
+            step: StepId(9),
+            parent: None,
+            name: "void it".into(),
+        };
+        let waiting = Event::TestWaiting {
+            id: id(TESTS[3]),
+            on: vec![],
+        };
+        let requests = [
+            request(None, Validation::Ok, Some("billing:void")),
+            request(Some(409), Validation::Violation("bad body".into()), None),
+        ];
+        for e in [started, waiting].iter().chain(&requests).chain(&notes()) {
+            app.on_event(e, at);
+        }
+
+        app
+    }
+
+    /// A waiting test, a step still running, every kind of request line
+    /// and the suite's notes; then, once the run was cancelled, a test it
+    /// left unfinished and a failure whose chain disagrees with its message.
+    #[test]
+    fn waits_requests_notes_and_a_cancelled_run() {
+        let t0 = Instant::now();
+        let at = t0 + Duration::from_millis(2400);
+        let mut app = busy_app(t0, at);
+        for _ in 0..3 {
+            app.on_key(key('j'));
+        }
+
+        // Later, so that the wait shows on the timeline.
+        let shown = screen(&app, at + Duration::from_millis(600), 140, 30);
+        for want in [
+            "◷ refund",
+            "waiting",
+            "▒",
+            "… void it",
+            "POST /invoices/{id}/void  error  5 ms  billing:void  valid  trace 4bf9",
+            "POST /invoices/{id}/void  409  5 ms  bad body",
+            "✗ [teardown]  cleanup: 503",
+            "✓ [contract] ",
+            "⚠ [contract] ",
+        ] {
+            assert!(shown.contains(want), "no {want:?} in\n{shown}");
+        }
+
+        let report = TestReport {
+            name: TESTS[3].into(),
+            id: id(TESTS[3]),
+            outcome: Outcome::Failed {
+                message: "refund refused".into(),
+                chain: vec![],
+            },
+            duration_ms: 5.0,
+            paused_ms: 0.0,
+            teardown_errors: vec![],
+            steps: vec![],
+        };
+        let chain = vec!["something else".into()];
+        app.on_event(&Event::TestFinished { report, chain }, at);
+        app.on_event(&finished(RunOutcome::Cancelled), at);
+        app.on_key(key('j'));
+
+        let shown = screen(&app, at, 140, 30);
+        for want in [
+            "cancelled",
+            "? void_invoice",
+            "unfinished",
+            "refund refused",
+        ] {
+            assert!(shown.contains(want), "no {want:?} in\n{shown}");
+        }
+
+        assert!(!shown.contains("something else"), "{shown}");
+    }
 
     #[test]
     fn truncate_counts_terminal_columns() {

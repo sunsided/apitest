@@ -23,6 +23,28 @@ use crate::app::App;
 /// How long the key reader waits for input before it checks whether to stop.
 const POLL: Duration = Duration::from_millis(100);
 
+/// What the event loop needs of a terminal: drawing, key presses, and
+/// handing it to an editor. [`Screen`] is the real one; the tests drive
+/// the loop through one on ratatui's `TestBackend`.
+pub(crate) trait Console {
+    /// Draws `app` as of `now`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when writing to the terminal fails.
+    fn draw(&mut self, app: &App, now: Instant) -> Result<()>;
+
+    /// The next key press; `None` once the input ended.
+    async fn next_key(&mut self) -> Option<KeyEvent>;
+
+    /// Opens `path` in the user's editor until it exits.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the editor fails or the terminal can't be taken back.
+    fn edit(&mut self, path: &Path) -> Result<()>;
+}
+
 /// The terminal while the UI owns it. Dropping it gives the terminal back.
 pub(crate) struct Screen {
     /// The ratatui terminal on stdout.
@@ -67,58 +89,39 @@ impl Screen {
     fn start_reader(&mut self) {
         let (tx, stop) = (self.tx.clone(), Arc::new(AtomicBool::new(false)));
         self.stop = stop.clone();
-        self.reader = Some(std::thread::spawn(move || read_keys(&tx, &stop)));
+        self.reader = Some(std::thread::spawn(move || read_keys(&tx, &stop, poll_key)));
     }
+}
 
+impl Console for Screen {
     /// Opens `path` in `$VISUAL`, else `$EDITOR`, else `vi`, with the
     /// terminal handed over until it exits. The run goes on meanwhile.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the editor can't be started or exits with an error, or
-    /// the terminal can't be taken back.
-    pub(crate) fn edit(&mut self, path: &Path) -> Result<()> {
-        let editor = ["VISUAL", "EDITOR"]
-            .iter()
-            .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
-            .unwrap_or_else(|| "vi".into());
-        // `code -w` and the like: the command, then its arguments.
-        let mut words = editor.split_whitespace();
-        let program = words.next().unwrap_or("vi");
-
+    fn edit(&mut self, path: &Path) -> Result<()> {
         self.stop_reader();
         restore()?;
-        let status = std::process::Command::new(program)
-            .args(words)
-            .arg(path)
-            .status();
+        let edited = run_editor(&editor(|v| std::env::var(v).ok()), path);
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
         // A new terminal draws every cell again; `Terminal::clear` can wait
         // for a cursor position report that never comes.
         self.term = Terminal::new(CrosstermBackend::new(stdout()))?;
         self.start_reader();
-
-        let status = status.with_context(|| format!("starting {program}"))?;
-        anyhow::ensure!(status.success(), "{program} exited with {status}");
-        Ok(())
+        edited
     }
 
-    /// Draws `app` as of `now`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when writing to the terminal fails.
-    pub(crate) fn draw(&mut self, app: &App, now: Instant) -> Result<()> {
+    /// Draws `app` on stdout.
+    fn draw(&mut self, app: &App, now: Instant) -> Result<()> {
         self.term.draw(|f| crate::ui::draw(f, app, now))?;
         Ok(())
     }
 
-    /// The next key press; `None` once the input ended.
-    pub(crate) async fn next_key(&mut self) -> Option<KeyEvent> {
+    /// The next key press from the reader thread.
+    async fn next_key(&mut self) -> Option<KeyEvent> {
         self.keys.recv().await
     }
+}
 
+impl Screen {
     /// Gives the terminal back.
     ///
     /// # Errors
@@ -138,6 +141,33 @@ impl Screen {
             let _ = r.join();
         }
     }
+}
+
+/// The editor command: `$VISUAL`, else `$EDITOR`, else `vi`, read through
+/// `var`. Blank values count as unset.
+fn editor(var: impl Fn(&str) -> Option<String>) -> String {
+    ["VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|v| var(v).filter(|e| !e.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into())
+}
+
+/// Runs `editor` on `path` and waits for it to exit.
+///
+/// # Errors
+///
+/// Fails when the editor can't be started or exits with an error.
+fn run_editor(editor: &str, path: &Path) -> Result<()> {
+    // `code -w` and the like: the command, then its arguments.
+    let mut words = editor.split_whitespace();
+    let program = words.next().unwrap_or("vi");
+    let status = std::process::Command::new(program)
+        .args(words)
+        .arg(path)
+        .status()
+        .with_context(|| format!("starting {program}"))?;
+    anyhow::ensure!(status.success(), "{program} exited with {status}");
+    Ok(())
 }
 
 impl Drop for Screen {
@@ -173,22 +203,120 @@ fn install_panic_hook(ui: ThreadId) {
     }));
 }
 
-/// Sends key presses to `tx` until `stop` is set, the receiver is gone or
-/// the input fails.
-fn read_keys(tx: &mpsc::UnboundedSender<KeyEvent>, stop: &AtomicBool) {
+/// The terminal's next input event, or `None` when none arrived within
+/// [`POLL`].
+fn poll_key() -> std::io::Result<Option<event::Event>> {
+    if event::poll(POLL)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Sends the key presses `next` reads to `tx` until `stop` is set, the
+/// receiver is gone or the input fails.
+fn read_keys(
+    tx: &mpsc::UnboundedSender<KeyEvent>,
+    stop: &AtomicBool,
+    mut next: impl FnMut() -> std::io::Result<Option<event::Event>>,
+) {
     while !stop.load(Ordering::Relaxed) {
-        match event::poll(POLL) {
-            Ok(false) => {}
-            Ok(true) => match event::read() {
-                Ok(event::Event::Key(k)) if k.kind == KeyEventKind::Press => {
-                    if tx.send(k).is_err() {
-                        return;
-                    }
+        match next() {
+            Ok(Some(event::Event::Key(k))) if k.kind == KeyEventKind::Press => {
+                if tx.send(k).is_err() {
+                    return;
                 }
-                Ok(_) => {}
-                Err(_) => return,
-            },
+            }
+            Ok(_) => {}
             Err(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io;
+
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+    use super::*;
+
+    /// A key event of `kind` for `c`.
+    fn key(c: char, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+            kind,
+        ))
+    }
+
+    /// The keys `read_keys` forwards from `input`, which ends with an error.
+    fn forwarded(input: Vec<io::Result<Option<Event>>>) -> Vec<KeyCode> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut input = VecDeque::from(input);
+        read_keys(&tx, &AtomicBool::new(false), || {
+            input
+                .pop_front()
+                .unwrap_or_else(|| Err(io::Error::other("end")))
+        });
+
+        std::iter::from_fn(|| rx.try_recv().ok().map(|k| k.code)).collect()
+    }
+
+    #[test]
+    fn the_editor_is_visual_then_editor_then_vi() {
+        let vars = |visual: &'static str, editor: &'static str| {
+            move |v: &str| Some(if v == "VISUAL" { visual } else { editor }.to_string())
+        };
+        assert_eq!(editor(vars("code -w", "nano")), "code -w");
+        assert_eq!(editor(vars("  ", "nano")), "nano");
+        assert_eq!(editor(vars("", " ")), "vi");
+        assert_eq!(editor(|_| None), "vi");
+    }
+
+    /// An editor that isn't installed fails to start, named in the error.
+    #[test]
+    fn a_missing_editor_is_an_error() {
+        let err = run_editor("apitest-no-such-editor -w", Path::new("s.rhai")).unwrap_err();
+        assert_eq!(err.to_string(), "starting apitest-no-such-editor");
+    }
+
+    /// The editor's exit status decides; its arguments come before the path.
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_status_decides() {
+        run_editor("true --wait", Path::new("s.rhai")).unwrap();
+        let err = run_editor("false", Path::new("s.rhai")).unwrap_err();
+        assert!(err.to_string().starts_with("false exited with"), "{err}");
+    }
+
+    /// Releases and other events are dropped; an input error ends the reader.
+    #[test]
+    fn only_key_presses_reach_the_ui_until_the_input_fails() {
+        let input = vec![
+            Ok(None),
+            Ok(Some(key('a', KeyEventKind::Press))),
+            Ok(Some(key('b', KeyEventKind::Release))),
+            Ok(Some(Event::FocusGained)),
+            Ok(Some(key('c', KeyEventKind::Press))),
+        ];
+        assert_eq!(forwarded(input), [KeyCode::Char('a'), KeyCode::Char('c')]);
+    }
+
+    /// A set stop flag ends the reader before it reads; a dropped receiver
+    /// ends it at the first key.
+    #[test]
+    fn the_reader_stops_when_told_or_when_the_ui_is_gone() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        read_keys(&tx, &AtomicBool::new(true), || unreachable!("stopped"));
+
+        drop(rx);
+        let mut reads = 0;
+        read_keys(&tx, &AtomicBool::new(false), || {
+            reads += 1;
+            Ok(Some(key('a', KeyEventKind::Press)))
+        });
+        assert_eq!(reads, 1);
     }
 }

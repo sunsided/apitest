@@ -151,6 +151,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// Before the first run the header shows no status; a crash shows in the
+    /// header and the footer, and a stream that closes after it changes
+    /// nothing.
+    #[test]
+    fn no_status_before_a_run_and_a_crash_after_one() {
+        let mut app = App::new(Selection::All, std::collections::HashMap::new());
+        let now = Instant::now();
+        assert_eq!(run_status(&app.run, now), []);
+
+        app.run_started(now);
+        let crash = RunOutcome::Crashed {
+            message: "oops".into(),
+        };
+        app.on_event(&finished(crash.clone()), now);
+        app.stream_closed(now + Duration::from_secs(1));
+        assert_eq!(app.run.ended.as_ref().map(|(_, o)| o), Some(&crash));
+        let shown = screen(&app, now, 100, 5);
+        assert!(shown.contains("run #1 · crashed"), "{shown}");
+        assert!(shown.contains("the run crashed: oops"), "{shown}");
+    }
+
     #[test]
     fn run_tab_of_a_sample_run() {
         let t0 = Instant::now();
