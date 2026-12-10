@@ -520,6 +520,13 @@ fn unique_names<'a>(loaded: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Re
     Ok(())
 }
 
+/// Each suite name of `loaded` with the file it came from, for [`unique_names`].
+fn paired(loaded: &[(PathBuf, Vec<Suite>)]) -> impl Iterator<Item = (&str, &Path)> {
+    loaded
+        .iter()
+        .flat_map(|(f, s)| s.iter().map(move |s| (s.name.as_str(), f.as_path())))
+}
+
 /// Loads every suite of the files to run (see [`suite_files`]), each paired
 /// with its file.
 ///
@@ -538,11 +545,7 @@ fn load_files(
         loaded.push((f, suites));
     }
 
-    unique_names(
-        loaded
-            .iter()
-            .flat_map(|(f, s)| s.iter().map(move |s| (s.name.as_str(), f.as_path()))),
-    )?;
+    unique_names(paired(&loaded))?;
     Ok(loaded)
 }
 
