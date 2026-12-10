@@ -1,0 +1,22 @@
+[package]
+name = "apitest-tui"
+description = "Full-screen terminal runner for apitest suites, behind `apitest tui`"
+readme = "README.md"
+keywords = ["api", "testing", "tui", "terminal"]
+categories = ["development-tools::testing", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# Not on crates.io yet: whether and when it is published is a release decision.
+publish = false
+
+[dependencies]
+apitest = { workspace = true, features = ["diagnostics"] }
+anyhow.workspace = true
+tokio.workspace = true
+ratatui = "0.30"
+
+[lints]
+workspace = true

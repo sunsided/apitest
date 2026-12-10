@@ -68,6 +68,7 @@ fn callback_cx() -> Option<SyncCtx> {
 /// Script `print`, `debug` and `console.log` output, `line` tagged with
 /// the engine: a `Log` event when the callback's run has an event sink,
 /// otherwise a masked line on stderr.
+#[cfg(any(feature = "rhai", feature = "js"))]
 pub(crate) fn print(line: &str) {
     let sent = CALLBACK.with(|c| match c.borrow().as_ref() {
         Some(sync) if sync.cx.config().events.is_some() => {
@@ -185,6 +186,7 @@ pub fn verify_signature(response: &Response) -> Result<()> {
 /// # Errors
 ///
 /// Fails when the value has no readable status or request.
+#[cfg(any(feature = "rhai", feature = "js"))]
 pub(crate) fn signed_parts(value: &Value) -> Result<Response> {
     let status = value["status"]
         .as_u64()

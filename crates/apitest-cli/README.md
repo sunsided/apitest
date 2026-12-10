@@ -16,6 +16,9 @@ same services and credentials your suites use.
 cargo install apitest-cli
 ```
 
+`apitest tui` is built in by default. `cargo install apitest-cli --no-default-features` leaves it out, along with
+its terminal UI dependencies.
+
 ## Commands
 
 | Command | Does |
@@ -29,6 +32,7 @@ cargo install apitest-cli
 | `apitest contract pin [CONTRACT]` | Moves the lockfile's version and hash to the spec files as they are now, keeping the recorded usage |
 | `apitest contract diff <old> <new>` | Compares two OpenAPI documents; exits 1 on breaking changes |
 | `apitest call <service> <method> <path>` | Sends one request, no suite or spec needed |
+| `apitest tui [suites…]` | Runs suites in a full-screen terminal UI: follow them live, rerun one test, the failed ones or all |
 
 **Which suites run.** Arguments may be suite files, directories of suite files (the files directly in them; subdirectories such as `lib/` with Rhai modules are not entered), or a project: its directory or its `apitest.nova`, whose `suites` then run. Without arguments, apitest uses the `apitest.nova` in the current directory or the nearest parent; if there is none, the one `apitest.nova` in a subdirectory (up to four levels down, skipping hidden directories, `target` and `node_modules`), and it says which. With several below, it lists them and asks for one. Any `apitest.nova` counts, so keep templates or fixtures under another name. A directory argument without suite files of its own stands for the one `apitest.nova` below it, so `apitest run tests` works too.
 
@@ -43,6 +47,7 @@ apitest contract check suites/billing.rhai -u http://127.0.0.1:8080
 apitest contract diff specs/billing-1.0.yaml specs/billing-2.0.yaml
 apitest contract check --against qa,next                   # drift vs targets from apitest.nova, no server
 apitest call hub GET /users/me --as hub_admin              # one request, no suite or spec
+apitest tui                                                # the project's suites, live in a terminal UI
 apitest run --env-file .env.ci --redact 'cust-[0-9]+'      # variables from a .env file, extra masking
 ```
 

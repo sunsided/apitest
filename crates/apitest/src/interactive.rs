@@ -98,7 +98,7 @@ impl InteractivePolicy {
         }
 
         let truthy = |name: &str| var(name).is_some_and(|v| is_truthy(&v));
-        let unattended = CI_VARS.iter().any(|n| truthy(n)) || truthy(AGENT_VAR);
+        let unattended = CI_VARS.iter().any(|n| truthy(n)) || under_agent(&var);
         Ok(if terminal && !unattended {
             Self::Ask
         } else {
@@ -128,6 +128,13 @@ impl InteractivePolicy {
             std::env::var(n).ok()
         })
     }
+}
+
+/// Whether a coding agent runs this process: `APITEST_AGENT` is on (set,
+/// not empty, not `0` or `false`). `var` looks up environment variables.
+#[must_use]
+pub fn under_agent(var: impl Fn(&str) -> Option<String>) -> bool {
+    var(AGENT_VAR).is_some_and(|v| is_truthy(&v))
 }
 
 /// Whether a flag-like variable is on: set, not empty, not `0` or `false`.
