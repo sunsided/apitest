@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use apitest::diagnostic::render_chain;
 use apitest::events::{RequestEvent, Validation};
@@ -187,9 +188,10 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App, s: Option<usize>, now: In
                     }
                 })
                 .collect();
-            let label: String = t.name.chars().take(LABEL).collect();
+            let label = truncate(&t.name, LABEL);
+            let pad = LABEL.saturating_sub(label.width());
             Line::from(vec![
-                Span::raw(format!("{label:LABEL$} ")),
+                Span::raw(format!("{label}{} ", " ".repeat(pad))),
                 Span::styled(bar, status_style(&t.status)),
             ])
         })
@@ -344,16 +346,33 @@ fn heading(text: &str) -> Line<'static> {
 /// `left` is cut short with `…` where both don't fit; a `width` of 0
 /// means no limit.
 fn padded(mut left: Span<'static>, right: &str, width: usize) -> Line<'static> {
-    let room = width.saturating_sub(right.chars().count() + 2);
-    if width > 0 && left.width() > room {
-        let cut: String = left.content.chars().take(room.saturating_sub(1)).collect();
-        left.content = format!("{cut}…").into();
+    let room = width.saturating_sub(right.width() + 2);
+    if width > 0 {
+        left.content = truncate(&left.content, room).into();
     }
 
-    let gap = width
-        .saturating_sub(left.width() + right.chars().count())
-        .max(2);
+    let gap = width.saturating_sub(left.width() + right.width()).max(2);
     Line::from(vec![left, Span::raw(format!("{}{right}", " ".repeat(gap)))])
+}
+
+/// `s` cut to at most `cols` terminal columns, ending in `…` where it was
+/// cut. Columns, not chars: a CJK character or an emoji takes two, a
+/// combining mark none.
+fn truncate(s: &str, cols: usize) -> String {
+    if s.width() <= cols {
+        return s.to_string();
+    }
+
+    let mut used = 0;
+    let mut cut: String = s
+        .chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used < cols
+        })
+        .collect();
+    cut.push('…');
+    cut
 }
 
 /// The colour of a timeline bar.
@@ -382,4 +401,29 @@ fn duration(ms: f64) -> String {
 /// `n` as a float, for the timeline's few columns.
 fn float(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_counts_terminal_columns() {
+        assert_eq!(truncate("create_invoice", 16), "create_invoice");
+        assert_eq!(truncate("create_invoice_twice", 16), "create_invoice_…");
+        // Each of these takes two columns; the third would straddle the cut.
+        let cut = truncate("請求書を作成する", 6);
+        assert_eq!(cut, "請求…");
+        assert!(cut.width() <= 6);
+        // `é` as `e` and a combining accent is one column.
+        let accented = "cre\u{301}er_la_facture";
+        assert_eq!(truncate(accented, 16), accented);
+        assert_eq!(truncate(accented, 4), "cre\u{301}…");
+    }
+
+    #[test]
+    fn padded_fits_wide_names_in_the_width() {
+        let line = padded(Span::raw("  ✓ 請求書を作成する請求書"), "212 ms", 20);
+        assert_eq!(line.width(), 20, "{line}");
+    }
 }
