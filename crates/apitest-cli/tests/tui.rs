@@ -128,6 +128,24 @@ fn a_failed_setup_is_torn_down_and_reported() {
     assert_eq!(p.log(), ["setup", "teardown"]);
 }
 
+/// Under `skip` a setup with a `pause:` step stops the UI before it
+/// starts, without a prompt, and the teardown still cleans up.
+#[test]
+fn a_paused_setup_under_skip_stops_it_without_a_prompt() {
+    let p = project(
+        "pause",
+        "setup:\n  - run: echo setup>>log.txt\n  - pause: plug in the reader\nteardown:\n  - run: echo teardown>>log.txt\n",
+    );
+
+    let o = apitest_tui(&p.0, &["--skip-interactive"]);
+
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("interactive setup skipped"), "{err}");
+    assert!(!err.contains("[Enter] continue"), "{err}");
+    assert_eq!(p.log(), ["teardown"]);
+}
+
 /// Bad `--tags`, unresolved variables and conflicting arguments stop
 /// before any setup.
 #[test]
