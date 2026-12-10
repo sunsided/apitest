@@ -130,6 +130,7 @@ fn finished(test: &str, ms: f64, outcome: Outcome) -> Event {
             id: id(test),
             outcome,
             duration_ms: ms,
+            paused_ms: 0.0,
             teardown_errors: vec![],
             steps: vec![],
         },

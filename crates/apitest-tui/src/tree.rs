@@ -526,6 +526,7 @@ mod tests {
                 reason: "interactive (non-interactive run)".into(),
             },
             duration_ms: 0.0,
+            paused_ms: 0.0,
             teardown_errors: vec![],
             steps: vec![],
         };
