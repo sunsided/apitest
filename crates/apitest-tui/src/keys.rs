@@ -40,6 +40,11 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Cycle the right pane: detail, waterfall, slowest, percentiles per operation",
     },
     Binding {
+        keys: "b",
+        bar: Some("baseline"),
+        help: "Pin the shown run, or in the runs pane the selected one, as the baseline; again unpins",
+    },
+    Binding {
         keys: "e",
         bar: Some("edit"),
         help: "Open the selected suite's file in $VISUAL or $EDITOR",
@@ -47,17 +52,22 @@ pub(crate) const RUN_TAB: &[Binding] = &[
     Binding {
         keys: "↑ ↓",
         bar: None,
-        help: "Move in the tree, or scroll the detail pane",
+        help: "Move in the tree or the runs pane, or scroll the detail pane",
     },
     Binding {
         keys: "Tab",
         bar: None,
-        help: "Move between the tree and the detail pane",
+        help: "Move between the tree, the detail pane and the runs pane",
     },
     Binding {
         keys: "← → Enter",
         bar: None,
-        help: "Collapse, expand or toggle a suite",
+        help: "Collapse, expand or toggle a suite; Enter in the runs pane opens the run",
+    },
+    Binding {
+        keys: "Esc",
+        bar: None,
+        help: "Back from an opened run to the live one",
     },
     Binding {
         keys: "1",

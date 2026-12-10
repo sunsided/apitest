@@ -16,6 +16,8 @@ pub(crate) enum Focus {
     Tree,
     /// The detail pane, which then scrolls.
     Detail,
+    /// The runs pane, with history on.
+    Runs,
 }
 
 /// What a key on the Run tab asks the app for.
@@ -48,6 +50,10 @@ pub(crate) struct RunTab {
     pub(crate) typing: bool,
     /// What the right pane shows.
     pub(crate) view: View,
+    /// Whether the runs pane is shown, with history on.
+    pub(crate) runs_pane: bool,
+    /// The selected row of the runs pane, from the newest run.
+    pub(crate) run_row: usize,
 }
 
 impl RunTab {
@@ -71,11 +77,13 @@ impl RunTab {
             KeyCode::Down | KeyCode::Char('j') => self.up_down(tree, 1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10),
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Tree => Focus::Detail,
-                    Focus::Detail => Focus::Tree,
-                };
+            KeyCode::Tab => self.focus = self.next_pane(),
+            KeyCode::BackTab => {
+                // Two steps forward is one back, with two or three panes.
+                self.focus = self.next_pane();
+                if self.runs_pane {
+                    self.focus = self.next_pane();
+                }
             }
             KeyCode::Left => self.left(tree),
             KeyCode::Right => self.expand(tree, Some(true)),
@@ -99,6 +107,15 @@ impl RunTab {
         }
 
         Request::None
+    }
+
+    /// The pane after the focused one: tree, detail, runs (if shown).
+    fn next_pane(&self) -> Focus {
+        match self.focus {
+            Focus::Tree => Focus::Detail,
+            Focus::Detail if self.runs_pane => Focus::Runs,
+            Focus::Detail | Focus::Runs => Focus::Tree,
+        }
     }
 
     /// A key while typing the filter: text, Backspace, Enter keeps it, Esc

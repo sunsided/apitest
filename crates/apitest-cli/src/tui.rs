@@ -111,6 +111,10 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         files,
         history,
         tags: args.tags,
+        regression: project
+            .as_ref()
+            .map(|p| p.tui.regression.clone())
+            .unwrap_or_default(),
     })
     .await;
     let torn_down = match session {

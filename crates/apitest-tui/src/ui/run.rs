@@ -14,9 +14,10 @@ use apitest::diagnostic::render_chain;
 use apitest::events::{RequestEvent, Validation};
 
 use crate::app::App;
+use crate::baseline::{Counter, Key};
 use crate::run_tab::Focus;
 use crate::timings::View;
-use crate::tree::{Failure, Row, Status, SuiteNode, TestNode, Tree};
+use crate::tree::{Failure, Row, Status, SuiteNode, TestNode};
 
 /// Spinner frames for running tests.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -34,11 +35,23 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     let height = u16::try_from(shown + 2)
         .unwrap_or(u16::MAX)
         .clamp(3, (left.height / 3).max(3));
-    let [tree, timeline] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(height)]).areas(left);
+    let runs = if app.tab.runs_pane {
+        app.runs.entries.len().clamp(1, super::history::RUNS_ROWS) + 2
+    } else {
+        0
+    };
+    let [tree, timeline, runs] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(height),
+        Constraint::Length(u16::try_from(runs).unwrap_or(0)),
+    ])
+    .areas(left);
 
     draw_tree(f, tree, app, row, now);
     draw_timeline(f, timeline, app, suite, now);
+    if app.tab.runs_pane {
+        super::history::runs_pane(f, runs, app);
+    }
     draw_detail(f, right, app, row, now);
 }
 
@@ -50,7 +63,7 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
     for r in app.tree.rows(&app.tab.filter) {
         let mut line = match r {
             Row::Suite(s) => suite_line(&app.tree.suites[s], width),
-            Row::Test(s, t) => test_line(&app.tree, &app.tree.suites[s].tests[t], width, now),
+            Row::Test(s, t) => test_line(app, &app.tree.suites[s].tests[t], width, now),
         };
         if Some(r) == row {
             at = lines.len();
@@ -120,9 +133,11 @@ fn notes(s: &SuiteNode) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// `  ✓ list_invoices    212 ms`, or a spinner and the elapsed time.
-fn test_line(tree: &Tree, t: &TestNode, width: usize, now: Instant) -> Line<'static> {
-    let (mark, style, right) = match &t.status {
+/// `  ✓ list_invoices    212 ms ▲`, or a spinner and the elapsed time;
+/// `▲` or `▼` where the duration changed against the baseline.
+fn test_line(app: &App, t: &TestNode, width: usize, now: Instant) -> Line<'static> {
+    let tree = &app.tree;
+    let (mark, style, mut right) = match &t.status {
         Status::Queued => ('·', Style::new().dim(), "queued".to_string()),
         Status::Waiting => ('◷', Style::new().yellow(), "waiting".into()),
         Status::Running => {
@@ -140,6 +155,14 @@ fn test_line(tree: &Tree, t: &TestNode, width: usize, now: Instant) -> Line<'sta
         Status::Skipped(_) => ('○', Style::new().dim(), "skipped".into()),
         Status::Unfinished => ('?', Style::new().dim(), "unfinished".into()),
     };
+    // In the tree only: the detail shows the whole delta instead.
+    let marker = t.ms.filter(|_| width > 0);
+    if let Some(m) = marker.and_then(|ms| super::history::marker(app, &Key::Test(t.id.clone()), ms))
+    {
+        right.push(' ');
+        right.push(m);
+    }
+
     padded(
         Span::styled(format!("  {mark} {}", t.name), style),
         &right,
@@ -205,7 +228,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App, s: Option<usize>, now: In
 fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instant) {
     let width = usize::from(area.width.saturating_sub(2));
     let (title, lines) = match app.tab.view {
-        View::Detail => detail(app, row, now),
+        View::Detail => detail(app, row, width, now),
         View::Waterfall => match row {
             Some(Row::Test(s, t)) => {
                 let test = &app.tree.suites[s].tests[t];
@@ -219,7 +242,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
         },
         View::Slowest => (
             "Slowest steps and requests".into(),
-            super::timings::slowest(&app.timings, width),
+            super::timings::slowest(app, width),
         ),
         View::Percentiles => (
             "Percentiles per operation".into(),
@@ -240,12 +263,13 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
     );
 }
 
-/// The title and lines of the detail of the selected test or suite.
-fn detail(app: &App, row: Option<Row>, now: Instant) -> (String, Vec<Line<'static>>) {
+/// The title and lines of the detail of the selected test or suite, in a
+/// pane `width` columns wide.
+fn detail(app: &App, row: Option<Row>, width: usize, now: Instant) -> (String, Vec<Line<'static>>) {
     match row {
         Some(Row::Test(s, t)) => {
             let test = &app.tree.suites[s].tests[t];
-            (test.id.clone(), test_detail(&app.tree, test, now))
+            (test.id.clone(), test_detail(app, test, width, now))
         }
         Some(Row::Suite(s)) => {
             let suite = &app.tree.suites[s];
@@ -255,15 +279,20 @@ fn detail(app: &App, row: Option<Row>, now: Instant) -> (String, Vec<Line<'stati
     }
 }
 
-/// The lines of a test's detail.
-fn test_detail(tree: &Tree, t: &TestNode, now: Instant) -> Vec<Line<'static>> {
-    let mut lines = vec![test_line(tree, t, 0, now)];
+/// The lines of a test's detail, in a pane `width` columns wide: its
+/// status with the delta to its baseline, steps, failure, cleanups,
+/// requests, logs and its history over the kept runs.
+fn test_detail(app: &App, t: &TestNode, width: usize, now: Instant) -> Vec<Line<'static>> {
+    let mut first = test_line(app, t, 0, now);
+    with_delta(&mut first, app, &Key::Test(t.id.clone()), t.ms);
+    let mut lines = vec![first];
     if let Status::Skipped(reason) = &t.status {
         lines.push(Line::from(format!("skipped: {reason}")).dim());
     }
 
     if !t.steps.is_empty() {
         lines.push(heading("Steps"));
+        let mut nth = Counter::default();
         lines.extend(t.steps.iter().map(|s| {
             let (mark, style) = match (&s.ms, &s.error) {
                 (None, _) => ('…', Style::new().cyan()),
@@ -271,10 +300,13 @@ fn test_detail(tree: &Tree, t: &TestNode, now: Instant) -> Vec<Line<'static>> {
                 (Some(_), Some(_)) => ('✗', Style::new().red()),
             };
             let indent = "  ".repeat(s.depth + 1);
-            Line::from(vec![
+            let mut line = Line::from(vec![
                 Span::styled(format!("{indent}{mark} {}", s.name), style),
                 Span::raw(format!("  {}", ms(s.ms))),
-            ])
+            ]);
+            let key = Key::Step(t.id.clone(), s.name.clone(), nth.next(&s.name));
+            with_delta(&mut line, app, &key, s.ms);
+            line
         }));
     }
 
@@ -289,7 +321,19 @@ fn test_detail(tree: &Tree, t: &TestNode, now: Instant) -> Vec<Line<'static>> {
 
     if !t.requests.is_empty() {
         lines.push(heading("Requests"));
-        lines.extend(t.requests.iter().map(request_line));
+        let mut nth = Counter::default();
+        lines.extend(t.requests.iter().map(|r| {
+            let mut line = request_line(r);
+            let what = format!("{} {}", r.method, r.path_template);
+            let n = nth.next(&what);
+            with_delta(
+                &mut line,
+                app,
+                &Key::Request(t.id.clone(), what, n),
+                Some(r.ms),
+            );
+            line
+        }));
     }
 
     if !t.logs.is_empty() {
@@ -297,7 +341,16 @@ fn test_detail(tree: &Tree, t: &TestNode, now: Instant) -> Vec<Line<'static>> {
         lines.extend(t.logs.iter().map(|l| Line::from(format!("  {l}"))));
     }
 
+    lines.extend(super::history::sparkline(app, &t.id, width));
     lines
+}
+
+/// Appends the delta of `key`, which took `ms`, to `line`, if it has one.
+fn with_delta(line: &mut Line<'static>, app: &App, key: &Key, ms: Option<f64>) {
+    if let Some(d) = ms.and_then(|ms| super::history::delta(app, key, ms)) {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(d);
+    }
 }
 
 /// The lines of a suite's detail: its tests by status, its setup failure

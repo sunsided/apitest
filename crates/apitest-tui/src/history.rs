@@ -19,9 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use apitest::events::{Event, RequestEvent, RunOutcome};
-use apitest::report::SuiteReport;
+use apitest::events::{Event, RequestEvent, RunId, RunOutcome, SuitePlan, TestPlan};
+use apitest::report::{StepReport, SuiteReport, TestReport};
 use apitest::runner::Selection;
+use apitest::suite::Concurrency;
 
 /// The run-file version this build writes, and the newest it reads. Only a
 /// change that older readers would misread raises it; a new field comes
@@ -157,6 +158,94 @@ pub(crate) struct RunFile {
     pub(crate) git_revision: Option<String>,
 }
 
+impl RunFile {
+    /// The events that show this run in the UI as it ended: its plan, each
+    /// test's steps, requests and report with its chain, each suite's
+    /// report, and `RunFinished` with the suites' total duration.
+    pub(crate) fn events(&self) -> Vec<Event> {
+        let plans = self.reports.iter().map(|s| SuitePlan {
+            suite: s.suite.clone(),
+            tests: s
+                .tests
+                .iter()
+                .map(|t| TestPlan {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    concurrency: Concurrency::default(),
+                    resources: vec![],
+                })
+                .collect(),
+        });
+        let mut events = vec![Event::RunStarted {
+            version: apitest::events::VERSION,
+            run: RunId(String::new()),
+            fingerprint: self.fingerprint.clone().unwrap_or_default(),
+            fingerprint_inputs: self.fingerprint_inputs.clone(),
+            host: self.host.clone().unwrap_or_default(),
+            suites: plans.collect(),
+        }];
+        for s in &self.reports {
+            let chains = self.chains.get(&s.suite);
+            for t in &s.tests {
+                events.extend(self.test_events(t, chains));
+            }
+
+            events.push(Event::SuiteFinished {
+                report: s.clone(),
+                setup_chain: chains.map(|c| c.setup.clone()).unwrap_or_default(),
+            });
+        }
+
+        events.push(Event::RunFinished {
+            run: RunId(String::new()),
+            outcome: self.outcome.clone(),
+            ms: self.reports.iter().map(|s| s.duration_ms).sum(),
+        });
+        events
+    }
+
+    /// The events of test `t`: its steps started in the order they began
+    /// (their ids) and finished in the order they ended, its requests, and
+    /// its report with its chain from `chains`.
+    fn test_events(&self, t: &TestReport, chains: Option<&SuiteChains>) -> Vec<Event> {
+        let mut started: Vec<&StepReport> = t.steps.iter().filter(|s| s.id.is_some()).collect();
+        started.sort_by_key(|s| s.id);
+        let mut events: Vec<Event> = started
+            .iter()
+            .filter_map(|s| {
+                Some(Event::StepStarted {
+                    test: t.id.clone(),
+                    step: s.id?,
+                    parent: s.parent,
+                    name: s.name.clone(),
+                })
+            })
+            .collect();
+        events.extend(t.steps.iter().filter_map(|s| {
+            Some(Event::StepFinished {
+                test: t.id.clone(),
+                step: s.id?,
+                ms: s.duration_ms,
+                at_ms: None,
+                error: s.error.clone(),
+            })
+        }));
+        events.extend(
+            self.requests
+                .iter()
+                .filter(|r| r.test.as_deref() == Some(t.id.as_str()))
+                .cloned()
+                .map(Event::Request),
+        );
+        let chain = chains.and_then(|c| c.tests.get(&t.id)).cloned();
+        events.push(Event::TestFinished {
+            report: t.clone(),
+            chain: chain.unwrap_or_default(),
+        });
+        events
+    }
+}
+
 /// `dropped_exact` of a file without it.
 fn exact() -> bool {
     true
@@ -277,16 +366,24 @@ pub(crate) struct History {
     pub(crate) dir: PathBuf,
 }
 
+/// What [`History::record`] did.
+#[derive(Debug)]
+pub(crate) struct Written {
+    /// The new run file's name.
+    pub(crate) name: String,
+    /// Whether the directory had to be created, on the first run.
+    pub(crate) created: bool,
+}
+
 impl History {
     /// Writes `run`, finished `now`, as a new run file with the checkout's
     /// git revision, then prunes the oldest files down to [`KEEP`].
-    /// Returns whether the directory had to be created, on the first run.
     ///
     /// # Errors
     ///
     /// Fails when the directory can't be created or listed, or the file
     /// can't be written or a pruned one deleted; names the path.
-    pub(crate) fn record(&self, mut run: RunFile, now: SystemTime) -> io::Result<bool> {
+    pub(crate) fn record(&self, mut run: RunFile, now: SystemTime) -> io::Result<Written> {
         let dir = &self.dir;
         let created = !dir.exists();
         fs::create_dir_all(dir).map_err(|e| at(dir, &e))?;
@@ -295,16 +392,17 @@ impl History {
         let json = serde_json::to_vec_pretty(&run).map_err(io::Error::other)?;
         // Another process may have taken the name; a new salt avoids it.
         let mut tries = 0;
-        loop {
+        let name = loop {
             let name = file_name(now, salt(now));
             match write_new(dir, &name, &json) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
-                done => break done.map_err(|e| at(&dir.join(&name), &e))?,
+                Err(e) => return Err(at(&dir.join(&name), &e)),
+                Ok(()) => break name,
             }
-        }
+        };
 
         prune(dir, KEEP).map_err(|e| at(dir, &e))?;
-        Ok(created)
+        Ok(Written { name, created })
     }
 
     /// The directory as shown: relative to the current directory where it
@@ -449,6 +547,120 @@ fn remove_all(dir: &Path, names: impl Iterator<Item = String>) -> io::Result<Vec
     Ok(removed)
 }
 
+/// Reads the run file at `path`.
+///
+/// # Errors
+///
+/// Says why the file is unreadable: it can't be read, isn't JSON, has no
+/// version or a newer one than [`VERSION`], or lacks a required field.
+pub(crate) fn read(path: &Path) -> Result<RunFile, String> {
+    let bytes = fs::read(path).map_err(|e| format!("can't be read: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("not JSON: {e}"))?;
+    // The version first: a newer file may lack fields this build needs.
+    match value.get("version").map(serde_json::Value::as_u64) {
+        None => return Err("no version".into()),
+        Some(None) => return Err("the version is not a number".into()),
+        Some(Some(v)) if v > u64::from(VERSION) => {
+            return Err(format!("version {v}, this build reads up to {VERSION}"));
+        }
+        Some(Some(_)) => {}
+    }
+
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Pins the run file `name` as the baseline, or unpins with `None`, by
+/// writing or deleting `dir/pinned`.
+///
+/// # Errors
+///
+/// Fails when the file can't be written or deleted; names the path.
+pub(crate) fn pin(dir: &Path, name: Option<&str>) -> io::Result<()> {
+    let path = dir.join(PINNED);
+    let done = match name {
+        // Through a temporary file, so a reader never sees half a name.
+        Some(name) => tempfile::NamedTempFile::new_in(dir).and_then(|mut tmp| {
+            tmp.write_all(name.as_bytes())?;
+            tmp.persist(&path).map(drop).map_err(|e| e.error)
+        }),
+        None => fs::remove_file(&path).or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        }),
+    };
+    done.map_err(|e| at(&path, &e))
+}
+
+/// One run file, as listed.
+#[derive(Debug)]
+pub(crate) struct Entry {
+    /// Its file name.
+    pub(crate) name: String,
+    /// Its display number, `#14`; nothing stores it.
+    pub(crate) number: u32,
+    /// Its contents, or why it can't be read.
+    pub(crate) run: Result<RunFile, String>,
+}
+
+/// The run files of a history directory, with their display numbers, and
+/// the pinned one.
+#[derive(Debug, Default)]
+pub(crate) struct Runs {
+    /// The run files, oldest first.
+    pub(crate) entries: Vec<Entry>,
+    /// The name of the pinned run file.
+    pub(crate) pinned: Option<String>,
+    /// The display number the next new file gets.
+    next: u32,
+}
+
+impl Runs {
+    /// The run files in `dir`, numbered from 1 in name order; none if it
+    /// doesn't exist yet.
+    pub(crate) fn load(dir: &Path) -> Self {
+        let mut runs = Self {
+            next: 1,
+            ..Self::default()
+        };
+        runs.refresh(dir);
+        runs
+    }
+
+    /// Catches up with `dir`: new run files are read and take the next
+    /// numbers in name order, files gone (pruned) are dropped, and a
+    /// number stays with its file.
+    pub(crate) fn refresh(&mut self, dir: &Path) {
+        let names = run_files(dir).unwrap_or_default();
+        self.entries
+            .retain(|e| names.binary_search(&e.name).is_ok());
+        for name in names {
+            if self.get(&name).is_none() {
+                let run = read(&dir.join(&name));
+                self.entries.push(Entry {
+                    name,
+                    number: self.next,
+                    run,
+                });
+                self.next += 1;
+            }
+        }
+
+        self.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        self.pinned = pinned(dir);
+    }
+
+    /// The display number the next new run file gets.
+    pub(crate) fn next_number(&self) -> u32 {
+        self.next
+    }
+
+    /// The run file `name`.
+    pub(crate) fn get(&self, name: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+}
+
 /// The git revision of the checkout `dir` is in, if any.
 fn git_revision(dir: &Path) -> Option<String> {
     // stderr stays off the full-screen UI: outside a checkout git complains.
@@ -468,8 +680,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use apitest::Outcome;
-    use apitest::events::{Capture, RunId, SuitePlan, Validation};
-    use apitest::report::TestReport;
+    use apitest::events::{Capture, Validation};
 
     use super::*;
 
@@ -538,9 +749,15 @@ pub(crate) mod tests {
             dir: tmp.path().join("runs"),
         };
         let at = SystemTime::now();
-        assert!(history.record(run_file(RunOutcome::Passed), at).unwrap());
+        assert!(
+            history
+                .record(run_file(RunOutcome::Passed), at)
+                .unwrap()
+                .created
+        );
         let later = at + Duration::from_millis(1);
-        assert!(!history.record(run_file(RunOutcome::Failed), later).unwrap());
+        let second = history.record(run_file(RunOutcome::Failed), later).unwrap();
+        assert!(!second.created);
 
         // Both runs, oldest first, and no temporary file.
         let listed: Vec<String> = fs::read_dir(&history.dir)
@@ -550,8 +767,8 @@ pub(crate) mod tests {
         let names = run_files(&history.dir).unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(names.len(), 2);
-        let first = fs::read_to_string(history.dir.join(&names[0])).unwrap();
-        let back: RunFile = serde_json::from_str(&first).unwrap();
+        assert_eq!(names[1], second.name);
+        let back = read(&history.dir.join(&names[0])).unwrap();
         assert_eq!(back.outcome, RunOutcome::Passed);
         assert_eq!(back.version, VERSION);
     }
@@ -633,6 +850,101 @@ pub(crate) mod tests {
         let name = file_name(UNIX_EPOCH, 0);
         fs::write(tmp.path().join(PINNED), &name).unwrap();
         assert_eq!(pinned(tmp.path()), Some(name));
+    }
+
+    /// The reason `read` gives for a file holding `json`.
+    fn unreadable(json: &str) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.json");
+        fs::write(&path, json).unwrap();
+        read(&path).unwrap_err()
+    }
+
+    /// The smallest readable file: only the required fields.
+    const MINIMAL: &str = r#"{"version": 1, "reports": [], "outcome": {"status": "passed"},
+        "dropped": {}, "selection": "all", "suites": ["billing"]}"#;
+
+    /// Without the optional fields, each takes its documented default.
+    #[test]
+    fn optional_fields_have_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("run.json");
+        fs::write(&path, MINIMAL).unwrap();
+        let run = read(&path).unwrap();
+        assert_eq!(run.mode, Mode::InProcess);
+        assert!(run.dropped_exact && !run.truncated);
+        assert_eq!(run.dropped, Dropped::default());
+        assert!(run.fingerprint.is_none() && run.host.is_none() && run.git_revision.is_none());
+        assert!(run.fingerprint_inputs.is_empty() && run.chains.is_empty());
+        assert!(run.requests.is_empty());
+        assert_eq!(run.suites, BTreeSet::from(["billing".to_string()]));
+
+        // Fields a later version adds are ignored, a cargo run reads.
+        let later = MINIMAL.replace(
+            r#""version": 1,"#,
+            r#""version": 1, "mode": "cargo", "compiled": ["a"], "#,
+        );
+        fs::write(&path, later).unwrap();
+        assert_eq!(read(&path).unwrap().mode, Mode::Cargo);
+    }
+
+    /// Each required field missing, a newer or no version, and no JSON at
+    /// all each give their reason.
+    #[test]
+    fn unreadable_files_say_why() {
+        for field in ["reports", "outcome", "dropped", "selection", "suites"] {
+            let value: serde_json::Value = serde_json::from_str(MINIMAL).unwrap();
+            let mut map = value.as_object().unwrap().clone();
+            map.remove(field);
+            let reason = unreadable(&serde_json::Value::Object(map).to_string());
+            assert_eq!(reason, format!("missing field `{field}`"));
+        }
+
+        let newer = MINIMAL.replace(r#""version": 1"#, r#""version": 2"#);
+        assert_eq!(unreadable(&newer), "version 2, this build reads up to 1");
+        let text = MINIMAL.replace(r#""version": 1"#, r#""version": "1""#);
+        assert_eq!(unreadable(&text), "the version is not a number");
+        assert_eq!(unreadable("[]"), "no version");
+        assert!(unreadable("{").starts_with("not JSON: "));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reason = read(&tmp.path().join("gone.json")).unwrap_err();
+        assert!(reason.starts_with("can't be read: "), "{reason}");
+    }
+
+    /// Files present at the start are numbered in name order; a later one
+    /// takes the next number, a pruned one leaves a hole, and unreadable
+    /// files are listed with their reason.
+    #[test]
+    fn runs_keep_their_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = |s| file_name(time(s, 0), 0);
+        fs::write(dir.join(name(2)), "{").unwrap();
+        fs::write(dir.join(name(1)), MINIMAL).unwrap();
+        fs::write(dir.join(PINNED), name(1)).unwrap();
+        let mut runs = Runs::load(dir);
+        let numbers: Vec<(u32, bool)> = runs
+            .entries
+            .iter()
+            .map(|e| (e.number, e.run.is_ok()))
+            .collect();
+        assert_eq!(numbers, [(1, true), (2, false)]);
+        assert_eq!(runs.pinned, Some(name(1)));
+        assert_eq!(runs.next_number(), 3);
+
+        fs::remove_file(dir.join(name(1))).unwrap();
+        fs::write(dir.join(name(3)), MINIMAL).unwrap();
+        pin(dir, None).unwrap();
+        pin(dir, None).unwrap();
+        runs.refresh(dir);
+        let numbers: Vec<u32> = runs.entries.iter().map(|e| e.number).collect();
+        assert_eq!(numbers, [2, 3]);
+        assert_eq!(runs.pinned, None);
+
+        pin(dir, Some(&name(3))).unwrap();
+        assert_eq!(pinned(dir), Some(name(3)));
+        assert_eq!(Runs::load(&dir.join("missing")).entries.len(), 0);
     }
 
     /// A failed test of suite `s` with its chain.
