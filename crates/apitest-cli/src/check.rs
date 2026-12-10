@@ -9,9 +9,9 @@ use apitest::contract::{Lockfile, Spec};
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
 
-/// `apitest check`: loads every suite file, resolves the literal contract
-/// calls of script suites against the pinned specs, and compares the
-/// lockfile's recorded usage with them. Prints one line per problem.
+/// `apitest check`: loads every suite file, reports suites that share a name,
+/// resolves the literal contract calls of script suites against the pinned
+/// specs, and compares the lockfile's recorded usage with them. Prints one line per problem.
 ///
 /// Returns whether nothing was found.
 ///
@@ -21,14 +21,20 @@ use apitest::suite::Suite;
 pub(crate) fn check(files: &[PathBuf], lockfile: Option<&Path>) -> Result<bool> {
     let mut problems = vec![];
     let mut suites = vec![];
+    let mut origins = vec![];
     for file in files {
         match load_suites(file, &LoadOptions::default()) {
             Ok(loaded) => {
                 problems.extend(unknown_operations(file, &loaded));
+                origins.extend(loaded.iter().map(|s| (s.name.clone(), file)));
                 suites.extend(loaded);
             }
             Err(e) => problems.push(format!("{}  {e:#}", file.display())),
         }
+    }
+
+    if let Err(e) = crate::unique_names(origins.iter().map(|(n, f)| (n.as_str(), f.as_path()))) {
+        problems.push(e.to_string());
     }
 
     if let Some(path) = lockfile

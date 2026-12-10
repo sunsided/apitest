@@ -476,52 +476,105 @@ fn run_config(
 }
 
 /// The suite files to run: the ones given on the command line, else the
-/// project's `suites`.
+/// project's `suites`. A file named twice (`suites/` and `suites/a.rhai`)
+/// is kept once, where it first appears: loading it twice would run its
+/// suites twice under the same names.
 fn suite_files(files: &[PathBuf], project: Option<&ProjectConfig>) -> Result<Vec<PathBuf>> {
-    if !files.is_empty() {
-        return Ok(files.to_vec());
-    }
-
-    match project {
-        Some(p) if !p.suites.is_empty() => Ok(p.suites.iter().map(|s| p.resolve(s)).collect()),
+    let files = match project {
+        _ if !files.is_empty() => files.to_vec(),
+        Some(p) if !p.suites.is_empty() => p.suites.iter().map(|s| p.resolve(s)).collect(),
         _ => bail!("no suite files given and no `suites` in apitest.nova"),
-    }
+    };
+
+    let mut seen = HashSet::new();
+    Ok(files
+        .into_iter()
+        .filter(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())))
+        .collect())
 }
 
-/// Loads every suite of the files to run (see [`suite_files`]).
+/// Fails when two of the `loaded` suites, each paired with its file, share a
+/// name. Suites are known by name alone (in reports, events, harness ids and
+/// the TUI tree), so two of one name would be mixed up.
+///
+/// # Errors
+///
+/// Names the first shared name and the files of both suites.
+fn unique_names<'a>(loaded: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Result<()> {
+    let mut first: HashMap<&str, &Path> = HashMap::new();
+    for (name, file) in loaded {
+        let Some(other) = first.insert(name, file) else {
+            continue;
+        };
+
+        let place = if other == file {
+            format!("in {}", file.display())
+        } else {
+            format!("in {} and {}", other.display(), file.display())
+        };
+        bail!(
+            "two suites are named '{name}', {place}; suites are told apart by name, so rename one (its `Feature:` title, or the name given to `suite(...)`)"
+        );
+    }
+
+    Ok(())
+}
+
+/// Loads every suite of the files to run (see [`suite_files`]), each paired
+/// with its file.
+///
+/// # Errors
+///
+/// Fails when a file cannot be loaded or two suites share a name (see
+/// [`unique_names`]).
+fn load_files(
+    files: &[PathBuf],
+    project: Option<&ProjectConfig>,
+    opts: &LoadOptions,
+) -> Result<Vec<(PathBuf, Vec<Suite>)>> {
+    let mut loaded = vec![];
+    for f in suite_files(files, project)? {
+        let suites = load_suites(&f, opts)?;
+        loaded.push((f, suites));
+    }
+
+    unique_names(
+        loaded
+            .iter()
+            .flat_map(|(f, s)| s.iter().map(move |s| (s.name.as_str(), f.as_path()))),
+    )?;
+    Ok(loaded)
+}
+
+/// Loads every suite of the files to run (see [`load_files`]).
 fn load_all(
     files: &[PathBuf],
     project: Option<&ProjectConfig>,
     opts: &LoadOptions,
 ) -> Result<Vec<Suite>> {
-    let mut suites = vec![];
-    for f in suite_files(files, project)? {
-        suites.extend(load_suites(&f, opts)?);
-    }
-
-    Ok(suites)
+    Ok(load_files(files, project, opts)?
+        .into_iter()
+        .flat_map(|(_, s)| s)
+        .collect())
 }
 
 /// [`load_all`] for a run, which also warns on stderr when `--tags` selected
 /// no scenario, or when no `.feature` file was there to apply it to. Also
-/// returns the file each suite came from, by suite name (see [`origins`]).
+/// returns the file each suite came from, by suite name.
 fn load_tagged(
     files: &[PathBuf],
     project: Option<&ProjectConfig>,
     opts: &LoadOptions,
 ) -> Result<(Vec<Suite>, HashMap<String, PathBuf>)> {
-    let mut suites = vec![];
-    let mut loaded_from = vec![];
+    let loaded = load_files(files, project, opts)?;
     // Scenarios selected from `.feature` files, once one was loaded.
     let mut scenarios = None;
-    for f in suite_files(files, project)? {
-        let loaded = load_suites(&f, opts)?;
+    for (f, suites) in &loaded {
         if f.extension().is_some_and(|e| e == "feature") {
-            *scenarios.get_or_insert(0) += loaded.iter().map(|s| s.tests.len()).sum::<usize>();
+            *scenarios.get_or_insert(0) += suites.iter().map(|s| s.tests.len()).sum::<usize>();
         }
-        loaded_from.extend(loaded.iter().map(|s| (s.name.clone(), f.clone())));
-        suites.extend(loaded);
     }
+
     match (&opts.tags, scenarios) {
         (Some(t), Some(0)) => eprintln!("warning: --tags \"{t}\" selected no scenario"),
         (Some(t), None) => eprintln!(
@@ -530,25 +583,14 @@ fn load_tagged(
         _ => {}
     }
 
-    Ok((suites, origins(loaded_from)))
-}
-
-/// The file of each suite name in `loaded_from`. A name that suites of
-/// two different files share is left out: it names no single file, and
-/// guessing one would open the wrong suite.
-fn origins(loaded_from: Vec<(String, PathBuf)>) -> HashMap<String, PathBuf> {
     let mut origins = HashMap::new();
-    let mut shared = HashSet::new();
-    for (name, file) in loaded_from {
-        if origins.get(&name).is_some_and(|f| *f != file) {
-            shared.insert(name.clone());
-        }
-
-        origins.insert(name, file);
+    let mut suites = vec![];
+    for (f, loaded) in loaded {
+        origins.extend(loaded.iter().map(|s| (s.name.clone(), f.clone())));
+        suites.extend(loaded);
     }
 
-    origins.retain(|name, _| !shared.contains(name));
-    origins
+    Ok((suites, origins))
 }
 
 /// The project whose other suites [`drift::check_targets`] must also look at:
@@ -850,6 +892,11 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
             ..LoadOptions::default()
         },
     )?;
+    unique_names(
+        suites
+            .iter()
+            .map(|s| (s.name.as_str(), args.file.as_path())),
+    )?;
     drift::check_targets(&cfg, &suites, project.as_ref())?;
     let s = pick_suite(suites, args.suite.as_deref())?;
 
@@ -1050,26 +1097,42 @@ fn print_findings(d: &DriftReport) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use clap::CommandFactory as _;
 
     #[test]
-    fn origins_leave_out_names_of_several_files() {
-        let loaded = [
+    fn suites_of_one_name_are_rejected_with_both_files() {
+        let names = |pairs: &'static [(&'static str, &'static str)]| {
+            pairs.iter().map(|&(n, f)| (n, Path::new(f)))
+        };
+
+        assert!(super::unique_names(names(&[("a", "a.rhai"), ("b", "a.rhai")])).is_ok());
+
+        let e = super::unique_names(names(&[
             ("billing", "billing.rhai"),
             ("Checkout", "a.feature"),
             ("Checkout", "b.feature"),
-            ("Checkout", "a.feature"),
-            ("Twice", "twice.feature"),
-            ("Twice", "twice.feature"),
-        ]
-        .map(|(n, f)| (n.to_string(), PathBuf::from(f)));
-        let origins = super::origins(loaded.to_vec());
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("two suites are named 'Checkout', in a.feature and b.feature"),
+            "{e}"
+        );
+        assert!(e.contains("rename one"), "{e}");
 
-        assert_eq!(origins.len(), 2, "{origins:?}");
-        assert_eq!(origins["billing"], PathBuf::from("billing.rhai"));
-        assert_eq!(origins["Twice"], PathBuf::from("twice.feature"));
+        let e = super::unique_names(names(&[("s", "s.js"), ("s", "s.js")]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("named 's', in s.js;"), "{e}");
+    }
+
+    #[test]
+    fn a_file_named_twice_is_loaded_once() {
+        let files = ["a.rhai", "b.rhai", "a.rhai"].map(PathBuf::from);
+        let kept = super::suite_files(&files, None).unwrap();
+        assert_eq!(kept, ["a.rhai", "b.rhai"].map(PathBuf::from));
     }
 
     #[test]

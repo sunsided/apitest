@@ -119,6 +119,35 @@ fn tags_that_select_nothing_are_reported() {
     );
 }
 
+/// Two `.feature` files with one `Feature:` title stop the run before any
+/// suite, naming both files; one file named twice runs once.
+#[test]
+fn suites_of_one_name_stop_the_run() {
+    let project = project("dupes");
+    let feature = "Feature: checkout\n  Scenario: nothing\n    Given \"u\" is an actor on \"svc\" with the bearer token \"t\"\n";
+    for file in ["a.feature", "b.feature"] {
+        std::fs::write(project.0.join(file), feature).unwrap();
+    }
+
+    let both = apitest_run(
+        &project.0,
+        &["a.feature", "b.feature", "--var", "KEY=k-12345678"],
+    );
+    let err = stderr(&both);
+    assert_eq!(both.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("two suites are named 'checkout', in a.feature and b.feature"),
+        "{err}"
+    );
+    assert!(err.contains("rename one"), "{err}");
+
+    let twice = apitest_run(
+        &project.0,
+        &["a.feature", "a.feature", "--var", "KEY=k-12345678"],
+    );
+    assert_eq!(twice.status.code(), Some(0), "{}", stderr(&twice));
+}
+
 /// `--color always` colours output that is not a terminal, and `--color never`
 /// wins over `CLICOLOR_FORCE`.
 #[test]

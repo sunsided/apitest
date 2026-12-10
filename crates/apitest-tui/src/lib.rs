@@ -61,9 +61,9 @@ pub struct Options {
     /// The run configuration, its variables already checked. Each run
     /// gets its own event sink in place of [`RunConfig::events`].
     pub cfg: RunConfig,
-    /// The file each suite was loaded from, by suite name, for `e`. A name
-    /// that suites of several files share is best left out: `e` then says
-    /// so instead of opening one of them.
+    /// The file each suite was loaded from, by suite name, for `e`. A suite
+    /// left out (the CLI rejects names that two suites share, but other
+    /// callers may not) makes `e` say so instead of guessing a file.
     pub files: HashMap<String, PathBuf>,
     /// The directory finished runs are written to; `None` writes nothing
     /// (`--no-history`).
