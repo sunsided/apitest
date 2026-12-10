@@ -7,16 +7,20 @@ use anyhow::{Context as _, Result};
 use clap::ColorChoice;
 
 use apitest::config::ProjectConfig;
+use apitest::contract::SpecSource;
 use apitest::redact::Redactor;
-use apitest::runner::selects_tests;
+use apitest::runner::{RunConfig, selects_tests};
 use apitest::script::LoadOptions;
+use apitest::suite::Suite;
+use apitest_tui::{Loaded, Watch, Watched};
 
 use crate::{
-    Common, drift, extra_project, lifecycle, load_tagged, project_or_below, run_config, use_color,
+    Common, drift, extra_project, lifecycle, load_tagged, project_or_below, run_config,
+    suite_files, use_color,
 };
 
 /// Arguments of `apitest tui`.
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone)]
 pub(crate) struct Args {
     /// Suite files (.rhai, .js, .feature), directories of them, or a directory holding an apitest.nova, or the file itself. Default: `suites` from the config.
     pub(crate) files: Vec<PathBuf>,
@@ -41,6 +45,10 @@ pub(crate) struct Args {
     /// Write no run files.
     #[arg(long, conflicts_with = "history_dir")]
     no_history: bool,
+    /// Start in watch mode: rerun when a suite file, apitest.nova, a .env file
+    /// or a local spec file changes. `w` turns it on and off.
+    #[arg(long)]
+    watch: bool,
 }
 
 /// The directory runs are kept in: `--history-dir`, else `.apitest/runs`
@@ -59,20 +67,18 @@ fn history_dir(args: &Args, project: Option<&ProjectConfig>) -> Option<PathBuf> 
     Some(args.history_dir.clone().unwrap_or_else(default))
 }
 
-/// Loads and checks the suites as `apitest run` does, sets up the project's
-/// `setup:` steps once, runs the UI, and tears them down after it. Reruns in
-/// the UI reuse that setup, as runs after `apitest setup` do.
+/// Loads the project, the run configuration and the suites as `apitest run`
+/// does, checks the variables and drift targets, and names the files watch
+/// mode watches. Watch mode calls it again on a change.
 ///
 /// # Errors
 ///
-/// Fails without a terminal or under a coding agent, and on everything
-/// `apitest run` fails on before its first test.
-pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+/// Fails on everything `apitest run` fails on before its first test.
+fn load(args: &mut Args, redactor: &Redactor) -> Result<(Option<ProjectConfig>, Loaded)> {
     let project = project_or_below(&mut args.common, &args.files)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
-    let history = history_dir(&args, project.as_ref());
-    cfg.only = args.only;
+    cfg.only.clone_from(&args.only);
     if let Some(n) = args.max_parallel {
         cfg.max_parallel = n;
     }
@@ -87,6 +93,81 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     };
     let (suites, files) = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
+    let paths = watched(args, project.as_ref(), &cfg, &suites)?;
+    Ok((
+        project,
+        Loaded {
+            suites,
+            cfg,
+            files,
+            paths,
+        },
+    ))
+}
+
+/// The files watch mode watches: the suite files; and the project's config
+/// file, the `.env` files the configuration reads, and the local spec files
+/// of the suites' pinned contracts and of the drift targets.
+///
+/// # Errors
+///
+/// Fails without suite files, as loading does.
+fn watched(
+    args: &Args,
+    project: Option<&ProjectConfig>,
+    cfg: &RunConfig,
+    suites: &[Suite],
+) -> Result<Watched> {
+    let mut config: Vec<PathBuf> = project
+        .map(|p| {
+            args.common
+                .config
+                .clone()
+                .unwrap_or_else(|| p.root.join("apitest.nova"))
+        })
+        .into_iter()
+        .collect();
+    let env = args.common.request.vars.env_files(project);
+    config.extend(env.into_iter().map(|f| f.path));
+    let pinned = suites.iter().flat_map(|s| &s.contracts);
+    config.extend(
+        pinned
+            .map(|c| c.spec_path.clone())
+            .filter(|p| !p.as_os_str().is_empty()),
+    );
+    let targets = cfg.drift_targets.values().flat_map(|t| t.specs.values());
+    config.extend(targets.filter_map(|s| match s {
+        SpecSource::File(p) => Some(p.clone()),
+        _ => None,
+    }));
+    Ok(Watched {
+        suites: suite_files(&args.files, project)?,
+        config,
+    })
+}
+
+/// Loads and checks the suites as `apitest run` does, sets up the project's
+/// `setup:` steps once, runs the UI, and tears them down after it. Reruns in
+/// the UI reuse that setup, as runs after `apitest setup` do, also after watch
+/// mode reloaded the configuration.
+///
+/// # Errors
+///
+/// Fails without a terminal or under a coding agent, and on everything
+/// `apitest run` fails on before its first test.
+pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    let (project, loaded) = load(&mut args, redactor)?;
+    let history = history_dir(&args, project.as_ref());
+    let Loaded {
+        suites,
+        cfg,
+        files,
+        paths,
+    } = loaded;
+    let reload = {
+        let (mut args, redactor) = (args.clone(), redactor.clone());
+        Box::new(move || load(&mut args, &redactor).map(|(_, l)| l))
+    };
 
     let color = use_color(color, &std::io::stdout());
     let session = if suites.iter().any(|s| selects_tests(s, &cfg)) {
@@ -115,6 +196,11 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
             .as_ref()
             .map(|p| p.tui.regression.clone())
             .unwrap_or_default(),
+        watch: Some(Watch {
+            on: args.watch,
+            paths,
+            reload,
+        }),
     })
     .await;
     let torn_down = match session {

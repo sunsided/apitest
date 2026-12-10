@@ -9,7 +9,8 @@
 //! flowchart LR
 //!     keys[key reader thread] -->|KeyEvent| loop[event loop]
 //!     run[run task: observe_run] -->|Event| loop
-//!     loop -->|Action::Run| run
+//!     watcher[notify watcher] -->|changed path| loop
+//!     loop -->|Action::Run, a watch rerun| run
 //!     loop -->|draw| screen[terminal]
 //! ```
 
@@ -26,8 +27,9 @@ mod terminal;
 mod timings;
 mod tree;
 mod ui;
+mod watch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,13 +39,16 @@ use anyhow::{Result, bail};
 use apitest::config::Regression;
 use apitest::events::Event;
 use apitest::interactive::{InteractivePolicy, under_agent};
-use apitest::runner::RunConfig;
+use apitest::runner::{RunConfig, Selection};
 use apitest::suite::Suite;
 
 use app::{Action, App};
 use baseline::Thresholds;
 use driver::{ActiveRun, Runner};
 use terminal::{Console, Screen};
+use watch::{Debounce, Watcher, until};
+
+pub use watch::Watched;
 
 /// How often the screen redraws without an event, for spinners and
 /// elapsed times.
@@ -76,6 +81,139 @@ pub struct Options {
     /// When a duration counts as changed against its baseline
     /// (`tui.regression` in `apitest.nova`).
     pub regression: Regression,
+    /// Watch mode; `None` leaves it out.
+    pub watch: Option<Watch>,
+}
+
+/// Watch mode's inputs.
+pub struct Watch {
+    /// Whether it starts on (`--watch`); `w` toggles it.
+    pub on: bool,
+    /// The files to watch.
+    pub paths: Watched,
+    /// Loads the configuration and the suites again, as at the start, and
+    /// checks the variables.
+    pub reload: Box<dyn FnMut() -> Result<Loaded>>,
+}
+
+/// What a reload of watch mode loaded.
+pub struct Loaded {
+    /// The suites, as [`Options::suites`].
+    pub suites: Vec<Suite>,
+    /// The run configuration, as [`Options::cfg`].
+    pub cfg: RunConfig,
+    /// The file of each suite, as [`Options::files`].
+    pub files: HashMap<String, PathBuf>,
+    /// The files to watch from now on.
+    pub paths: Watched,
+}
+
+/// Watch mode in the event loop.
+struct Watching {
+    /// Reloads; `None` without watch mode.
+    reload: Option<Box<dyn FnMut() -> Result<Loaded>>>,
+    /// The files watched.
+    paths: Watched,
+    /// The `notify` watcher and its channel.
+    watcher: Watcher,
+    /// Turns a burst of changes into one.
+    debounce: Debounce,
+    /// Changes that wait for the cancelled run to end.
+    queued: BTreeSet<PathBuf>,
+}
+
+impl Watching {
+    /// Watch mode without a reload: `w` says it is not available.
+    fn off() -> Self {
+        Self {
+            reload: None,
+            paths: Watched::default(),
+            watcher: Watcher::default(),
+            debounce: Debounce::new(watch::WINDOW),
+            queued: BTreeSet::new(),
+        }
+    }
+
+    /// Starts or stops the watcher as `app` says watch mode is. Changes not
+    /// acted on yet are dropped when it goes off.
+    fn follow(&mut self, app: &mut App) {
+        if app.watch != Some(true) {
+            self.watcher.stop();
+            self.debounce.take();
+            self.queued.clear();
+            return;
+        }
+
+        if let Err(e) = self.watcher.start(&self.paths) {
+            app.watch = Some(false);
+            app.notice = Some(format!("watch mode failed: {e:#}"));
+        }
+    }
+
+    /// The debounced changes are due: they cancel the `active` run and
+    /// wait for it to end, or without one rerun now. Quitting drops them.
+    fn changed(
+        &mut self,
+        app: &mut App,
+        active: Option<&ActiveRun>,
+        runner: &mut Runner,
+    ) -> Option<ActiveRun> {
+        self.queued.extend(self.debounce.take());
+        match active {
+            // Quitting waits for this run; a rerun would not be seen.
+            _ if app.quitting => {
+                self.queued.clear();
+                None
+            }
+            Some(run) => {
+                run.cancel.cancel();
+                app.notice = Some("files changed: stopping the run to rerun".into());
+                None
+            }
+            None => self.rerun(app, runner),
+        }
+    }
+
+    /// Reloads and starts the run the queued changes call for, if any: the
+    /// changed suites, or everything selected after a configuration change.
+    /// A failing reload leaves a notice and starts nothing.
+    fn rerun(&mut self, app: &mut App, runner: &mut Runner) -> Option<ActiveRun> {
+        if self.queued.is_empty() || app.done() {
+            return None;
+        }
+
+        let changed = std::mem::take(&mut self.queued);
+        let reload = self.reload.as_mut()?;
+        let loaded = reload().and_then(|l| Ok((ready(l.cfg)?.1, l.suites, l.files, l.paths)));
+        let (cfg, suites, files, paths) = match loaded {
+            Ok(l) => l,
+            Err(e) => {
+                let e = runner.cfg.redactor.redact(&format!("{e:#}"));
+                app.notice = Some(format!("not rerun: {e}"));
+                return None;
+            }
+        };
+
+        let only = Some(watch::suites_of(&changed, &files))
+            .filter(|names| self.paths.only_suites(&changed) && !names.is_empty());
+        app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
+        *runner = Runner::new(suites, cfg);
+        self.paths = paths;
+        self.follow(app);
+
+        let Action::Run(select) = app.rerun(app.base.clone()) else {
+            return None;
+        };
+        let run = runner.start(select, only.as_ref());
+        app.run_started(Instant::now());
+        let names: Vec<String> = changed
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        app.notice = Some(format!("changed: {}", names.join(", ")));
+        Some(run)
+    }
 }
 
 /// Fails unless stdin and stdout are terminals and no coding agent runs
@@ -113,26 +251,20 @@ fn refusal(terminal: bool, agent: bool) -> Result<()> {
 /// conflicting selection in `cfg`, or when the terminal fails.
 pub async fn run(opts: Options) -> Result<()> {
     preflight()?;
-    let (mut app, runner) = prepare(opts)?;
+    let (mut app, mut runner, mut watching) = prepare(opts)?;
     let mut screen = Screen::enter()?;
-    let result = event_loop(&mut screen, &mut app, &runner).await;
+    let result = event_loop(&mut screen, &mut app, &mut runner, &mut watching).await;
     screen.leave()?;
     result
 }
 
-/// The UI's first state and the runner of `opts`, the terminal left to the
-/// UI: tests that would ask the person at it skip instead.
+/// The UI's first state, the runner of `opts` and its watch mode.
 ///
 /// # Errors
 ///
 /// Fails on a conflicting selection in the configuration.
-fn prepare(opts: Options) -> Result<(App, Runner)> {
-    let mut cfg = opts.cfg;
-    let base = cfg.selection()?;
-    if cfg.interactive == InteractivePolicy::Ask {
-        cfg.interactive = InteractivePolicy::Skip;
-    }
-
+fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
+    let (base, cfg) = ready(opts.cfg)?;
     let mut app = App::new(base, opts.files);
     if let Some(dir) = opts.history {
         let basis = opts.suites.iter().map(|s| s.name.clone()).collect();
@@ -140,13 +272,43 @@ fn prepare(opts: Options) -> Result<(App, Runner)> {
     }
 
     app.tags = opts.tags;
-    Ok((app, Runner::new(opts.suites, cfg)))
+    let mut watching = Watching::off();
+    if let Some(w) = opts.watch {
+        app.watch = Some(w.on);
+        watching.reload = Some(w.reload);
+        watching.paths = w.paths;
+    }
+
+    Ok((app, Runner::new(opts.suites, cfg), watching))
 }
 
-/// Draws, reads keys and run events, and starts runs, until the user quits.
-async fn event_loop(screen: &mut impl Console, app: &mut App, runner: &Runner) -> Result<()> {
-    let mut active = Some(runner.start(app.base.clone()));
+/// `cfg` and its selection, with the terminal left to the UI: tests that
+/// would ask the person at it skip instead.
+///
+/// # Errors
+///
+/// Fails on a conflicting selection.
+fn ready(mut cfg: RunConfig) -> Result<(Selection, RunConfig)> {
+    let base = cfg.selection()?;
+    if cfg.interactive == InteractivePolicy::Ask {
+        cfg.interactive = InteractivePolicy::Skip;
+    }
+
+    Ok((base, cfg))
+}
+
+/// Draws, reads keys, run events and changed files, and starts runs,
+/// until the user quits. A change during a run cancels it, and the rerun
+/// starts once the run, its cleanups and the run fixtures' teardown ended.
+async fn event_loop(
+    screen: &mut impl Console,
+    app: &mut App,
+    runner: &mut Runner,
+    watch: &mut Watching,
+) -> Result<()> {
+    let mut active = Some(runner.start(app.base.clone(), None));
     app.run_started(Instant::now());
+    watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
     while !app.done() {
         screen.draw(app, Instant::now())?;
@@ -156,9 +318,10 @@ async fn event_loop(screen: &mut impl Console, app: &mut App, runner: &Runner) -
                 match app.on_key(key) {
                     Action::None => {}
                     Action::Run(select) => {
-                        active = Some(runner.start(select));
+                        active = Some(runner.start(select, None));
                         app.run_started(Instant::now());
                     }
+                    Action::Watch => watch.follow(app),
                     Action::Edit(path) => {
                         if let Err(e) = screen.edit(&path) {
                             app.notice = Some(format!("{e:#}"));
@@ -169,6 +332,17 @@ async fn event_loop(screen: &mut impl Console, app: &mut App, runner: &Runner) -
             event = next_event(active.as_mut()) => {
                 if fold(app, active.as_mut(), event) && let Some(run) = active.take() {
                     app.run_done(run.task.await);
+                    active = watch.rerun(app, runner);
+                }
+            }
+            Some(path) = watch.watcher.rx.recv() => {
+                if app.watch == Some(true) {
+                    watch.debounce.add(path, Instant::now());
+                }
+            }
+            () = until(watch.debounce.deadline()) => {
+                if let Some(run) = watch.changed(app, active.as_ref(), runner) {
+                    active = Some(run);
                 }
             }
             _ = tick.tick() => {}
@@ -235,6 +409,10 @@ mod tests {
         frames: Vec<String>,
         /// The files `e` asked to open.
         edits: Vec<PathBuf>,
+        /// Where a [`touch`] key sends its path, as the watcher would.
+        changes: Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>,
+        /// The paths [`touch`] keys stand for, by number.
+        touched: Vec<PathBuf>,
     }
 
     impl Scripted {
@@ -244,6 +422,8 @@ mod tests {
                 script: script.iter().copied().collect(),
                 frames: vec![],
                 edits: vec![],
+                changes: None,
+                touched: vec![],
             }
         }
 
@@ -262,15 +442,22 @@ mod tests {
         }
 
         /// The next scripted key once the last frame shows its cue: until
-        /// then pending, and polled again after the next redraw.
+        /// then pending, and polled again after the next redraw. A
+        /// [`touch`] key is not passed on: it changes its file instead.
         async fn next_key(&mut self) -> Option<KeyEvent> {
-            let (cue, key) = *self.script.front()?;
-            if !self.frames.last().is_some_and(|f| f.contains(cue)) {
-                std::future::pending::<()>().await;
-            }
+            loop {
+                let (cue, key) = *self.script.front()?;
+                if !self.frames.last().is_some_and(|f| f.contains(cue)) {
+                    std::future::pending::<()>().await;
+                }
 
-            self.script.pop_front();
-            Some(key)
+                self.script.pop_front();
+                let KeyCode::F(n) = key.code else {
+                    return Some(key);
+                };
+                let path = watch::absolute(&self.touched[usize::from(n)]);
+                self.changes.as_ref().unwrap().send(path).unwrap();
+            }
         }
 
         /// Records `path` and fails, as without an editor.
@@ -283,6 +470,13 @@ mod tests {
     /// A key press of `code` without modifiers.
     fn code(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Stands for a change of the console's `touched[n]`, which the
+    /// console sends to the event loop as the watcher would. No `F` key is
+    /// bound.
+    fn touch(n: u8) -> KeyEvent {
+        code(KeyCode::F(n))
     }
 
     /// Suite `s`, with a run fixture whose teardown fails, a test with
@@ -324,16 +518,19 @@ mod tests {
             history: None,
             tags: None,
             regression: Regression::default(),
+            watch: None,
         }
     }
 
     /// Runs the event loop on `console` until it ends, or fails the test
     /// after 20 s with the last frame.
     async fn drive(console: &mut Scripted, opts: Options) -> (App, Result<()>) {
-        let (mut app, runner) = prepare(opts).unwrap();
+        let (mut app, mut runner, mut watching) = prepare(opts).unwrap();
+        watching.debounce = Debounce::new(Duration::from_millis(20));
+        console.changes = Some(watching.watcher.tx.clone());
         let ended = tokio::time::timeout(
             Duration::from_secs(20),
-            event_loop(console, &mut app, &runner),
+            event_loop(console, &mut app, &mut runner, &mut watching),
         )
         .await;
         let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
@@ -534,6 +731,223 @@ mod tests {
         ] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }
+    }
+
+    /// What loading suites `suites` from `<name>.rhai` files in `dir` with
+    /// `apitest.nova` there would give, with a cancel grace of 10 ms.
+    fn loaded(dir: &Path, suites: Vec<Suite>) -> Loaded {
+        let files: HashMap<String, PathBuf> = suites
+            .iter()
+            .map(|s| (s.name.clone(), dir.join(format!("{}.rhai", s.name))))
+            .collect();
+        let cfg = RunConfig {
+            cancel_grace: Duration::from_millis(10),
+            ..RunConfig::default()
+        };
+        Loaded {
+            suites,
+            cfg,
+            paths: Watched {
+                suites: files.values().cloned().collect(),
+                config: vec![dir.join("apitest.nova")],
+            },
+            files,
+        }
+    }
+
+    /// Options for `suites` in `dir` (see [`loaded`]) with watch mode on,
+    /// reloading with `reload`.
+    fn watching(
+        dir: &Path,
+        suites: Vec<Suite>,
+        reload: impl FnMut() -> Result<Loaded> + 'static,
+    ) -> Options {
+        let Loaded {
+            suites,
+            cfg,
+            files,
+            paths,
+        } = loaded(dir, suites);
+        Options {
+            suites,
+            cfg,
+            files,
+            history: None,
+            tags: None,
+            regression: Regression::default(),
+            watch: Some(Watch {
+                on: true,
+                paths,
+                reload: Box::new(reload),
+            }),
+        }
+    }
+
+    /// Suites `a` and `b`, one passing test each.
+    fn two() -> Vec<Suite> {
+        ["a", "b"]
+            .into_iter()
+            .map(|n| Suite::new(n).test("t", |_cx| async { Ok(()) }))
+            .collect()
+    }
+
+    /// Two changes of `a.rhai` in a burst reload once and rerun suite `a`
+    /// alone. That run has selection `All` but not every suite, so its run
+    /// file can't be a baseline, while the first run's can.
+    #[tokio::test]
+    async fn a_changed_suite_file_reruns_that_suite_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut opts = watching(&dir, two(), {
+            let (reloads, dir) = (reloads.clone(), dir.clone());
+            move || {
+                reloads.set(reloads.get() + 1);
+                Ok(loaded(&dir, two()))
+            }
+        });
+        opts.history = Some(dir.join("runs"));
+        let mut console = Scripted::new(&[
+            ("run #1 · passed", touch(0)),
+            ("", touch(0)),
+            ("run #2 · passed", key('q')),
+        ]);
+        console.touched = vec![dir.join("a.rhai")];
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert_eq!(reloads.get(), 1);
+        assert_eq!(app.run.number, 2);
+        assert!(console.showed("w watch: on"));
+        assert!(console.showed("passed    1 suite "));
+        let basis: BTreeSet<String> = ["a".into(), "b".into()].into();
+        let runs = history::run_files(&dir.join("runs")).unwrap();
+        let files: Vec<history::RunFile> = runs
+            .iter()
+            .map(|n| {
+                serde_json::from_str(&std::fs::read_to_string(dir.join("runs").join(n)).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let (full, watched): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.suites == basis);
+        assert_eq!((full.len(), watched.len()), (1, 1));
+        assert_eq!(baseline::unusable(full[0], &basis), None);
+        assert_eq!(watched[0].suites, ["a".to_string()].into());
+        assert_eq!(watched[0].selection, history::RecordedSelection::All);
+        assert_eq!(
+            baseline::unusable(watched[0], &basis).as_deref(),
+            Some("not a full run: the suite set differs")
+        );
+    }
+
+    /// A changed `apitest.nova` reloads and reruns every suite, with what
+    /// the reload loaded; a failing reload says why, masked, and runs
+    /// nothing. With `w` off, changes are ignored.
+    #[tokio::test]
+    async fn a_changed_config_reloads_and_reruns_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let redactor = apitest::Redactor::default();
+        redactor.secret("hunter2-secret");
+        let mut opts = watching(&dir, two(), {
+            let (reloads, dir, redactor) = (reloads.clone(), dir.clone(), redactor.clone());
+            move || {
+                reloads.set(reloads.get() + 1);
+                if reloads.get() > 1 {
+                    bail!("variable API_USER is not set (hunter2-secret)");
+                }
+
+                let mut suites = two();
+                let a = suites.remove(0).test("added", |_cx| async { Ok(()) });
+                suites.insert(0, a);
+                let mut l = loaded(&dir, suites);
+                l.cfg.redactor = redactor.clone();
+                Ok(l)
+            }
+        });
+        opts.cfg.redactor = redactor;
+        let mut console = Scripted::new(&[
+            ("run #1 · passed", touch(0)),
+            ("run #2 · passed", touch(0)),
+            ("not rerun: variable API_USER is not set (***)", key('w')),
+            ("w watch: off", touch(0)),
+            ("", key('a')),
+            ("run #3 · passed", key('q')),
+        ]);
+        console.touched = vec![dir.join("apitest.nova")];
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert_eq!(reloads.get(), 2);
+        assert_eq!(app.run.number, 3);
+        for shown in ["run #2 · passed · 3/3", "changed: apitest.nova", "added"] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+    }
+
+    /// A change while a test runs cancels the run; its cleanup runs before
+    /// the rerun starts the test again.
+    #[tokio::test]
+    async fn a_change_during_a_run_cancels_it_before_the_rerun() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+        let suite = {
+            let log = log.clone();
+            move || {
+                let log = log.clone();
+                vec![Suite::new("s").test("slow", move |cx| {
+                    let log = log.clone();
+                    async move {
+                        let first = {
+                            let mut l = log.lock().unwrap();
+                            l.push("start");
+                            l.len() == 1
+                        };
+                        let cleanup = log.clone();
+                        cx.defer("note", move |_| async move {
+                            cleanup.lock().unwrap().push("cleanup");
+                            Ok(())
+                        });
+                        if first {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        Ok(())
+                    }
+                })]
+            }
+        };
+        let mut opts = watching(&dir, suite(), {
+            let dir = dir.clone();
+            move || Ok(loaded(&dir, suite()))
+        });
+        opts.history = Some(dir.join("runs"));
+        let mut console = Scripted::new(&[
+            // A running test shows its elapsed time so far.
+            ("ms…", touch(0)),
+            ("run #2 · passed", key('q')),
+        ]);
+        console.touched = vec![dir.join("s.rhai")];
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["start", "cleanup", "start", "cleanup"]
+        );
+        let outcomes: Vec<RunOutcome> = history::run_files(&dir.join("runs"))
+            .unwrap()
+            .iter()
+            .map(|n| {
+                let text = std::fs::read_to_string(dir.join("runs").join(n)).unwrap();
+                serde_json::from_str::<history::RunFile>(&text)
+                    .unwrap()
+                    .outcome
+            })
+            .collect();
+        assert_eq!(outcomes, [RunOutcome::Cancelled, RunOutcome::Passed]);
+        assert!(console.showed("files changed: stopping the run to rerun"));
     }
 
     /// Without more keys the loop stops with an error instead of spinning.

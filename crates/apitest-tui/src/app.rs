@@ -26,6 +26,8 @@ pub(crate) enum Action {
     Run(Selection),
     /// Open this file in the editor.
     Edit(PathBuf),
+    /// Watch mode went on or off.
+    Watch,
 }
 
 /// The UI's state.
@@ -44,7 +46,7 @@ pub(crate) struct App {
     /// The history's run files; none while history is off.
     pub(crate) runs: Runs,
     /// The names of the loaded suites: a full run covers exactly these.
-    basis: BTreeSet<String>,
+    pub(crate) basis: BTreeSet<String>,
     /// When a duration counts as changed.
     pub(crate) thresholds: Thresholds,
     /// What the shown run is compared with.
@@ -71,6 +73,8 @@ pub(crate) struct App {
     pub(crate) quitting: bool,
     /// A notice for the status line.
     pub(crate) notice: Option<String>,
+    /// Whether watch mode is on; `None` without it.
+    pub(crate) watch: Option<bool>,
     /// Set once the user quit.
     quit: bool,
 }
@@ -110,6 +114,7 @@ impl App {
             help: false,
             quitting: false,
             notice: None,
+            watch: None,
             quit: false,
         }
     }
@@ -162,6 +167,7 @@ impl App {
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Char('a') => return self.rerun(self.base.clone()),
                 KeyCode::Char('b') => self.pin(self.shown_file().as_deref()),
+                KeyCode::Char('w') => return self.toggle_watch(),
                 KeyCode::Esc => self.close(),
                 _ => {}
             },
@@ -178,6 +184,25 @@ impl App {
 
         self.notice = Some(format!("suite {suite} has no single file to open"));
         Action::None
+    }
+
+    /// `w`: turns watch mode on or off.
+    fn toggle_watch(&mut self) -> Action {
+        let Some(on) = &mut self.watch else {
+            self.notice = Some("watch mode is not available".into());
+            return Action::None;
+        };
+
+        *on = !*on;
+        self.notice = Some(format!("watch mode {}", if *on { "on" } else { "off" }));
+        Action::Watch
+    }
+
+    /// Watch mode loaded the suites `basis` again, from `files`: they are
+    /// what a full run covers from now on.
+    pub(crate) fn reloaded(&mut self, basis: BTreeSet<String>, files: HashMap<String, PathBuf>) {
+        self.basis = basis;
+        self.files = files;
     }
 
     /// `q`: quits, or during a run quits once the run finished.
@@ -515,6 +540,22 @@ pub(crate) mod tests {
         app.on_event(&finished(RunOutcome::Failed), now);
         app.run_done(Ok(vec![]));
         assert!(app.done());
+    }
+
+    #[test]
+    fn w_toggles_watch_mode_where_there_is_one() {
+        let mut app = App::new(Selection::All, HashMap::new());
+        assert_eq!(app.on_key(key('w')), Action::None);
+        assert_eq!(app.notice.as_deref(), Some("watch mode is not available"));
+
+        app.watch = Some(false);
+        assert_eq!(app.on_key(key('w')), Action::Watch);
+        assert_eq!(
+            (app.watch, app.notice.as_deref()),
+            (Some(true), Some("watch mode on"))
+        );
+        assert_eq!(app.on_key(key('w')), Action::Watch);
+        assert_eq!(app.watch, Some(false));
     }
 
     #[test]

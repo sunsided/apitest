@@ -16,6 +16,7 @@ publish = false
 apitest = { workspace = true, features = ["diagnostics"] }
 anyhow.workspace = true
 hdrhistogram = { version = "7.6", default-features = false }
+notify = "8"
 tokio.workspace = true
 ratatui = "0.30"
 serde.workspace = true

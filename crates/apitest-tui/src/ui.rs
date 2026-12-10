@@ -82,7 +82,7 @@ fn run_status(run: &RunInfo, now: Instant) -> Vec<Span<'static>> {
 
 /// The key bar, and a notice on the right if there is one.
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let bar = format!(" {}", keys::bar(keys::RUN_TAB));
+    let bar = format!(" {}", keys::bar(keys::RUN_TAB, app.watch));
     f.render_widget(Paragraph::new(bar.dim()), area);
     if let Some(n) = &app.notice {
         let notice = Line::from(format!("{n} ").yellow()).right_aligned();

@@ -1,10 +1,12 @@
 //! Starting runs: each one a fresh run of the selected tests on a task of
 //! its own, with its own event sink, as `apitest run` would run them.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::task::{JoinError, JoinHandle};
 
+use apitest::Cancel;
 use apitest::events::{EventReceiver, EventSink, observe_run};
 use apitest::runner::{RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite};
 use apitest::suite::Suite;
@@ -18,7 +20,7 @@ pub(crate) struct Runner {
     /// The suites, shared with every run task.
     suites: Arc<Vec<Suite>>,
     /// The configuration each run starts from.
-    cfg: RunConfig,
+    pub(crate) cfg: RunConfig,
 }
 
 /// A run in progress.
@@ -28,6 +30,8 @@ pub(crate) struct ActiveRun {
     pub(crate) rx: EventReceiver,
     /// The task running it.
     pub(crate) task: JoinHandle<Vec<String>>,
+    /// Stops it; its cleanups still run.
+    pub(crate) cancel: Cancel,
 }
 
 impl Runner {
@@ -39,23 +43,36 @@ impl Runner {
         }
     }
 
-    /// Starts a run of the tests `select` picks. Suite and run fixtures,
-    /// hooks and the drift check run again, so a rerun behaves like
+    /// Starts a run of the tests `select` picks, in the suites named
+    /// `only`, or in every suite without it. Suite and run fixtures, hooks
+    /// and the drift check run again, so a rerun behaves like
     /// `apitest run`.
-    pub(crate) fn start(&self, select: Selection) -> ActiveRun {
+    pub(crate) fn start(&self, select: Selection, only: Option<&BTreeSet<String>>) -> ActiveRun {
         let (sink, rx) = EventSink::new();
         let mut cfg = self.cfg.clone();
         cfg.only.clear();
         cfg.select = select;
         cfg.events = Some(sink);
+        // A token of its own: cancelling this run must not cancel the next.
+        cfg.cancel = Cancel::default();
+        let cancel = cfg.cancel.clone();
 
-        let suites = self.suites.clone();
+        let suites = match only {
+            Some(names) => Arc::new(
+                self.suites
+                    .iter()
+                    .filter(|s| names.contains(&s.name))
+                    .cloned()
+                    .collect(),
+            ),
+            None => self.suites.clone(),
+        };
         let task = tokio::spawn(async move {
             let (owned, c) = (suites.clone(), cfg.clone());
             observe_run(&suites, &cfg, async move { run_all(&owned, &c).await }).await
         });
 
-        ActiveRun { rx, task }
+        ActiveRun { rx, task, cancel }
     }
 }
 
@@ -114,7 +131,7 @@ mod tests {
     /// Every event of a run of `select` in `suite`.
     async fn run_events(suite: Suite, select: Selection) -> Vec<Event> {
         let runner = Runner::new(vec![suite], RunConfig::default());
-        let mut run = runner.start(select);
+        let mut run = runner.start(select, None);
         let mut out = vec![];
         while let Some(e) = run.rx.recv().await {
             let last = matches!(e, Event::RunFinished { .. });

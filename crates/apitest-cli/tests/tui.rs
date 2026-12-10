@@ -39,17 +39,19 @@ fn project(name: &str, config: &str) -> Project {
         format!("suites:\n  - ok.rhai\n{config}"),
     )
     .unwrap();
-    std::fs::write(
-        dir.join("ok.rhai"),
-        r#"
-        let s = suite("ok");
-        s.test("passes", |cx| {});
-        s
-        "#,
-    )
-    .unwrap();
-
+    write_suite(&dir, &["passes"]);
     Project(dir)
+}
+
+/// Writes `ok.rhai` in `dir`: suite `ok` with a passing test of each name.
+fn write_suite(dir: &Path, tests: &[&str]) {
+    let mut text = String::from("let s = suite(\"ok\");\n");
+    for t in tests {
+        text.extend(["s.test(\"", t, "\", |cx| {});\n"]);
+    }
+
+    text += "s\n";
+    std::fs::write(dir.join("ok.rhai"), text).unwrap();
 }
 
 /// Steps that log `setup` and `teardown`. `echo x>>file` reads the same in
@@ -193,10 +195,28 @@ fn wait_for(out: &std::sync::Mutex<Vec<u8>>, needle: &str) {
     }
 }
 
+/// The exit status of `child`, or fails the test after 60 s.
+#[cfg(target_os = "linux")]
+fn wait_exit(child: &mut Killed) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            return status;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "apitest tui didn't quit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// In a pseudo-terminal of util-linux `script`, 100 by 30, the UI runs
 /// the suite, writes the run to the default history directory and says
-/// where, `e` hands the terminal to `$VISUAL` and takes it back, and `q`
-/// quits; the setup is torn down after.
+/// where, reruns it in watch mode once the suite file changed, `e` hands
+/// the terminal to `$VISUAL` and takes it back, and `q` quits; the setup is
+/// torn down after.
 #[cfg(target_os = "linux")]
 #[test]
 fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
@@ -213,7 +233,7 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
 
     let p = project("pty", STEPS);
     let shell = format!(
-        "stty cols 100 rows 30; exec '{}' tui",
+        "stty cols 100 rows 30; exec '{}' tui --watch",
         env!("CARGO_BIN_EXE_apitest")
     );
     let mut child = Killed(
@@ -240,32 +260,25 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
     let mut stdin = child.0.stdin.take().unwrap();
 
     wait_for(&out, "passed");
+    write_suite(&p.0, &["passes", "added"]);
+    // The new test's row: watch mode loaded the suite again and reran it.
+    wait_for(&out, "added");
     stdin.write_all(b"e").unwrap();
     // Back from the editor: the alternate screen again, cleared.
     wait_for(&out, "\x1b[?1049h\x1b[2J");
     stdin.write_all(b"q").unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-
-        assert!(
-            std::time::Instant::now() < deadline,
-            "apitest tui didn't quit"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
+    let status = wait_exit(&mut child);
     reader.join().unwrap();
 
     let seen = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
     assert!(status.success(), "{status}: {seen:?}");
     assert!(seen.contains("run #1"), "{seen:?}");
+    assert!(seen.contains("w watch: on"), "{seen:?}");
     assert!(seen.contains("runs are kept in .apitest/runs"), "{seen:?}");
     assert_eq!(p.log(), ["setup", "teardown"]);
-    // The run's file, next to apitest.nova.
+    // The runs' files, next to apitest.nova.
     let runs: Vec<_> = std::fs::read_dir(p.0.join(".apitest/runs"))
         .unwrap()
         .collect();
-    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs.len(), 2, "{runs:?}");
 }
