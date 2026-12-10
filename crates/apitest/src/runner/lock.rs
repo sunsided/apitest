@@ -64,6 +64,9 @@ pub fn update_lockfile(
 /// [`update_lockfile`] for a run the runner drives itself: a refusal becomes
 /// a note of the last report, a failed write one of its teardown errors.
 pub(super) fn update_lockfile_into(cfg: &RunConfig, suites: &[Suite], reports: &mut [SuiteReport]) {
+    // Not partial beyond `cfg`: `run_suite` and `run_suites` run every test
+    // of their suites but what `cfg.only` / `cfg.select` leave out, which
+    // `update_lockfile` checks itself.
     let outcome = update_lockfile(cfg, suites, reports, false);
     let Some(last) = reports.last_mut() else {
         return;
@@ -114,8 +117,9 @@ fn refusal(cfg: &RunConfig, reports: &[SuiteReport]) -> Option<String> {
 /// Spec paths are recorded relative to the lockfile's directory. Does nothing
 /// without contracts.
 ///
-/// Processes that update the same lockfile at once (nextest runs one per test)
-/// take turns, so none overwrites the usage another just recorded.
+/// Processes that update the same lockfile at once (the processes of a
+/// nextest run, one per test, or separate `apitest run` invocations) take
+/// turns, so none overwrites the usage another just recorded.
 ///
 /// # Errors
 ///
@@ -147,8 +151,8 @@ fn write_lockfile(path: &Path, contracts: &[Arc<Contract>], keep_usage: bool) ->
 /// until the returned file is dropped.
 ///
 /// The lock sits on a file in the temp directory named after the lockfile's
-/// absolute path: the lockfile itself is replaced by a rename on every update,
-/// which a lock on it would not survive.
+/// absolute path: the lockfile itself is replaced by a rename on every write
+/// ([`Lockfile::save`]), which a lock on it would not survive.
 fn lockfile_turn(path: &Path) -> std::io::Result<std::fs::File> {
     let key = crate::auth::digest(&std::path::absolute(path)?.display().to_string());
     let file = std::fs::OpenOptions::new()
