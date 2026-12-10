@@ -1269,15 +1269,18 @@ const SIGNING_SECRET: &[u8] = b"a-shared-signing-secret";
 
 /// A server that signs its responses (RFC 9421, hmac-sha256) over the status
 /// and the request's method and query: correctly at `/signed`, with another
-/// key at `/forged`.
-async fn signing_server() -> TestServer {
+/// key at `/forged`, and with a `keyid` it publishes nowhere at `/other-kid`.
+/// `/jwks.json` publishes the key as an `oct` JWK and counts its fetches.
+async fn signing_server() -> (TestServer, Arc<AtomicUsize>) {
     use apitest::digest::{Algorithm, base64, hmac};
     use axum::http::{Method, Uri};
     use axum::routing::get;
 
-    let handler = |key: &'static [u8]| {
+    let handler = |key: &'static [u8], keyid: &'static str| {
         move |method: Method, uri: Uri| async move {
-            let params = r#"("@status" "@method";req "@query";req);created=1700000000;keyid="k";alg="hmac-sha256""#;
+            let params = format!(
+                r#"("@status" "@method";req "@query";req);created=1700000000;keyid="{keyid}";alg="hmac-sha256""#
+            );
             let query = uri.query().unwrap_or_default();
             let base = format!(
                 "\"@status\": 200\n\"@method\";req: {method}\n\"@query\";req: ?{query}\n\"@signature-params\": {params}"
@@ -1289,13 +1292,23 @@ async fn signing_server() -> TestServer {
             ]
         }
     };
-    TestServer::axum(
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counter = fetches.clone();
+    let jwks = move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let k = data_encoding::BASE64URL_NOPAD.encode(SIGNING_SECRET);
+        async move { axum::Json(json!({ "keys": [{ "kty": "oct", "kid": "k", "k": k }] })) }
+    };
+    let srv = TestServer::axum(
         axum::Router::new()
-            .route("/signed", get(handler(SIGNING_SECRET)))
-            .route("/forged", get(handler(b"another-key"))),
+            .route("/signed", get(handler(SIGNING_SECRET, "k")))
+            .route("/forged", get(handler(b"another-key", "k")))
+            .route("/other-kid", get(handler(SIGNING_SECRET, "nobody")))
+            .route("/jwks.json", get(jwks)),
     )
     .await
-    .unwrap()
+    .unwrap();
+    (srv, fetches)
 }
 
 /// The JavaScript half of [`responses_verify_signatures_with_the_run_keys`].
@@ -1334,7 +1347,7 @@ const SIGNATURE_RHAI: &str = r#"
 /// JavaScript and Rhai; the signature base covers the query as sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_verify_signatures_with_the_run_keys() {
-    let srv = signing_server().await;
+    let (srv, _) = signing_server().await;
     let mut c = RunConfig::new(srv.base_url())
         .var("SIG_SECRET", apitest::digest::base64(SIGNING_SECRET))
         .quiet(true);
@@ -1349,17 +1362,20 @@ async fn responses_verify_signatures_with_the_run_keys() {
                 .query("a", 1)
                 .await?
                 .verify_signature_with_run_keys()
+                .await
         })
         .test("forged", |cx| async move {
             cx.request("GET", "/forged")
                 .query("a", 1)
                 .await?
                 .verify_signature_with_run_keys()
+                .await
         })
         .test("masked", |cx| async move {
             cx.request("GET", "/signed")
                 .await?
-                .verify_signature_with_run_keys()?;
+                .verify_signature_with_run_keys()
+                .await?;
             bail!("secret {}", cx.env("SIG_SECRET")?)
         });
     let here = std::path::Path::new(".");
@@ -1391,6 +1407,75 @@ async fn responses_verify_signatures_with_the_run_keys() {
             failure(2)
         );
     }
+}
+
+/// Signing keys come from a JWKS (`signing_jwks:`), fetched once per run when
+/// a signature first needs it: a `kid` it lacks is reported with its URL, an
+/// `oct` secret from it is masked, and a failed fetch names the URL without
+/// its query.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_keys_come_from_a_jwks_fetched_once() {
+    let (srv, fetches) = signing_server().await;
+    let jwks_url = format!("{}/jwks.json", srv.base_url());
+    let mut c = RunConfig::new(srv.base_url()).quiet(true);
+    c.signing_jwks = vec![jwks_url.clone()];
+    let js = r#"
+        const s = suite("jwks");
+        s.test("before", () => {});
+        s.test("signed", (cx) => { cx.http("GET", "/signed").verifySignature(); });
+        s.test("again", (cx) => { cx.http("GET", "/signed", { query: { a: 1 } }).verifySignature(); });
+        s.test("other kid", (cx) => { cx.http("GET", "/other-kid").verifySignature(); });
+        // The fetch registered the oct secret with the run's redactor.
+        s.test("masked", () => { throw new Error(`secret ${base64("a-shared-signing-secret")}`); });
+    "#;
+    let suite = &apitest::script::js::load_str(js, std::path::Path::new("."), 1).unwrap()[0];
+    let report = run_suite(suite, &c).await;
+    let outcome = |i: usize| format!("{:?}", report.tests[i].outcome);
+    assert_eq!(
+        report.tests[1].outcome,
+        Outcome::Passed,
+        "{}",
+        report.render()
+    );
+    assert_eq!(
+        report.tests[2].outcome,
+        Outcome::Passed,
+        "{}",
+        report.render()
+    );
+    assert!(
+        outcome(3).contains(&format!(
+            "unknown keyid 'nobody': not in the JWKS at {jwks_url}"
+        )),
+        "{}",
+        outcome(3)
+    );
+    assert!(outcome(4).contains("secret ***"), "{}", outcome(4));
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+    let rust = Suite::new("rust").test("signed", |cx| async move {
+        cx.request("GET", "/signed")
+            .await?
+            .verify_signature_with_run_keys()
+            .await
+    });
+    run_suite(&rust, &c).await.assert_passed();
+
+    let mut missing = RunConfig::new(srv.base_url()).quiet(true);
+    missing.signing_jwks = vec![format!(
+        "{}/missing.json?token=s3cr3t-token",
+        srv.base_url()
+    )];
+    let report = run_suite(&rust, &missing).await;
+    let e = format!("{:?}", report.tests[0].outcome);
+    assert!(
+        e.contains(&format!(
+            "fetching the JWKS at {}/missing.json",
+            srv.base_url()
+        )) && e.contains("404")
+            && !e.contains("s3cr3t-token"),
+        "{e}"
+    );
 }
 
 /// A fresh directory under the system temp dir for Rhai suite files, unique to `name`.

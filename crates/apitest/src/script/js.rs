@@ -701,7 +701,7 @@ fn worker_main(
             continue;
         }
 
-        let result = super::with_cancel(job.stop.clone(), job.sync.cx.clone(), || {
+        let result = super::with_cancel(job.stop.clone(), job.sync.clone(), || {
             run_job(&context, &job, pool, idx)
         });
         let _ = job.reply.send(result);
