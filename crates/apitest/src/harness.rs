@@ -448,7 +448,6 @@ fn execute(
             });
         }
 
-        lock_after_run((all, suites), config, &mut reports);
         let mut checks = vec![];
         if nextest_run.is_none() && !suites.is_empty() && set_up {
             for (name, f) in finally {
@@ -473,21 +472,33 @@ fn execute(
             checks.push(("apitest::[teardown]".to_string(), hooks.end(held).await));
         }
 
+        lock_after_run((all, suites), config, &mut reports, &checks);
         (reports, checks)
     })
 }
 
-/// Writes the run's usage to the lockfile ([`update_lockfile`]). The run is
-/// partial when the selected `suites` hold fewer tests than `all`, as every
-/// process under nextest does. A refusal goes to stderr, a failed write to
-/// the teardown errors of the last report.
+/// Writes the run's usage to the lockfile ([`update_lockfile`]), after the
+/// `finally` checks and the teardowns: a failed one of those `checks` fails
+/// the run, so it leaves the lockfile alone too. The run is partial when the
+/// selected `suites` hold fewer tests than `all`, as every process under
+/// nextest does. A refusal goes to stderr, a failed write to the teardown
+/// errors of the last report.
 fn lock_after_run(
     (all, suites): (&[Suite], &[Suite]),
     config: &RunConfig,
     reports: &mut [SuiteReport],
+    checks: &[(String, Result<()>)],
 ) {
-    let count = |s: &[Suite]| s.iter().map(|s| s.tests.len()).sum::<usize>();
-    match update_lockfile(config, suites, reports, count(suites) < count(all)) {
+    let failed = checks.iter().filter(|(_, r)| r.is_err()).count();
+    let outcome = if failed > 0 && config.update_lock && config.lockfile.is_some() {
+        let checks = if failed == 1 { "check" } else { "checks" };
+        Ok(Some(format!("{failed} run {checks} failed")))
+    } else {
+        let count = |s: &[Suite]| s.iter().map(|s| s.tests.len()).sum::<usize>();
+        update_lockfile(config, suites, reports, count(suites) < count(all))
+    };
+
+    match outcome {
         Ok(None) => {}
         Ok(Some(reason)) => eprintln!("apitest: lockfile not updated: {reason}"),
         Err(e) => {
@@ -859,7 +870,7 @@ mod tests {
 
     /// After a spec change, a harness run of fewer tests than the plan has
     /// (every process under nextest) keeps the recorded usage; a run of the
-    /// whole plan starts it over.
+    /// whole plan starts it over, unless a run check failed.
     #[test]
     fn a_filtered_run_keeps_the_recorded_usage() {
         let dir = std::env::temp_dir().join(format!("apitest-harness-lock-{}", std::process::id()));
@@ -889,7 +900,7 @@ mod tests {
                 },
             );
             lock.save(&path).unwrap();
-            lock_after_run((&all, filtered), &config, &mut [passed(&filtered[0])]);
+            lock_after_run((&all, filtered), &config, &mut [passed(&filtered[0])], &[]);
             let lock = Lockfile::load(&path).unwrap().unwrap();
             assert_ne!(lock.contract["billing"].sha256, "0".repeat(64));
             lock.contract["billing"].used.len()
@@ -897,6 +908,12 @@ mod tests {
 
         assert_eq!(used(std::slice::from_ref(&one)), 1);
         assert_eq!(used(&all), 0);
+
+        // A failed `finally` check or run teardown fails the run: no write.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let failed = [("apitest::[finally] x".to_string(), Err(anyhow!("down")))];
+        lock_after_run((&all, &all), &config, &mut [passed(&all[0])], &failed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
