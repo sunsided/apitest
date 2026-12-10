@@ -346,6 +346,35 @@ mod tests {
         assert!(shown.contains("212 ms  — failed in #2"), "{shown}");
     }
 
+    /// A test skipped in this run is not compared: no `▼` for its 0 ms.
+    #[test]
+    fn a_skipped_test_has_no_delta() {
+        let t0 = Instant::now();
+        let mut app = app(vec![earlier(false)], false, t0);
+        let report = TestReport {
+            name: TESTS[0].into(),
+            id: id(TESTS[0]),
+            outcome: Outcome::Skipped {
+                reason: "setup failed".into(),
+            },
+            duration_ms: 0.0,
+            paused_ms: 0.0,
+            teardown_errors: vec![],
+            steps: vec![],
+        };
+        app.on_event(
+            &apitest::events::Event::TestFinished {
+                report,
+                chain: vec![],
+            },
+            t0,
+        );
+        app.on_key(key('j'));
+        let shown = screen(&app, t0 + Duration::from_millis(2500), 120, 30);
+        assert!(shown.contains("○ list_invoices"), "{shown}");
+        assert!(!shown.contains('▼'), "{shown}");
+    }
+
     #[test]
     fn bars_scale_between_the_extremes() {
         assert_eq!(bar(1.0, 1.0, 1.0), '▄');

@@ -156,7 +156,7 @@ fn test_line(app: &App, t: &TestNode, width: usize, now: Instant) -> Line<'stati
         Status::Unfinished => ('?', Style::new().dim(), "unfinished".into()),
     };
     // In the tree only: the detail shows the whole delta instead.
-    let marker = t.ms.filter(|_| width > 0);
+    let marker = ran(t).filter(|_| width > 0);
     if let Some(m) = marker.and_then(|ms| super::history::marker(app, &Key::Test(t.id.clone()), ms))
     {
         right.push(' ');
@@ -284,7 +284,7 @@ fn detail(app: &App, row: Option<Row>, width: usize, now: Instant) -> (String, V
 /// requests, logs and its history over the kept runs.
 fn test_detail(app: &App, t: &TestNode, width: usize, now: Instant) -> Vec<Line<'static>> {
     let mut first = test_line(app, t, 0, now);
-    with_delta(&mut first, app, &Key::Test(t.id.clone()), t.ms);
+    with_delta(&mut first, app, &Key::Test(t.id.clone()), ran(t));
     let mut lines = vec![first];
     if let Status::Skipped(reason) = &t.status {
         lines.push(Line::from(format!("skipped: {reason}")).dim());
@@ -343,6 +343,12 @@ fn test_detail(app: &App, t: &TestNode, width: usize, now: Instant) -> Vec<Line<
 
     lines.extend(super::history::sparkline(app, &t.id, width));
     lines
+}
+
+/// The duration of `t` if it ran to its end, passed or failed: a skipped
+/// or unfinished test has no duration to compare.
+fn ran(t: &TestNode) -> Option<f64> {
+    t.ms.filter(|_| matches!(t.status, Status::Passed | Status::Failed))
 }
 
 /// Appends the delta of `key`, which took `ms`, to `line`, if it has one.
