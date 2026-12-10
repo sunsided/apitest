@@ -55,7 +55,11 @@ where
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     match joined {
         Ok((out, passed)) => {
-            let outcome = if passed {
+            // Not `is_cancelled`: a cancel that came after the run's last test
+            // ended does not turn a passed run into a cancelled one.
+            let outcome = if cfg.cancel.cut_short() {
+                RunOutcome::Cancelled
+            } else if passed {
                 RunOutcome::Passed
             } else {
                 RunOutcome::Failed

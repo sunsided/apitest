@@ -172,7 +172,8 @@ pub enum RunOutcome {
     Passed,
     /// A test, setup, drift check or teardown failed.
     Failed,
-    /// The run was stopped.
+    /// The run was stopped: its [`Cancel`](crate::Cancel) kept a test from
+    /// running or dropped one ([`Cancel::cut_short`](crate::Cancel::cut_short)).
     Cancelled,
     /// The runner panicked; a suite may have no `SuiteFinished`.
     Crashed {

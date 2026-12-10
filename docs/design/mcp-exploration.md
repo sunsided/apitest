@@ -102,7 +102,7 @@ A `pending` entry with no outcome (the process died mid-flight) is treated as **
 | `end` tool, or `undo` | runs LIFO, then verifies |
 | client disconnects (stdin EOF) | same as `end` |
 | idle timeout (`--idle 30m`) | same as `end` |
-| SIGINT / SIGTERM | same as `end`. This needs the cancellation token listed under *Ctrl-C* in the README's open questions, which is worth doing anyway. |
+| SIGINT / SIGTERM | same as `end`. It uses the run's cancellation token (`RunConfig::cancel`), which `apitest run` already wires to Ctrl-C. |
 | SIGKILL, OOM, power loss | the journal survives. The next `apitest mcp` in the same directory refuses to start a new session until it has replayed it, or `apitest mcp recover` does it explicitly. |
 
 Undo failures don't stop the remaining undos (the same rule as cleanups today). The journal keeps every failed entry, and `end` returns them as `left_behind: [{ step, label, undo, status, error?, fields? }]`. `status` says why the step is there: `failed` (the undo ran and failed, with `error`), `partial` (the undo ran, and `fields` names what stays changed), `conflict` or `unverified` (the undo was not run, see [Appendix A](#appendix-a-crash-recovery-and-conflicts)), or `unsettled` (recovery could not tell whether the write landed). When the undo of a partial step fails as well, the entry is `failed` and keeps its `fields`, so the worse outcome wins and nothing is lost from the report.
