@@ -759,8 +759,11 @@ mod xlock {
 mod tests {
     use anyhow::{Context as _, anyhow};
 
-    use super::test_failure;
-    use crate::report::{Outcome, StepReport, TestReport};
+    use super::{lock_after_run, test_failure};
+    use crate::contract::{Contract, LockedContract, Lockfile, OpUsage};
+    use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
+    use crate::runner::RunConfig;
+    use crate::suite::Suite;
 
     /// libtest messages keep the joined chain and carry no miette glyphs or colours.
     #[test]
@@ -837,5 +840,63 @@ mod tests {
         );
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].0, "apitest::[finally] still checked");
+    }
+
+    /// A passed report of `suite` with its tests run.
+    fn passed(suite: &Suite) -> SuiteReport {
+        SuiteReport {
+            suite: suite.name.clone(),
+            tests: vec![],
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec![],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 0.0,
+            not_run: false,
+        }
+    }
+
+    /// After a spec change, a harness run of fewer tests than the plan has
+    /// (every process under nextest) keeps the recorded usage; a run of the
+    /// whole plan starts it over.
+    #[test]
+    fn a_filtered_run_keeps_the_recorded_usage() {
+        let dir = std::env::temp_dir().join(format!("apitest-harness-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("apitest.lock.nova");
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/specs/billing-1.0.yaml");
+        let all = [Suite::new("s")
+            .contract(Contract::pinned("billing", &spec).unwrap())
+            .test("one", |_cx| async { Ok(()) })
+            .test("two", |_cx| async { Ok(()) })];
+        let mut one = all[0].clone();
+        one.tests.truncate(1);
+        let config = RunConfig::default().lockfile(&path).update_lock(true);
+        let used = |filtered: &[Suite]| {
+            let mut lock = Lockfile::default();
+            lock.contract.insert(
+                "billing".into(),
+                LockedContract {
+                    spec: "spec.yaml".into(),
+                    version: "1.0.0".into(),
+                    sha256: "0".repeat(64),
+                    used: vec![OpUsage {
+                        op: "createInvoice".into(),
+                        ..OpUsage::default()
+                    }],
+                },
+            );
+            lock.save(&path).unwrap();
+            lock_after_run((&all, filtered), &config, &mut [passed(&filtered[0])]);
+            let lock = Lockfile::load(&path).unwrap().unwrap();
+            assert_ne!(lock.contract["billing"].sha256, "0".repeat(64));
+            lock.contract["billing"].used.len()
+        };
+
+        assert_eq!(used(std::slice::from_ref(&one)), 1);
+        assert_eq!(used(&all), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
