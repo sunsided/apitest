@@ -15,6 +15,7 @@
 
 mod app;
 mod driver;
+mod history;
 mod keys;
 mod model;
 mod run_tab;
@@ -39,6 +40,7 @@ use apitest::suite::Suite;
 
 use app::{Action, App};
 use driver::{ActiveRun, Runner};
+use history::History;
 use terminal::{Console, Screen};
 
 /// How often the screen redraws without an event, for spinners and
@@ -63,6 +65,12 @@ pub struct Options {
     /// that suites of several files share is best left out: `e` then says
     /// so instead of opening one of them.
     pub files: HashMap<String, PathBuf>,
+    /// The directory finished runs are written to; `None` writes nothing
+    /// (`--no-history`).
+    pub history: Option<PathBuf>,
+    /// The `--tags` expression the suites were loaded with: runs of a
+    /// tag-filtered set are recorded as narrowed, never as full runs.
+    pub tags: Option<String>,
 }
 
 /// Fails unless stdin and stdout are terminals and no coding agent runs
@@ -120,7 +128,10 @@ fn prepare(opts: Options) -> Result<(App, Runner)> {
         cfg.interactive = InteractivePolicy::Skip;
     }
 
-    Ok((App::new(base, opts.files), Runner::new(opts.suites, cfg)))
+    let mut app = App::new(base, opts.files);
+    app.history = opts.history.map(|dir| History { dir });
+    app.tags = opts.tags;
+    Ok((app, Runner::new(opts.suites, cfg)))
 }
 
 /// Draws, reads keys and run events, and starts runs, until the user quits.
@@ -301,6 +312,8 @@ mod tests {
             suites,
             cfg,
             files: [("s".to_string(), PathBuf::from("s.rhai"))].into(),
+            history: None,
+            tags: None,
         }
     }
 
@@ -412,6 +425,44 @@ mod tests {
             "no requests yet",
         ] {
             assert!(console.showed(shown), "never showed {shown:?}");
+        }
+    }
+
+    /// With history on, every finished run is written, the first one says
+    /// where, and the files hold only masked text: the failure, its chain
+    /// and the step name, never the secret.
+    #[tokio::test]
+    async fn finished_runs_go_to_the_history_masked() {
+        const SECRET: &str = "hunter2-secret";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("runs");
+        let leaky = Suite::new("s").test("leaks", |cx| async move {
+            cx.log(format!("pw {SECRET}"));
+            step(format!("as {SECRET}"), async { Ok(()) }).await?;
+            Err(anyhow::anyhow!("refused {SECRET}").context("login"))
+        });
+        let mut opts = options(vec![leaky]);
+        opts.history = Some(dir.clone());
+        opts.cfg.redactor.secret(SECRET);
+        let mut console = Scripted::new(&[
+            ("runs are kept in", key('a')),
+            ("run #2 · failed", key('q')),
+        ]);
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        let names = history::run_files(&dir).unwrap();
+        assert_eq!(names.len(), 2);
+        for name in &names {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(
+                text.contains("as ***") && text.contains("refused ***"),
+                "{text}"
+            );
+            let run: history::RunFile = serde_json::from_str(&text).unwrap();
+            assert_eq!(run.chains["s"].tests["s::leaks"], ["login", "refused ***"]);
+            assert_eq!(run.outcome, RunOutcome::Failed);
         }
     }
 

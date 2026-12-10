@@ -11,3 +11,6 @@ lcov.info
 
 # Local credentials for apitest runs (see the README).
 .env.local
+
+# Run history of `apitest tui` (see the README).
+.apitest/

@@ -179,6 +179,9 @@ dependencies = [
  "apitest",
  "hdrhistogram",
  "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "unicode-width 0.2.3",
 ]

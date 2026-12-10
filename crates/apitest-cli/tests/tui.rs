@@ -155,6 +155,11 @@ fn bad_arguments_stop_before_the_setup() {
     assert_eq!(o.status.code(), Some(2), "{err}");
     assert!(err.contains("--max-parallel"), "{err}");
 
+    let o = apitest_tui(&p.0, &["--history-dir", "runs", "--no-history"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("cannot be used with"), "{err}");
+
     assert_eq!(p.log(), [""; 0]);
 }
 
@@ -189,8 +194,9 @@ fn wait_for(out: &std::sync::Mutex<Vec<u8>>, needle: &str) {
 }
 
 /// In a pseudo-terminal of util-linux `script`, 100 by 30, the UI runs
-/// the suite, `e` hands the terminal to `$VISUAL` and takes it back, and
-/// `q` quits; the setup is torn down after.
+/// the suite, writes the run to the default history directory and says
+/// where, `e` hands the terminal to `$VISUAL` and takes it back, and `q`
+/// quits; the setup is torn down after.
 #[cfg(target_os = "linux")]
 #[test]
 fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
@@ -255,5 +261,11 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
     let seen = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
     assert!(status.success(), "{status}: {seen:?}");
     assert!(seen.contains("run #1"), "{seen:?}");
+    assert!(seen.contains("runs are kept in .apitest/runs"), "{seen:?}");
     assert_eq!(p.log(), ["setup", "teardown"]);
+    // The run's file, next to apitest.nova.
+    let runs: Vec<_> = std::fs::read_dir(p.0.join(".apitest/runs"))
+        .unwrap()
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
 }
