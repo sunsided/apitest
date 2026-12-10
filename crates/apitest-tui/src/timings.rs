@@ -125,7 +125,6 @@ impl Timings {
 
     /// Percentiles of every operation, the slowest p99 first.
     pub(crate) fn percentiles(&self) -> Vec<Percentiles> {
-        let ms = |micros: u64| f64::from(u32::try_from(micros).unwrap_or(u32::MAX)) / 1000.0;
         let mut rows: Vec<Percentiles> = self
             .ops
             .iter()
@@ -147,6 +146,15 @@ impl Timings {
 /// significant digits.
 fn histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 3_600_000_000, 3).expect("histogram bounds")
+}
+
+/// `micros` µs in ms, without a cap.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "µs latencies stay far below 2^52, so the conversion is exact"
+)]
+fn ms(micros: u64) -> f64 {
+    micros as f64 / 1000.0
 }
 
 /// `ms` in whole µs, at least 1 µs, the histogram's lowest bound.
@@ -236,5 +244,12 @@ mod tests {
         assert_eq!(micros(0.0), 1);
         assert_eq!(micros(-3.0), 1);
         assert_eq!(micros(1.5), 1500);
+    }
+
+    /// Beyond `u32::MAX` µs (about 71.6 min) nothing is clamped.
+    #[test]
+    fn ms_has_no_cap() {
+        assert_eq!(ms(5_000_000_000), 5_000_000.0);
+        assert_eq!(ms(1500), 1.5);
     }
 }
