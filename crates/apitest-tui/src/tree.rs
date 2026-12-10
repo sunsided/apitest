@@ -136,8 +136,10 @@ impl Tree {
         let t = self.ms_at(at);
         match event {
             Event::RunStarted { suites, .. } => suites.iter().for_each(|p| self.plan(p)),
+            // `plan` already cleared the notes; adding keeps those of another
+            // suite of the same name that this one's node also shows.
             Event::DriftChecked { suite, reports } => {
-                self.suite(suite).notes = drift_notes(reports);
+                self.suite(suite).notes.extend(drift_notes(reports));
             }
             Event::TestWaiting { id, .. } => self.with_test(id, |n| {
                 n.status = Status::Waiting;
@@ -549,5 +551,52 @@ mod tests {
         assert!(matches!(suite.tests[4].status, Status::Skipped(_)));
         assert_eq!(suite.notes[0].label, "[teardown]");
         assert_eq!(suite.ms, Some(2500.0));
+    }
+
+    #[test]
+    fn a_drift_check_adds_to_the_suite_notes() {
+        let mut app = sample::app(Instant::now());
+        let teardown = SuiteReport {
+            suite: "billing".into(),
+            tests: vec![],
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec!["cleanup: 503".into()],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 1.0,
+            not_run: false,
+        };
+        app.on_event(
+            &Event::SuiteFinished {
+                report: teardown,
+                setup_chain: vec![],
+            },
+            Instant::now(),
+        );
+        let drift = DriftReport {
+            contract: "billing".into(),
+            target: "qa".into(),
+            pinned_version: "1".into(),
+            live_version: "1".into(),
+            source: "spec.yaml".into(),
+            scope: "all".into(),
+            findings: vec![],
+        };
+        app.on_event(
+            &Event::DriftChecked {
+                suite: "billing".into(),
+                reports: vec![drift],
+            },
+            Instant::now(),
+        );
+        let labels: Vec<&str> = app.tree.suites[0]
+            .notes
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(labels[0], "[teardown]");
+        assert!(labels[1].starts_with("[contract]"), "{labels:?}");
     }
 }
