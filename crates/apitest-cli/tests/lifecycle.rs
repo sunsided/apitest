@@ -264,3 +264,41 @@ fn a_second_run_at_the_same_time_is_refused() {
     );
     assert_eq!(p.log(), [""; 0]);
 }
+
+/// Setup and teardown steps around a `pause:` step each.
+const PAUSES: &str = "setup:\n  - run: echo setup>>log.txt\n  - pause: plug in the reader\nteardown:\n  - run: echo teardown>>log.txt\n  - pause: unplug the reader\n";
+
+#[test]
+fn a_paused_setup_under_skip_runs_no_test_and_passes() {
+    let p = project("pause-skip", PAUSES);
+
+    let o = apitest(&p.0, &["run", "--skip-interactive"]);
+
+    let out = output(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("interactive setup skipped"), "{out}");
+    assert!(!out.contains("✓"), "{out}");
+    assert!(!out.contains("[Enter] continue"), "{out}");
+    // No setup step ran; the teardown passed over its pause and cleaned up.
+    assert_eq!(p.log(), ["teardown"]);
+    assert!(!p.has_state());
+}
+
+#[test]
+fn a_paused_setup_under_fail_fails_the_run_and_still_tears_down() {
+    let p = project("pause-fail", PAUSES);
+
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .arg("run")
+        .env("APITEST_INTERACTIVE", "fail")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+
+    let out = output(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("needs a person"), "{out}");
+    assert!(!out.contains("[Enter] continue"), "{out}");
+    assert_eq!(p.log(), ["teardown"]);
+}

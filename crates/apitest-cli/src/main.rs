@@ -33,7 +33,8 @@ use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_durati
 use apitest::redact::Redactor;
 use apitest::report::junit_xml;
 use apitest::runner::{
-    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite, update_lockfile,
+    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
+    skip_suite_unasked, update_lockfile,
 };
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
@@ -762,6 +763,9 @@ async fn run_and_print(
     for s in suites {
         let r = match &setup {
             Ok(()) => run_suite_in(s, cfg, &run).await,
+            Err(e) if e.is::<lifecycle::SetupSkipped>() => {
+                skip_suite_unasked(s, cfg, &e.to_string())
+            }
             Err(e) => skip_suite(s, cfg, e),
         };
         // miette on the terminal; the JUnit and JSON reports stay plain.
@@ -837,6 +841,10 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     cfg.check_variables()?;
     cfg.validate_every = args.validate_every;
     cfg.quiet = true;
+    // A load run never asks: a `pause:` step in setup stops it, one in teardown is passed over.
+    if cfg.interactive == InteractivePolicy::Ask {
+        cfg.interactive = InteractivePolicy::Skip;
+    }
 
     let mut scenario = Scenario::new(&args.test, executor(&args)?);
     for t in &args.thresholds {

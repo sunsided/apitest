@@ -138,8 +138,10 @@ Suites assume that the world they test exists: the users the actors log in as, a
 setup:
   - run: ./scripts/seed-admin.sh       # a shell command, run in the directory of apitest.nova
   - suite: suites/bootstrap.rhai       # a suite file; every test of it must pass
+  - pause: "plug in the card reader"   # waits for a person (see below)
 teardown:
   - run: ./scripts/drop-test-users.sh
+  - pause: "unplug the card reader"
 stale: teardown                        # teardown (default) | ignore | fail
 ```
 
@@ -147,6 +149,8 @@ stale: teardown                        # teardown (default) | ignore | fail
 - A failing setup step skips every test (each suite reports the failure as its setup error) and the teardown steps still run.
 - Teardown steps run last one first, and each of them runs even if another failed. A failed step fails the run.
 - Nothing is set up when a run selects no test.
+- A `pause:` step shows its text to a person through the same prompt as [`cx.pause`](https://github.com/sunsided/apitest#interactive-runs), redacted, and waits. Continue (Enter) and skip (`s`) go on past the step. Fail (`f`, with an optional note) fails the step like a failing command: in setup no test runs, the teardown still runs and the run exits 1; in teardown the other steps still run and the state stays for the next start. Abort (`a`) does the same and also cancels the run. `run:` commands get no stdin, so a person can only be asked through `pause:`.
+- A run that does not ask never prompts. Under the interactive policy `skip`, a setup with a `pause:` step runs none of its steps and no test: each suite reports its tests as skipped with the note `interactive setup skipped: …`, and the run passes (exit 0), as a suite of interactive tests only does. Under `fail` the setup fails, the tests are skipped and the run exits 1. In both, a teardown `pause:` is passed over, so the cleanup goes on; this also holds for the recorded teardown of an aborted run and for `apitest teardown`. `apitest load` never asks: a setup pause stops it. `apitest tui` asks before the UI starts and after it ends; under `skip` a setup pause stops it. Plans of the Rust harness (`cargo test`, nextest) have no `pause:` steps.
 
 **Aborted runs.** Before its first step, a run records itself and its teardown steps in `.apitest/state.json` next to `apitest.nova` (the directory ignores itself in git). A run that is killed never removes that record. The next start finds it and, as `stale:` says, first runs the recorded teardown steps (`teardown`), starts over without them (`ignore`), or stops with exit code 2 (`fail`). Setup and teardown steps must therefore be safe to repeat, and a teardown step must cope with a setup that got only half-way. Two runs of one project at the same time are refused.
 
@@ -1048,7 +1052,7 @@ A test that needs a person is marked interactive: `#[apitest::test(interactive)]
    [Enter] continue  [f] fail…  [s] skip  [r] re-ask  [l] last response  [a] abort run
 ```
 
-The prompt goes to stderr, also with `--quiet`, and is redacted. Only one prompt is shown at a time. `f` (or `n` for a confirm) fails the test with an optional note, `s` ends it as skipped, `l` shows the last response the test received, and `a` fails the test and cancels the run: the other tests stop after `cancel_grace` and are skipped as `cancelled` (see [Cancelling a run](https://github.com/sunsided/apitest#cancelling-a-run)). Cleanups run in every case. Time spent paused extends the test's timeout, and is reported as `paused_ms` next to `duration_ms`. Each pause is a step `pause: <message>` with its verdict. A pause can have its own `timeout_ms`, after which the test fails. In a run that does not ask, a pause fails with "mark the test interactive". A UI can replace the terminal prompt through `RunConfig::prompter`.
+The prompt goes to stderr, also with `--quiet`, and is redacted. Only one prompt is shown at a time. `f` (or `n` for a confirm) fails the test with an optional note, `s` ends it as skipped, `l` shows the last response the test received, and `a` fails the test and cancels the run: the other tests stop after `cancel_grace` and are skipped as `cancelled` (see [Cancelling a run](https://github.com/sunsided/apitest#cancelling-a-run)). Cleanups run in every case. Time spent paused extends the test's timeout, and is reported as `paused_ms` next to `duration_ms`. Each pause is a step `pause: <message>` with its verdict. A pause can have its own `timeout_ms`, after which the test fails. In a run that does not ask, a pause fails with "mark the test interactive". A UI can replace the terminal prompt through `RunConfig::prompter`. Run setup and teardown can pause too, with a [`pause:` step](https://github.com/sunsided/apitest#run-setup-and-teardown) in `apitest.nova`.
 
 At an ask, the line typed is the answer. An empty line shows the keys instead (`[Enter] back to the answer  [f] fail…  [s] skip  [r] re-ask  [l] last response  [a] abort run`), so a person can still skip, fail or abort; an empty answer cannot be given. `cx.ask_secret` turns the terminal's echo off while the answer is typed, and fails when it cannot. Its answer is registered as a secret of the run, masked as `***` from then on, and recorded only as `provided`; an answer under 4 characters is too short to mask, so the test must not log or send it where it would be written. A `cx.ask` answer is recorded as `answer: <text>`, redacted. The echo comes back when the prompt ends, also by its `timeout_ms`, so characters typed after a timeout are shown. If the process is killed while it reads a secret (also a second Ctrl-C), the echo stays off; `stty echo` or `reset` turns it back on.
 

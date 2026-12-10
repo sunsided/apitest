@@ -992,12 +992,38 @@ pub fn selects_tests(suite: &Suite, cfg: &RunConfig) -> bool {
 ///
 /// With an event sink set, it sends `SuiteStarted` and `SuiteFinished`.
 pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> SuiteReport {
+    skip_unstarted(suite, cfg, "run setup failed", |report| {
+        report.set_setup_error(error);
+    })
+}
+
+/// The report of a suite that never started because the run's setup needs a
+/// person and the run does not ask: every selected test skipped with
+/// `reason`, which is also the suite's note. Unlike [`skip_suite`], the
+/// suite passes, as a suite of interactive tests only does under `skip`.
+///
+/// With an event sink set, it sends `SuiteStarted` and `SuiteFinished`.
+#[must_use]
+pub fn skip_suite_unasked(suite: &Suite, cfg: &RunConfig, reason: &str) -> SuiteReport {
+    skip_unstarted(suite, cfg, reason, |report| {
+        report.notes.push(reason.to_string());
+    })
+}
+
+/// The report of a suite that never started: the selected tests skipped
+/// with `reason`, the held-back ones as the policy says, changed by `mark`.
+fn skip_unstarted(
+    suite: &Suite,
+    cfg: &RunConfig,
+    reason: &str,
+    mark: impl FnOnce(&mut SuiteReport),
+) -> SuiteReport {
     cfg.emit(|| Event::SuiteStarted {
         suite: suite.name.clone(),
     });
     let mut report = SuiteReport {
         suite: suite.name.clone(),
-        tests: skipped_reports(suite, &select_tests(suite, cfg), "run setup failed"),
+        tests: skipped_reports(suite, &select_tests(suite, cfg), reason),
         setup_error: None,
         setup_chain: vec![],
         teardown_errors: vec![],
@@ -1006,7 +1032,7 @@ pub fn skip_suite(suite: &Suite, cfg: &RunConfig, error: &anyhow::Error) -> Suit
         duration_ms: 0.0,
         not_run: false,
     };
-    report.set_setup_error(error);
+    mark(&mut report);
     add_held_back(suite, cfg, &mut report);
     finish_suite(report, cfg)
 }
