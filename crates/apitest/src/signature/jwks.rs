@@ -178,7 +178,10 @@ fn signing_key(jwk: &Jwk) -> std::result::Result<SigningKey, String> {
             (key_alg, rsa_public_key(&n, &e))
         }
         ("oct", _) => {
-            expect_alg(alg, &["HS256"])?;
+            // An oct key fits any HMAC alg, so HS384/HS512 are unsupported, not mismatched.
+            if let Some(other) = alg.filter(|a| *a != "HS256") {
+                return Err(format!("oct alg {other} is not supported (HS256)"));
+            }
             (KeyAlgorithm::HmacSha256, member(jwk.k.as_ref(), "k")?)
         }
         (kty, crv) => {
@@ -348,6 +351,11 @@ mod tests {
                 .unwrap_err()
                 .contains("alg ES384 does not fit")
         );
+        assert_eq!(
+            key(r#"{"kty": "oct", "alg": "HS512", "k": "AA"}"#).unwrap_err(),
+            "oct alg HS512 is not supported (HS256)"
+        );
+        assert!(key(r#"{"kty": "oct", "alg": "HS256", "k": "AA"}"#).is_ok());
         assert_eq!(
             key(r#"{"kty": "OKP", "crv": "Ed25519"}"#).unwrap_err(),
             "member x is missing"
