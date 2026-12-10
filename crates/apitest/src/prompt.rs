@@ -81,7 +81,8 @@ pub trait Prompter: Send + Sync + std::fmt::Debug {
 
 /// Prompts on stderr and reads the answers as lines from stdin. Shown even
 /// with `--quiet`. End of input is an error, which fails the test, and so
-/// does every prompt after it.
+/// does every prompt after it. End of input in place of a fail note fails
+/// the test as the person chose, without a note.
 #[derive(Debug, Default)]
 pub struct TerminalPrompter;
 
