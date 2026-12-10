@@ -291,9 +291,7 @@ impl EchoOff {
     ///
     /// Fails when stdin is a terminal whose echo cannot be switched off.
     fn new() -> std::io::Result<Self> {
-        use std::io::IsTerminal as _;
-
-        if !std::io::stdin().is_terminal() {
+        if !stdin_is_terminal() {
             return Ok(Self(None));
         }
         let saved = get_mode()?;
@@ -409,10 +407,21 @@ async fn drain_typed_ahead() {
     }
 }
 
+/// Whether stdin is a terminal, found out once before the reader thread
+/// starts: on Windows the check of a pipe waits behind a pending read of
+/// it, which may never end.
+fn stdin_is_terminal() -> bool {
+    use std::io::IsTerminal as _;
+
+    static TERMINAL: OnceLock<bool> = OnceLock::new();
+    *TERMINAL.get_or_init(|| std::io::stdin().is_terminal())
+}
+
 /// The stdin lines, starting the reader thread on first use.
 fn stdin_lines() -> &'static Lines {
     static LINES: OnceLock<Lines> = OnceLock::new();
     LINES.get_or_init(|| {
+        stdin_is_terminal();
         let (tx, rx) = tokio::sync::mpsc::channel(TYPED_AHEAD);
         std::thread::spawn(move || {
             for line in std::io::stdin().lines() {
