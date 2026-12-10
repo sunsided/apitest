@@ -345,6 +345,17 @@ fn name_words(name: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A secret that a run of masks can form again still ends: every round
+    /// that changes the text shortens it, a secret of at least
+    /// `MIN_SECRET_LEN` bytes giving way to the 3-byte mask.
+    #[test]
+    fn a_secret_made_of_mask_characters_settles() {
+        let r = Redactor::default();
+        r.secret("****");
+        assert_eq!(r.redact(&"*".repeat(10_000)), MASK);
+        assert_eq!(r.redact("a ******* b"), format!("a {MASK} b"));
+    }
+
     use super::*;
 
     #[test]
