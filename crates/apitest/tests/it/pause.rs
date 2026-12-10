@@ -707,17 +707,18 @@ mod gherkin {
     }
 
     /// A secret answer reaches later steps but no report, `JUnit` file or
-    /// event; it is recorded as `provided` and masked from then on.
+    /// event; it is recorded as `provided` and masked from then on, also in
+    /// a later question it is interpolated into. The feature never holds the
+    /// secret itself, so only its registration can mask it.
     #[tokio::test]
     async fn a_secret_answer_appears_nowhere() {
         let secret = "Zebra-Quokka-77";
         let (sink, mut rx) = EventSink::new();
-        let (cfg, seen) = cfg_with(vec![Verdict::Answer(secret.into())]);
+        let (cfg, seen) = cfg_with(vec![Verdict::Answer(secret.into()), Verdict::Continue]);
         let cfg = cfg.events(sink);
-        let suite = scenario(&format!(
-            "    Given I ask secretly \"password\" as \"pw\"\n    Then the value \"{{{{pw}}}}\" is \"{secret}\"\n"
-        ));
-        // The check step's own text holds the secret; it is masked once registered.
+        let suite = scenario(
+            "    Given I ask secretly \"password\" as \"pw\"\n    Then I pause: \"type {{pw}} at the reader\"\n",
+        );
         let report = observe_run(std::slice::from_ref(&suite), &cfg, {
             let (suite, cfg) = (suite.clone(), cfg.clone());
             async move {
@@ -730,7 +731,19 @@ mod gherkin {
 
         let t = only(&report);
         assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
-        assert_eq!(seen.lock().unwrap()[0].kind, PromptKind::AskSecret);
+        let (kind, message) = {
+            let seen = seen.lock().unwrap();
+            (seen[0].kind, seen[1].message.clone())
+        };
+        assert_eq!(kind, PromptKind::AskSecret);
+        // The answer reached the later step, masked in its question.
+        assert_eq!(message, "type *** at the reader");
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.name == "pause: type *** at the reader")
+        );
+        assert_eq!(cfg.redactor.redact(secret), "***");
         let ask = t.steps.iter().find(|s| s.name == "ask_secret: password");
         assert_eq!(ask.unwrap().verdict.as_deref(), Some("provided"));
         let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
