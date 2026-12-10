@@ -141,6 +141,9 @@ fn plan_step(s: &Step, location: String, library: &Steps) -> Result<PlannedStep>
         None => (s.value.as_str(), None),
     };
     let (def, captures) = library.find(text)?;
+    if timeout.is_some() && library.is_prompt(def) {
+        bail!("`within …,` would ask the person again on every attempt; drop it from this step");
+    }
     let (docstring_type, docstring) = match s.docstring.as_deref().map(docstring) {
         Some((media, content)) => (media, Some(content)),
         None => (None, None),

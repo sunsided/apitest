@@ -84,6 +84,8 @@ struct StepDef {
     /// Sends a request and sets the response, so `within …,` retries the step
     /// itself instead of re-sending the scenario's latest request.
     sends: bool,
+    /// Asks a person, so `within …,` must not retry it.
+    asks: bool,
 }
 
 /// A step library. Patterns are regular expressions matched against the whole
@@ -136,6 +138,7 @@ impl Steps {
             re,
             f: Arc::new(move |w, a| Box::pin(f(w, a))),
             sends: false,
+            asks: false,
         });
 
         Ok(self)
@@ -150,6 +153,22 @@ impl Steps {
         }
 
         self
+    }
+
+    /// Marks the last added step as one that asks a person: a `within …,`
+    /// would ask again on every attempt, so the load rejects it.
+    #[must_use]
+    pub(super) fn asks(mut self) -> Self {
+        if let Some(d) = self.defs.last_mut() {
+            d.asks = true;
+        }
+
+        self
+    }
+
+    /// Whether definition `i` asks a person (see [`Steps::asks`]).
+    pub(super) fn is_prompt(&self, i: usize) -> bool {
+        self.defs[i].asks
     }
 
     /// Whether definition `i` sends a request (see [`Steps::sends`]).

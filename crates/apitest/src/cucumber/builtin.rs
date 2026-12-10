@@ -86,9 +86,12 @@ fn value_steps(s: Steps) -> Result<Steps> {
 /// [`Ctx::ask`]: crate::context::Ctx::ask
 /// [`Ctx::ask_secret`]: crate::context::Ctx::ask_secret
 fn person_steps(s: Steps) -> Result<Steps> {
-    s.step(&format!("I pause: {Q}"), pause)?
+    Ok(s.step(&format!("I pause: {Q}"), pause)?
+        .asks()
         .step(&format!("a person confirms {Q}"), confirm)?
-        .step(&format!("I ask( secretly)? {Q} as {Q}"), ask)
+        .asks()
+        .step(&format!("I ask( secretly)? {Q} as {Q}"), ask)?
+        .asks())
 }
 
 /// Steps that check the current response.
