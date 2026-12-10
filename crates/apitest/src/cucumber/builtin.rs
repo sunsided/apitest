@@ -8,6 +8,7 @@
 //! | requests | `"a" calls "operationId"` · `"a" sends GET "/path"`, each optionally followed by ` expecting 201` and one of ` with:` (table), ` with the JSON body:` (docstring), ` with options:` (docstring) |
 //! | cleanups | the same request steps prefixed with `afterwards`: registered as a cleanup of the scenario (LIFO), sent when it ends, pass or fail |
 //! | values | `I remember the response at "/ptr" as "name"` · `I remember the response header "H" as "name"` · `a unique value with prefix "p" as "name"` · `a unique email with prefix "p" as "name"` |
+//! | people | `I pause: "msg"` · `a person confirms "question"` · `I ask "question" as "name"` · `I ask secretly "question" as "name"` (interactive scenarios) |
 //! | checks | `the status is 201` · `the response contains:` (docstring, partial JSON match) · `the response at "/ptr" is <JSON>` · `the response at "/ptr" has 2 items` · `the response header "H" is "v"` |
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -18,6 +19,7 @@ use super::world::World;
 use crate::auth::Auth;
 use crate::dsl::{Actor, json_includes, unique, unique_email};
 use crate::http::{Request, RequestOpts, scalar, truncate};
+use crate::prompt::PromptKind;
 
 /// A quoted step argument: `"…"`, captured without the quotes.
 const Q: &str = r#""([^"]*)""#;
@@ -31,6 +33,7 @@ pub(super) fn library(s: Steps) -> Result<Steps> {
     let s = actor_steps(s)?;
     let s = s.step(&request_pattern(), request_step)?.sends();
     let s = value_steps(s)?;
+    let s = person_steps(s)?;
     check_steps(s)
 }
 
@@ -73,6 +76,19 @@ fn value_steps(s: Steps) -> Result<Steps> {
         &format!("a unique (value|email) with prefix {Q} as {Q}"),
         remember_unique,
     )
+}
+
+/// Steps that wait for a person: [`Ctx::pause`], [`Ctx::confirm`],
+/// [`Ctx::ask`] and [`Ctx::ask_secret`], the answers remembered for `{{name}}`.
+///
+/// [`Ctx::pause`]: crate::context::Ctx::pause
+/// [`Ctx::confirm`]: crate::context::Ctx::confirm
+/// [`Ctx::ask`]: crate::context::Ctx::ask
+/// [`Ctx::ask_secret`]: crate::context::Ctx::ask_secret
+fn person_steps(s: Steps) -> Result<Steps> {
+    s.step(&format!("I pause: {Q}"), pause)?
+        .step(&format!("a person confirms {Q}"), confirm)?
+        .step(&format!("I ask( secretly)? {Q} as {Q}"), ask)
 }
 
 /// Steps that check the current response.
@@ -208,6 +224,30 @@ async fn remember_unique(w: World, a: StepArgs) -> Result<()> {
         unique(&prefix)
     };
     w.remember(a.get(3)?, Value::String(v));
+    Ok(())
+}
+
+/// `I pause: "msg"`.
+async fn pause(w: World, a: StepArgs) -> Result<()> {
+    w.cx().pause(w.interpolate(a.get(1)?)?).await
+}
+
+/// `a person confirms "question"`.
+async fn confirm(w: World, a: StepArgs) -> Result<()> {
+    w.cx().confirm(w.interpolate(a.get(1)?)?).await
+}
+
+/// `I ask[ secretly] "question" as "name"`. A secret answer is registered
+/// with the run's redactor and recorded only as `provided`, as by
+/// `cx.ask_secret`.
+async fn ask(w: World, a: StepArgs) -> Result<()> {
+    let kind = if a.opt(1).is_some() {
+        PromptKind::AskSecret
+    } else {
+        PromptKind::Ask
+    };
+    let answer = w.cx().prompt(kind, w.interpolate(a.get(2)?)?, None).await?;
+    w.remember(a.get(3)?, Value::String(answer));
     Ok(())
 }
 
