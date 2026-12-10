@@ -40,7 +40,7 @@ its terminal UI dependencies.
 apitest run                                                # the project here, above or (the only one) below
 apitest run tests/apitest                                  # a project directory, or tests/apitest/apitest.nova
 apitest run tests/apitest/suites                           # every suite file in a directory
-apitest run --update-lock                                  # suites from ./apitest.nova
+apitest run --update-lock                                  # suites from ./apitest.nova; only a passing run writes the lock
 apitest load suites/billing.js -t "create and fetch invoice" \
   --stages "10s:20,30s:20,10s:0" --threshold "http.p95 < 50ms"
 apitest contract check suites/billing.rhai -u http://127.0.0.1:8080

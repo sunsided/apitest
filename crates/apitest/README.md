@@ -161,7 +161,9 @@ suite billing-rust
 ```
 
 - `RunConfig::lockfile(path)` with `update_lock(true)` records the parameters, request fields and statuses
-  the suites used (the CLI uses `apitest.lock.nova`); the drift check only looks at that surface.
+  the suites used (the CLI uses `apitest.lock.nova`); the drift check only looks at that surface. Only
+  a passing run writes it, and a run of part of the tests merges into the recorded usage. A driver
+  that runs suites with `run_suite_in` calls `runner::update_lockfile` after the last one.
 - Besides the live spec, you can diff against named specs (files or URLs, e.g. what QA and prod run) with
   `RunConfig::drift_target` and `drift_against`, so the check doesn't need a running service.
 - With utoipa, pass the generated document directly:

@@ -92,7 +92,7 @@ Rhai and JavaScript files are run by the CLI. A Python suite is run from Python:
 
 | Call | Rhai | JavaScript | Python |
 |---|---|---|---|
-| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None, signing_jwks=None)` returns a dict; `report["passed"]` is the verdict |
+| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None, signing_jwks=None)` returns a dict; `report["passed"]` is the verdict. With `update_lock=True`, only a passing run writes the lockfile; a failing one adds `lockfile not updated: <why>` to `report["notes"]`. A call is a run of its own: after a spec change, a passing call without `only` starts the recorded usage over |
 | Run and raise on failure | not available | not available | `s.check(base_url, ..)` takes the same arguments and raises `apitest.SuiteFailed` (an `AssertionError`) unless everything passed |
 | Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None, signing_jwks=None)`; `stages` wins over `iterations`, which wins over `duration` |
 | Suite name | not available | not available | `s.name` |
