@@ -100,8 +100,8 @@ pub mod prelude {
     pub use crate::context::{Ctx, Scope};
     pub use crate::contract::{Compat, Contract, DriftTarget};
     pub use crate::dsl::{
-        Actor, actor, current_trace, defer, env, json_includes, link_containing, links, step, undo,
-        unique, unique_email, visit,
+        Actor, actor, current_trace, defer, env, json_includes, link_containing, links, step,
+        step_retry, undo, unique, unique_email, visit,
     };
     pub use crate::http::{RequestOpts, Response};
     #[cfg(feature = "load")]

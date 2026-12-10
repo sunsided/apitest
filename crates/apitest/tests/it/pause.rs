@@ -1,7 +1,7 @@
 //! `cx.pause`, `cx.confirm`, `cx.ask` and `cx.ask_secret` driven by a
 //! scripted prompter: each verdict, paused time and the deadline it extends,
-//! timeouts, redaction, secret answers, the script frontends and the Gherkin
-//! steps.
+//! timeouts, redaction, secret answers, the script frontends, the Gherkin
+//! steps and the retry prompt of `step_retry`.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -794,5 +794,188 @@ mod gherkin {
         let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
         assert!(outcome.contains("mark the test interactive"), "{outcome}");
         assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+/// `step_retry`: a failed step asks whether to run it again.
+mod retry {
+    use super::*;
+    use apitest::dsl::step_retry;
+
+    /// A suite whose interactive test runs step `send` with `step_retry`: it
+    /// fails with `boom` until `passes_from` attempts were made (never for
+    /// 0), counted in `attempts`, with a cleanup counted in `cleaned`.
+    fn retrying(
+        passes_from: usize,
+        attempts: &Arc<AtomicUsize>,
+        cleaned: &Arc<AtomicUsize>,
+    ) -> Suite {
+        retrying_with(passes_from, attempts, cleaned, TestOpts::interactive())
+    }
+
+    /// [`retrying`] with the test options `opts`.
+    fn retrying_with(
+        passes_from: usize,
+        attempts: &Arc<AtomicUsize>,
+        cleaned: &Arc<AtomicUsize>,
+        opts: TestOpts,
+    ) -> Suite {
+        let (attempts, cleaned) = (attempts.clone(), cleaned.clone());
+        Suite::new("people").test_with("check", opts, move |cx| {
+            let (attempts, cleaned) = (attempts.clone(), cleaned.clone());
+            async move {
+                cx.defer("count", move |_| async move {
+                    cleaned.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                });
+                let attempts = &attempts;
+                step_retry("send", || async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    anyhow::ensure!(
+                        passes_from != 0 && n >= passes_from,
+                        "boom with hunter2-token"
+                    );
+                    Ok(n)
+                })
+                .await
+                .map(drop)
+            }
+        })
+    }
+
+    /// The names and verdicts of the steps of `t`, and whether each failed.
+    fn trail(t: &TestReport) -> Vec<(String, Option<String>, bool)> {
+        t.steps
+            .iter()
+            .map(|s| (s.name.clone(), s.verdict.clone(), s.error.is_some()))
+            .collect()
+    }
+
+    /// Retry runs the step again; its second attempt passes. Every attempt
+    /// and the prompt are step records, the prompt names the step, shows
+    /// the redacted error, and its time counts as paused.
+    #[tokio::test]
+    async fn retry_then_pass() {
+        let (attempts, cleaned) = (Arc::default(), Arc::default());
+        let (cfg, seen) = cfg(vec![Verdict::Continue], Duration::from_millis(50));
+        cfg.redactor.secret("hunter2-token");
+        let report = run_suite(&retrying(2, &attempts, &cleaned), &cfg).await;
+        let t = only(&report);
+        assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+        assert!(t.paused_ms >= 50.0, "{}", t.paused_ms);
+        let retry = "retry: step 'send' failed: boom with ***".to_string();
+        assert_eq!(
+            trail(t),
+            [
+                ("send".into(), None, true),
+                (retry, Some("retry".into()), false),
+                ("send (attempt 2)".into(), None, false),
+            ]
+        );
+
+        let prompt = &seen.lock().unwrap()[0];
+        assert_eq!(prompt.kind, PromptKind::Retry);
+        assert_eq!(prompt.step.as_deref(), Some("send"));
+        assert_eq!(prompt.message, "step 'send' failed: boom with ***");
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    }
+
+    /// After a retry fails too, fail ends the step with its own error and
+    /// the person's note; so does an answer the prompter cannot give.
+    #[tokio::test]
+    async fn retry_then_fail() {
+        for (answers, note) in [
+            (
+                vec![Verdict::Continue, Verdict::Fail(Some("still down".into()))],
+                "not retried: still down",
+            ),
+            (vec![Verdict::Continue], "end of input"),
+        ] {
+            let (attempts, cleaned) = (Arc::default(), Arc::default());
+            let (cfg, seen) = cfg_with(answers);
+            let report = run_suite(&retrying(0, &attempts, &cleaned), &cfg).await;
+            let t = only(&report);
+            let Outcome::Failed { message, .. } = &t.outcome else {
+                panic!("{t:?}");
+            };
+            assert!(message.contains(note), "{message}");
+            assert!(
+                message.contains("step 'send (attempt 2)' failed: boom"),
+                "{message}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            assert_eq!(t.steps.len(), 4, "{t:?}");
+            assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Skip at the retry prompt skips the test, abort fails it and cancels
+    /// the run; the step is not run again and cleanups run.
+    #[tokio::test]
+    async fn skip_and_abort_end_the_test() {
+        for (verdict, label) in [(Verdict::Skip, "skip"), (Verdict::Abort, "abort")] {
+            let (attempts, cleaned) = (Arc::default(), Arc::default());
+            let (cfg, _) = cfg_with(vec![verdict]);
+            let report = run_suite(&retrying(2, &attempts, &cleaned), &cfg).await;
+            let t = only(&report);
+            if label == "skip" {
+                assert!(matches!(t.outcome, Outcome::Skipped { .. }), "{t:?}");
+            } else {
+                let outcome = format!("{:?}", t.outcome);
+                assert!(outcome.contains("aborted at a pause"), "{outcome}");
+                assert!(cfg.cancel.is_cancelled());
+            }
+            assert_eq!(t.steps[1].verdict.as_deref(), Some(label));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The time at the retry prompt moves the test's deadline.
+    #[tokio::test]
+    async fn the_retry_prompt_extends_the_deadline() {
+        let (attempts, cleaned) = (Arc::default(), Arc::default());
+        let (cfg, _) = cfg(vec![Verdict::Continue], Duration::from_millis(400));
+        let opts = TestOpts::interactive().timeout(Duration::from_millis(200));
+        let suite = retrying_with(2, &attempts, &cleaned, opts);
+        let report = run_suite(&suite, &cfg).await;
+        assert_eq!(only(&report).outcome, Outcome::Passed, "{report:?}");
+    }
+
+    /// In a run that does not ask, the step fails at once, without a prompt.
+    #[tokio::test]
+    async fn a_run_that_does_not_ask_fails_the_step() {
+        for policy in [InteractivePolicy::Skip, InteractivePolicy::Fail] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (mut cfg, seen) = cfg_with(vec![Verdict::Continue]);
+            cfg.interactive = policy;
+            let suite = Suite::new("people").test("check", {
+                let attempts = Arc::clone(&attempts);
+                move |_| {
+                    let attempts = attempts.clone();
+                    async move {
+                        step_retry("send", || async {
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            anyhow::bail!("boom")
+                        })
+                        .await
+                    }
+                }
+            });
+            let report = run_suite(&suite, &cfg).await;
+            let outcome = format!("{:?}", only(&report).outcome);
+            assert!(outcome.contains("step 'send' failed: boom"), "{outcome}");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Outside a running context `step_retry` is a plain step.
+    #[tokio::test]
+    async fn outside_a_run_it_is_a_step() {
+        assert_eq!(step_retry("x", || async { Ok(7) }).await.unwrap(), 7);
+        let e = step_retry("x", || async { anyhow::bail!("boom") }).await as anyhow::Result<()>;
+        assert_eq!(format!("{:#}", e.unwrap_err()), "step 'x' failed: boom");
     }
 }

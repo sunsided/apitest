@@ -1,5 +1,6 @@
-//! Pauses for a person: `cx.pause(..)`, `cx.confirm(..)`, `cx.ask(..)` and
-//! `cx.ask_secret(..)`.
+//! Pauses for a person: `cx.pause(..)`, `cx.confirm(..)`, `cx.ask(..)`,
+//! `cx.ask_secret(..)` and the question whether to re-run a failed
+//! [`step_retry`](crate::dsl::step_retry).
 //!
 //! A pause asks the run's [`Prompter`] ([`RunConfig::prompter`]), one prompt
 //! at a time across the process. The plain [`TerminalPrompter`] writes to
@@ -39,6 +40,10 @@ pub enum PromptKind {
     /// As [`PromptKind::Ask`], read without echo; the answer is a secret of
     /// the run (`cx.ask_secret`).
     AskSecret,
+    /// A [`step_retry`](crate::dsl::step_retry) failed; the message is its
+    /// error. [`Verdict::Continue`] runs the step again; [`Verdict::Fail`]
+    /// lets it fail with its own error.
+    Retry,
 }
 
 impl PromptKind {
@@ -56,6 +61,7 @@ impl std::fmt::Display for PromptKind {
             Self::Confirm => "confirm",
             Self::Ask => "ask",
             Self::AskSecret => "ask_secret",
+            Self::Retry => "retry",
         })
     }
 }
@@ -78,13 +84,14 @@ pub struct Prompt {
 /// The person's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Go on (for a confirm: yes).
+    /// Go on (for a confirm: yes; for a retry: run the step again).
     Continue,
     /// The text typed at an ask ([`PromptKind::asks`]); a prompter answers
     /// an ask with this, or with one of the other verdicts. At a pause or
     /// confirm it counts as [`Verdict::Continue`].
     Answer(String),
-    /// Fail the test, with an optional note (for a confirm: no).
+    /// Fail the test, with an optional note (for a confirm: no; for a
+    /// retry: the step fails with its own error and the note).
     Fail(Option<String>),
     /// End the test as skipped.
     Skip,
@@ -192,6 +199,7 @@ where
                 write!(out, "{}", menu(prompt.kind))?;
             }
             Key::Answer(verdict) => return Ok(verdict),
+            Key::Reask if prompt.kind == PromptKind::Retry => return Ok(Verdict::Continue),
             Key::Reask => {
                 at_menu = !prompt.kind.asks();
                 write!(out, "{}", render(prompt))?;
@@ -220,7 +228,8 @@ enum Key {
 }
 
 /// Reads one typed line: Enter or `c`/`y` continue, `f`/`n` fail (the note
-/// follows), `s` skip, `r` re-ask, `l` last response, `a` abort.
+/// follows), `s` skip, `r` re-ask (at a retry: retry), `l` last response,
+/// `a` abort.
 fn key(line: &str) -> Key {
     match line.trim().to_ascii_lowercase().as_str() {
         "" | "c" | "y" | "yes" => Key::Answer(Verdict::Continue),
@@ -262,6 +271,9 @@ fn menu(kind: PromptKind) -> &'static str {
         PromptKind::Ask => "   type the answer, then Enter (an empty line shows the keys)\n   > ",
         PromptKind::AskSecret => {
             "   type the answer (hidden), then Enter (an empty line shows the keys)\n   > "
+        }
+        PromptKind::Retry => {
+            "   [Enter/r] retry  [f] fail…  [s] skip  [l] last response  [a] abort run\n   > "
         }
     }
 }
@@ -633,8 +645,7 @@ impl Ctx {
             );
         }
 
-        #[cfg(feature = "load")]
-        if self.metrics().is_some() {
+        if self.under_load() {
             bail!("cx.{kind}: load runs cannot pause for a person");
         }
 
@@ -662,7 +673,7 @@ impl Ctx {
         let verdict = screen(kind, verdict, redactor);
         let (label, result) = conclude(kind, verdict.transpose(), timeout);
         if let Err(e) = &result
-            && let Some(outcome) = ending(e, &label)
+            && let Some(outcome) = ending(kind, e, &label)
         {
             self.pause_state().0.lock().unwrap().ended = Some(outcome);
         }
@@ -683,6 +694,21 @@ impl Ctx {
             verdict: Some(redactor.redact(&label)),
         });
         result
+    }
+
+    /// Whether this run asks a person: its policy is `ask` and it is not a
+    /// load run.
+    pub(crate) fn asks(&self) -> bool {
+        self.config().interactive == InteractivePolicy::Ask && !self.under_load()
+    }
+
+    /// Whether this scope runs under `apitest load`, which never asks.
+    fn under_load(&self) -> bool {
+        #[cfg(feature = "load")]
+        let loaded = self.metrics().is_some();
+        #[cfg(not(feature = "load"))]
+        let loaded = false;
+        loaded
     }
 
     /// The last response received in this scope or an enclosing one.
@@ -712,8 +738,9 @@ fn screen(
     })
 }
 
-/// The verdict as a step label (`continue`, `answer: <text>`, `provided`,
-/// `fail: <note>`, `skip`, `abort`, `timeout`) and what the pause returns.
+/// The verdict as a step label (`continue`, `retry`, `answer: <text>`,
+/// `provided`, `fail: <note>`, `skip`, `abort`, `timeout`) and what the pause
+/// returns.
 /// `verdict` is `None` on timeout.
 fn conclude(
     kind: PromptKind,
@@ -735,12 +762,15 @@ fn conclude(
         Ok(Some(Verdict::Answer(text))) if kind == PromptKind::Ask => {
             (format!("answer: {text}"), Ok(text))
         }
+        Ok(Some(Verdict::Continue | Verdict::Answer(_))) if kind == PromptKind::Retry => {
+            ("retry".into(), Ok(String::new()))
+        }
         Ok(Some(Verdict::Continue | Verdict::Answer(_))) => ("continue".into(), Ok(String::new())),
         Ok(Some(Verdict::Fail(note))) => {
-            let why = if kind == PromptKind::Confirm {
-                "answered no"
-            } else {
-                "failed at a pause"
+            let why = match kind {
+                PromptKind::Confirm => "answered no",
+                PromptKind::Retry => "not retried",
+                _ => "failed at a pause",
             };
             match note {
                 Some(n) => (format!("fail: {n}"), Err(anyhow::anyhow!("{why}: {n}"))),
@@ -755,15 +785,17 @@ fn conclude(
     }
 }
 
-/// The outcome the test keeps after a pause that ended with `e` labelled
-/// `label`: skipped for `skip`, failed for a person's `fail` or `abort` and
-/// for a prompter error such as end of input.
-fn ending(e: &anyhow::Error, label: &str) -> Option<Outcome> {
+/// The outcome the test keeps after a `kind` pause that ended with `e`
+/// labelled `label`: skipped for `skip`, failed for a person's `fail` or
+/// `abort` and for a prompter error such as end of input. At a retry only
+/// `skip` and `abort` stick; otherwise the step fails with its own error.
+fn ending(kind: PromptKind, e: &anyhow::Error, label: &str) -> Option<Outcome> {
+    let failed = label.starts_with("fail") || label == "error";
     if label == "skip" {
         Some(Outcome::Skipped {
             reason: "skipped at a pause".into(),
         })
-    } else if label.starts_with("fail") || label == "abort" || label == "error" {
+    } else if label == "abort" || (failed && kind != PromptKind::Retry) {
         Some(Outcome::failed(e))
     } else {
         None
@@ -1029,6 +1061,38 @@ mod tests {
         assert!(shown.contains("[a] abort run"), "{shown}");
     }
 
+    /// At a retry, Enter and `r` run the step again, and the menu offers no
+    /// re-ask; fail lets the step's own error stand, skip and abort stick.
+    #[test]
+    fn retries() {
+        let retry = of(PromptKind::Retry);
+        for line in ["", "R"] {
+            let (verdict, out) = answer_lines(&retry, &[line]);
+            assert_eq!(verdict.unwrap(), Verdict::Continue, "{line:?}");
+            assert!(
+                out.ends_with(
+                    "[Enter/r] retry  [f] fail…  [s] skip  [l] last response  [a] abort run\n   > "
+                ),
+                "{out}"
+            );
+            assert!(!out.contains("re-ask"), "{out}");
+        }
+
+        let c = |v| conclude(PromptKind::Retry, Ok(Some(v)), None);
+        assert_eq!(c(Verdict::Continue).0, "retry");
+        let (label, r) = c(Verdict::Fail(Some("down".into())));
+        let e = r.unwrap_err();
+        assert_eq!(
+            (label.as_str(), e.to_string().as_str()),
+            ("fail: down", "not retried: down")
+        );
+        assert!(ending(PromptKind::Retry, &e, &label).is_none());
+        assert!(ending(PromptKind::Retry, &e, "error").is_none());
+        assert!(ending(PromptKind::Retry, &e, "skip").is_some());
+        assert!(ending(PromptKind::Retry, &e, "abort").is_some());
+        assert_eq!(PromptKind::Retry.to_string(), "retry");
+    }
+
     #[test]
     fn verdicts_conclude() {
         let c = |v| conclude(PromptKind::Confirm, Ok(Some(v)), None);
@@ -1048,6 +1112,6 @@ mod tests {
         assert_eq!((label.as_str(), r.unwrap().as_str()), ("continue", ""));
         let (label, r) = conclude(PromptKind::Pause, Ok(None), Some(Duration::from_secs(1)));
         assert_eq!(label, "timeout");
-        assert!(ending(&r.unwrap_err(), &label).is_none());
+        assert!(ending(PromptKind::Pause, &r.unwrap_err(), &label).is_none());
     }
 }

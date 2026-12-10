@@ -287,7 +287,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 These helpers exist in the Rust API but not in the script frontends:
 
 - Actors (`Actor`) with their own service, headers and credentials. Scripts can use the `as` and `service` request options instead.
-- `step`, which names, times and reports a part of a test.
+- `step`, which names, times and reports a part of a test, and `step_retry`, which a person can run again after it failed (see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)).
 - `rollback` and `undo`, which register the request that reverts a call. Scripts use `cx.defer`.
 - Partial JSON matching: `expect_json`, `json_includes` and `assert_json!`.
 - Typed body access by JSON pointer: `Response::get`, `Response::pointer` and `Response::json`.

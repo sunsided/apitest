@@ -6,7 +6,7 @@
 //! paths stay `apitest::dsl::*`:
 //!
 //! - [`Actor`]: who calls an API, with which credentials.
-//! - context-free helpers: [`step`], [`undo`], [`defer`], [`visit`], [`eventually!`](crate::eventually), ...
+//! - context-free helpers: [`step`], [`step_retry`], [`undo`], [`defer`], [`visit`], [`eventually!`](crate::eventually), ...
 //! - test data: [`unique`], [`unique_email`], [`links`], [`link_containing`].
 //! - JSON matching: [`json_includes`] and [`assert_json!`](crate::assert_json).
 //!
@@ -41,7 +41,7 @@ pub use actor::Actor;
 pub use data::{capture, link_containing, links, unique, unique_email};
 #[doc(hidden)]
 pub use helpers::Retry;
-pub use helpers::{actor, current_trace, cx, defer, env, step, undo, visit};
+pub use helpers::{actor, current_trace, cx, defer, env, step, step_retry, undo, visit};
 pub use json::{AsJson, json_includes};
 #[cfg(feature = "rhai")]
 pub(crate) use time::unit_seconds;

@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use super::Actor;
 use crate::context::{Ctx, current};
 use crate::http::{Request, Response};
+use crate::prompt::PromptKind;
 use crate::report::StepReport;
 
 /// A named actor from the configuration; see [`Actor::from_config`].
@@ -132,6 +133,70 @@ where
         }
 
         result.with_context(|| format!("step '{name}' failed"))
+    }
+}
+
+/// Runs `work()` as a [`step`] that a person can run again after it failed.
+/// In a run that asks ([`InteractivePolicy::Ask`]), a failure shows its
+/// error at a prompt: retry calls `work` again as the step
+/// `<name> (attempt <n>)`; fail lets the step fail with its own error and
+/// the person's note; skip and abort end the test as at a pause. The time at
+/// the prompt counts as paused. Each attempt is a step record, each prompt a
+/// step `retry: <error>` with its verdict.
+///
+/// In any other run, under `apitest load` and outside a running context it
+/// is [`step`] with a closure: a failure fails the step at once.
+///
+/// ```no_run
+/// # use apitest::prelude::*;
+/// # async fn demo(mailbox: &Actor) -> Result<()> {
+/// let mails = step_retry("refund mail arrived", || async move {
+///     mailbox.get("/messages").expect(200).await
+/// })
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`InteractivePolicy::Ask`]: crate::interactive::InteractivePolicy::Ask
+///
+/// # Errors
+///
+/// Returns the error of the last attempt, as [`step`] does, with the
+/// person's verdict added when they did not retry.
+pub async fn step_retry<T, F, W>(name: impl Into<String>, mut work: F) -> Result<T>
+where
+    F: FnMut() -> W,
+    W: IntoFuture<Output = Result<T>>,
+{
+    let name = name.into();
+    let cx = current().ok().filter(Ctx::asks);
+    let mut attempt = 1;
+    loop {
+        let error = match step(attempt_name(&name, attempt), work()).await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let Some(cx) = &cx else {
+            return Err(error);
+        };
+
+        let asked = cx.prompt(PromptKind::Retry, format!("{error:#}"), None);
+        if let Err(verdict) = crate::prompt::in_step(name.clone(), asked).await {
+            return Err(error.context(format!("{verdict:#}")));
+        }
+
+        attempt += 1;
+    }
+}
+
+/// The step name of the `attempt`th run of step `name`: the name itself
+/// for the first.
+pub(crate) fn attempt_name(name: &str, attempt: u32) -> String {
+    if attempt == 1 {
+        name.to_string()
+    } else {
+        format!("{name} (attempt {attempt})")
     }
 }
 
