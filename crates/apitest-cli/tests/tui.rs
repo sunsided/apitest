@@ -31,6 +31,8 @@ impl Project {
 /// A project with one passing Rhai suite and the given extra config lines.
 fn project(name: &str, config: &str) -> Project {
     let dir = std::env::temp_dir().join(format!("apitest-tui-{name}-{}", std::process::id()));
+    // A test that panicked leaves its directory, and its log, behind.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("apitest.nova"),
@@ -196,7 +198,9 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
-    if Command::new("script").arg("--version").output().is_err() {
+    // `-e` and `-c` are util-linux's; other `script`s don't have them.
+    let probe = Command::new("script").arg("--version").output();
+    if !probe.is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"script from util-linux")) {
         eprintln!("skipped: util-linux `script` is not installed");
         return;
     }
