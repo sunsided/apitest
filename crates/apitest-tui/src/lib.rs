@@ -58,7 +58,9 @@ pub struct Options {
     /// The run configuration, its variables already checked. Each run
     /// gets its own event sink in place of [`RunConfig::events`].
     pub cfg: RunConfig,
-    /// The file each suite was loaded from, by suite name, for `e`.
+    /// The file each suite was loaded from, by suite name, for `e`. A name
+    /// that suites of several files share is best left out: `e` then says
+    /// so instead of opening one of them.
     pub files: HashMap<String, PathBuf>,
 }
 

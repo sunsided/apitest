@@ -36,7 +36,8 @@ pub(crate) struct App {
     pub(crate) tree: Tree,
     /// The Run tab's selection, focus and filter.
     pub(crate) tab: RunTab,
-    /// The file each suite was loaded from.
+    /// The file each suite was loaded from, by name; names that several
+    /// files use are missing.
     files: HashMap<String, PathBuf>,
     /// Whether the help screen is open.
     pub(crate) help: bool,
@@ -100,13 +101,13 @@ impl App {
         Action::None
     }
 
-    /// `e`: the file of `suite`, if it came from one.
+    /// `e`: the file of `suite`, if it came from exactly one.
     fn edit(&mut self, suite: &str) -> Action {
         if let Some(path) = self.files.get(suite) {
             return Action::Edit(path.clone());
         }
 
-        self.notice = Some(format!("suite {suite} has no file to open"));
+        self.notice = Some(format!("suite {suite} has no single file to open"));
         Action::None
     }
 
