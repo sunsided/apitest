@@ -35,6 +35,11 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Filter the tree by test name, like --only (Enter keeps it, Esc clears it)",
     },
     Binding {
+        keys: "t",
+        bar: Some("timings"),
+        help: "Cycle the right pane: detail, waterfall, slowest, percentiles per operation",
+    },
+    Binding {
         keys: "e",
         bar: Some("edit"),
         help: "Open the selected suite's file in $VISUAL or $EDITOR",

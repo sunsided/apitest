@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use apitest::Outcome;
 use apitest::contract::DriftReport;
-use apitest::events::{Event, RequestEvent, StepId, SuitePlan};
+use apitest::events::{Event, RequestEvent, ScopeEvent, StepId, SuitePlan};
 use apitest::report::{SuiteReport, TestReport};
 
 /// Every suite seen so far, in the order they first ran.
@@ -65,6 +65,9 @@ pub(crate) struct TestNode {
     pub(crate) ended_at: Option<f64>,
     /// Its steps, in the order they started.
     pub(crate) steps: Vec<StepNode>,
+    /// Its fixture setups, hooks, setup, teardown and cleanups, as they
+    /// ended.
+    pub(crate) phases: Vec<Phase>,
     /// The requests it sent.
     pub(crate) requests: Vec<RequestEvent>,
     /// Its log lines.
@@ -105,8 +108,24 @@ pub(crate) struct StepNode {
     pub(crate) name: String,
     /// Its duration, once it ended.
     pub(crate) ms: Option<f64>,
+    /// When it began, in ms since the run started, once it ended.
+    pub(crate) at: Option<f64>,
     /// Its error.
     pub(crate) error: Option<String>,
+}
+
+/// A fixture setup, hook, test setup or teardown, or a cleanup of a test:
+/// a bar of its own in the waterfall.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Phase {
+    /// What ran: `fixture db`, `BeforeEach`, `cleanup drop`.
+    pub(crate) label: String,
+    /// When it began, in ms since the run started.
+    pub(crate) at: Option<f64>,
+    /// How long it took.
+    pub(crate) ms: f64,
+    /// Whether it failed.
+    pub(crate) failed: bool,
 }
 
 /// A failure with its cause chain, for miette.
@@ -155,29 +174,61 @@ impl Tree {
                 parent,
                 name,
             } => self.with_test(test, |n| n.step_started(*step, *parent, name)),
-            Event::StepFinished {
-                test,
-                step,
-                ms,
-                error,
-                ..
-            } => self.with_test(test, |n| {
-                if let Some(s) = n.steps.iter_mut().find(|s| s.id == *step) {
-                    s.ms = Some(*ms);
-                    s.error.clone_from(error);
-                }
-            }),
+            Event::StepFinished { .. }
+            | Event::ScopeFinished { .. }
+            | Event::CleanupFinished { .. } => self.timed(event),
             Event::Request(r) => {
                 if let Some(id) = &r.test {
                     self.with_test(id, |n| n.requests.push(r.clone()));
                 }
             }
-            Event::Log { scope, line } => self.log(scope, line),
+            Event::Log { scope, line } => {
+                if let Some(t) = self.test_in(scope) {
+                    t.logs.push(line.clone());
+                }
+            }
             Event::TestFinished { report, chain } => self.finished(report, chain, t),
             Event::SuiteFinished {
                 report,
                 setup_chain,
             } => self.suite_finished(report, setup_chain),
+            _ => {}
+        }
+    }
+
+    /// Folds the end of a step, scope or cleanup in, with its timing.
+    fn timed(&mut self, event: &Event) {
+        match event {
+            Event::StepFinished {
+                test,
+                step,
+                ms,
+                at_ms,
+                error,
+            } => self.with_test(test, |n| {
+                if let Some(s) = n.steps.iter_mut().find(|s| s.id == *step) {
+                    s.ms = Some(*ms);
+                    s.at = *at_ms;
+                    s.error.clone_from(error);
+                }
+            }),
+            Event::ScopeFinished {
+                path,
+                kind,
+                ms,
+                at_ms,
+                error,
+            } => self.phase(path, scope_label(kind), *at_ms, *ms, error.is_some()),
+            Event::CleanupFinished {
+                scope,
+                label,
+                ms,
+                at_ms,
+                error,
+            } => {
+                let label = format!("cleanup {label}");
+                self.phase(scope, label, *at_ms, *ms, error.is_some());
+            }
             _ => {}
         }
     }
@@ -245,23 +296,30 @@ impl Tree {
         }
     }
 
-    /// A log line of `scope` (`suite/…/test`): the test named by the
-    /// innermost matching segment gets it.
-    fn log(&mut self, scope: &str, line: &str) {
+    /// The test a scope path (`suite/…/test`) belongs to: the one named by
+    /// its innermost matching segment. Suite and run scopes belong to none.
+    fn test_in(&mut self, scope: &str) -> Option<&mut TestNode> {
         let mut parts = scope.split('/');
-        let Some(suite) = parts
+        let suite = parts
             .next()
-            .and_then(|s| self.suites.iter_mut().find(|n| n.name == s))
-        else {
-            return;
-        };
+            .and_then(|s| self.suites.iter_mut().find(|n| n.name == s))?;
         let names: Vec<&str> = parts.collect();
-        let test = names
+        let i = names
             .iter()
             .rev()
-            .find_map(|seg| suite.tests.iter_mut().position(|t| t.name == *seg));
-        if let Some(i) = test {
-            suite.tests[i].logs.push(line.to_string());
+            .find_map(|seg| suite.tests.iter().position(|t| t.name == *seg))?;
+        Some(&mut suite.tests[i])
+    }
+
+    /// A phase `label` of the test `scope` belongs to, begun `at`.
+    fn phase(&mut self, scope: &str, label: String, at: Option<f64>, ms: f64, failed: bool) {
+        if let Some(t) = self.test_in(scope) {
+            t.phases.push(Phase {
+                label,
+                at,
+                ms,
+                failed,
+            });
         }
     }
 
@@ -305,6 +363,17 @@ impl Tree {
                 n.finish(r, &[], 0.0);
             }
         }
+    }
+}
+
+/// The waterfall label of a scope: `fixture db`, `BeforeEach` (as the
+/// runner names hooks in its errors), `setup`.
+fn scope_label(kind: &ScopeEvent) -> String {
+    match kind {
+        ScopeEvent::Fixture { name, .. } => format!("fixture {name}"),
+        ScopeEvent::Hook { hook } => format!("{hook:?}"),
+        ScopeEvent::TestSetup => "setup".into(),
+        ScopeEvent::TestTeardown => "teardown".into(),
     }
 }
 
@@ -353,6 +422,7 @@ impl TestNode {
             began_at: None,
             ended_at: None,
             steps: vec![],
+            phases: vec![],
             requests: vec![],
             logs: vec![],
             failure: None,
@@ -370,6 +440,7 @@ impl TestNode {
             depth,
             name: name.into(),
             ms: None,
+            at: None,
             error: None,
         });
     }
@@ -402,6 +473,7 @@ impl TestNode {
                     depth: 0,
                     name: s.name.clone(),
                     ms: Some(s.duration_ms),
+                    at: None,
                     error: s.error.clone(),
                 })
                 .collect();

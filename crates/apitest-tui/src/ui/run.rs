@@ -15,6 +15,7 @@ use apitest::events::{RequestEvent, Validation};
 
 use crate::app::App;
 use crate::run_tab::Focus;
+use crate::timings::View;
 use crate::tree::{Failure, Row, Status, SuiteNode, TestNode, Tree};
 
 /// Spinner frames for running tests.
@@ -199,19 +200,31 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App, s: Option<usize>, now: In
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// The detail pane: the selected test's steps, failure, requests and
-/// logs, or the selected suite's summary.
+/// The right pane: the detail of the selected test or suite, or a timing
+/// view (`t`).
 fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instant) {
-    let (title, lines) = match row {
-        Some(Row::Test(s, t)) => {
-            let test = &app.tree.suites[s].tests[t];
-            (test.id.clone(), test_detail(&app.tree, test, now))
-        }
-        Some(Row::Suite(s)) => {
-            let suite = &app.tree.suites[s];
-            (suite.name.clone(), suite_detail(suite))
-        }
-        None => (String::new(), vec![Line::from("no tests yet").dim()]),
+    let width = usize::from(area.width.saturating_sub(2));
+    let (title, lines) = match app.tab.view {
+        View::Detail => detail(app, row, now),
+        View::Waterfall => match row {
+            Some(Row::Test(s, t)) => {
+                let test = &app.tree.suites[s].tests[t];
+                let lines = super::timings::waterfall(test, width);
+                (format!("Waterfall · {}", test.id), lines)
+            }
+            _ => (
+                "Waterfall".into(),
+                vec![Line::from("select a test for its waterfall").dim()],
+            ),
+        },
+        View::Slowest => (
+            "Slowest steps and requests".into(),
+            super::timings::slowest(&app.timings, width),
+        ),
+        View::Percentiles => (
+            "Percentiles per operation".into(),
+            super::timings::percentiles(&app.timings, width),
+        ),
     };
 
     let mut block = Block::bordered().title(format!(" {title} "));
@@ -225,6 +238,21 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
             .scroll((app.tab.scroll, 0)),
         area,
     );
+}
+
+/// The title and lines of the detail of the selected test or suite.
+fn detail(app: &App, row: Option<Row>, now: Instant) -> (String, Vec<Line<'static>>) {
+    match row {
+        Some(Row::Test(s, t)) => {
+            let test = &app.tree.suites[s].tests[t];
+            (test.id.clone(), test_detail(&app.tree, test, now))
+        }
+        Some(Row::Suite(s)) => {
+            let suite = &app.tree.suites[s];
+            (suite.name.clone(), suite_detail(suite))
+        }
+        None => (String::new(), vec![Line::from("no tests yet").dim()]),
+    }
 }
 
 /// The lines of a test's detail.
@@ -358,7 +386,7 @@ fn padded(mut left: Span<'static>, right: &str, width: usize) -> Line<'static> {
 /// `s` cut to at most `cols` terminal columns, ending in `…` where it was
 /// cut. Columns, not chars: a CJK character or an emoji takes two, a
 /// combining mark none.
-fn truncate(s: &str, cols: usize) -> String {
+pub(super) fn truncate(s: &str, cols: usize) -> String {
     if s.width() <= cols {
         return s.to_string();
     }
@@ -390,7 +418,7 @@ fn ms(ms: Option<f64>) -> String {
 }
 
 /// `212 ms` below a second, `1.92 s` above.
-fn duration(ms: f64) -> String {
+pub(super) fn duration(ms: f64) -> String {
     if ms < 1000.0 {
         format!("{ms:.0} ms")
     } else {
@@ -398,8 +426,8 @@ fn duration(ms: f64) -> String {
     }
 }
 
-/// `n` as a float, for the timeline's few columns.
-fn float(n: usize) -> f64 {
+/// `n` as a float, for the few columns of the timeline and waterfall.
+pub(super) fn float(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 

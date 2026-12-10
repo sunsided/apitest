@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use apitest::runner::Selection;
 
+use crate::timings::View;
 use crate::tree::{Row, Tree};
 
 /// The pane that arrow keys move in.
@@ -45,6 +46,8 @@ pub(crate) struct RunTab {
     pub(crate) filter: String,
     /// Whether keys go into the filter.
     pub(crate) typing: bool,
+    /// What the right pane shows.
+    pub(crate) view: View,
 }
 
 impl RunTab {
@@ -78,6 +81,10 @@ impl RunTab {
             KeyCode::Right => self.expand(tree, Some(true)),
             KeyCode::Enter => self.expand(tree, None),
             KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('t') => {
+                self.view = self.view.next();
+                self.scroll = 0;
+            }
             KeyCode::Char('r') => return self.rerun(tree),
             KeyCode::Char('f') => return failed(tree),
             KeyCode::Char('e') => {

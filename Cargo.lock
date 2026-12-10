@@ -177,6 +177,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "apitest",
+ "hdrhistogram",
  "ratatui",
  "tokio",
  "unicode-width 0.2.3",

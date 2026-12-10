@@ -17,6 +17,7 @@ use crate::keys;
 use crate::model::RunInfo;
 
 mod run;
+mod timings;
 
 /// Draws `app` as of `now` into `f`.
 pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
@@ -138,7 +139,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lines[11],
-            " r rerun · f failed · a all · / filter · e edit · ? help · q quit"
+            " r rerun · f failed · a all · / filter · t timings · e edit · ? help · q quit"
         );
 
         app.on_event(&finished(RunOutcome::Passed), later);
@@ -208,6 +209,6 @@ pub(crate) mod tests {
 │void_invoice                            ███││                                                     │
 │refund                                     ││                                                     │
 └───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
- r rerun · f failed · a all · / filter · e edit · ? help · q quit
+ r rerun · f failed · a all · / filter · t timings · e edit · ? help · q quit
 ";
 }
