@@ -5,7 +5,7 @@
 //! file behind; the next start finds it and decides with [`on_start`] what to
 //! do. This module owns the file, its lock and that decision. It does not run
 //! steps: the CLI runs the steps of `apitest.nova`, the
-//! [harness](crate::harness) the closures of a `Plan`.
+//! `harness` module (feature `harness`) the closures of a `Plan`.
 //!
 //! ```mermaid
 //! flowchart LR
