@@ -365,6 +365,26 @@ async fn concurrent_pauses_take_turns() {
     assert_eq!(pauses.count(), 2, "{t:?}");
 }
 
+/// Two pauses at once keep the frame paused until the second ends: the
+/// deadline moves past both and the paused time spans both waits.
+#[tokio::test]
+async fn concurrent_pauses_extend_the_deadline_until_the_last_ends() {
+    let (cfg, _) = cfg(
+        vec![Verdict::Continue, Verdict::Continue],
+        Duration::from_millis(300),
+    );
+    let opts = TestOpts::interactive().timeout(Duration::from_millis(200));
+    let suite = Suite::new("people").test_with("check", opts, |cx| async move {
+        let (a, b) = tokio::join!(cx.pause("first"), cx.pause("second"));
+        a.and(b)
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    // The second waits for the first's turn, then for its own answer.
+    assert!(t.paused_ms >= 600.0, "{}", t.paused_ms);
+}
+
 /// A long last response is cut, and the cut is marked.
 #[tokio::test]
 async fn long_last_responses_are_cut() {
