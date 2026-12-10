@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{BuildHasher as _, RandomState};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,20 +59,18 @@ pub(crate) enum RecordedSelection {
 }
 
 impl RecordedSelection {
-    /// The recorded form of `select`, or `External` when the tag
-    /// expression `tags` narrowed the loaded suites.
+    /// The recorded form of `select`. `All` becomes `External` when the
+    /// tag expression `tags` narrowed the loaded suites; a narrower
+    /// selection stays as it is, since it is never a full run either way.
     pub(crate) fn of(select: &Selection, tags: Option<&str>) -> Self {
-        if let Some(tags) = tags {
-            return Self::External {
+        match (select, tags) {
+            (Selection::All, Some(tags)) => Self::External {
                 filter: Some(format!("--tags {tags}")),
                 partition: None,
-            };
-        }
-
-        match select {
-            Selection::All => Self::All,
-            Selection::Matching(names) => Self::Matching(names.clone()),
-            Selection::Exact(ids) => Self::Exact(ids.clone()),
+            },
+            (Selection::All, None) => Self::All,
+            (Selection::Matching(names), _) => Self::Matching(names.clone()),
+            (Selection::Exact(ids), _) => Self::Exact(ids.clone()),
         }
     }
 }
@@ -294,9 +292,17 @@ impl History {
         fs::create_dir_all(dir).map_err(|e| at(dir, &e))?;
         run.git_revision = git_revision(dir);
 
-        let name = file_name(now, salt(now));
         let json = serde_json::to_vec_pretty(&run).map_err(io::Error::other)?;
-        write_atomic(dir, &name, &json).map_err(|e| at(&dir.join(&name), &e))?;
+        // Another process may have taken the name; a new salt avoids it.
+        let mut tries = 0;
+        loop {
+            let name = file_name(now, salt(now));
+            match write_new(dir, &name, &json) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
+                done => break done.map_err(|e| at(&dir.join(&name), &e))?,
+            }
+        }
+
         prune(dir, KEEP).map_err(|e| at(dir, &e))?;
         Ok(created)
     }
@@ -347,10 +353,12 @@ fn civil(days: u64) -> (u64, u64, u64) {
     (yoe + era * 400 + u64::from(m <= 2), m, d)
 }
 
-/// 32 random bits for a file name, so two processes that finish a run in
-/// the same millisecond don't pick the same name.
+/// A salt for a file name: the low 32 bits of a hash keyed from the OS's
+/// randomness, so two processes that finish a run in the same millisecond
+/// are unlikely to pick the same name. [`write_new`] refuses a clash
+/// anyway, so uniqueness doesn't rest on it.
 fn salt(now: SystemTime) -> u32 {
-    // Each `RandomState` is keyed from the OS's randomness.
+    // Each `RandomState` gets new keys, from a per-thread random seed.
     let h = RandomState::new().hash_one((now, std::process::id()));
     u32::try_from(h % (1 << 32)).unwrap_or_default()
 }
@@ -366,17 +374,21 @@ pub(crate) fn is_run_file(name: &str) -> bool {
         })
 }
 
-/// Writes `bytes` to `dir/name` through a temporary file in `dir` and a
-/// rename, so the file appears whole or not at all.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    // The leading dot keeps it from looking like a run file.
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dir.join(name)));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-
-    written
+/// Writes `bytes` as the new file `dir/name`, through a temporary file in
+/// `dir`: the file appears whole or not at all, and never replaces an
+/// existing one, on Unix and Windows alike. A temporary file left by a
+/// failure is removed.
+///
+/// # Errors
+///
+/// `AlreadyExists` if `dir/name` exists; else why writing failed.
+fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    // Its name starts with `.tmp`, so it never looks like a run file.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist_noclobber(dir.join(name))
+        .map(drop)
+        .map_err(|e| e.error)
 }
 
 /// The run files in `dir`, oldest first.
@@ -547,10 +559,10 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_write_leaves_no_temporary_file() {
         let tmp = tempfile::tempdir().unwrap();
-        // The target is a directory, so the rename fails.
+        // The name is taken, by a directory here.
         let name = "20261119T145306.123Z-3f9a0c1e.json";
         fs::create_dir_all(tmp.path().join(name).join("x")).unwrap();
-        assert!(write_atomic(tmp.path(), name, b"{}").is_err());
+        assert!(write_new(tmp.path(), name, b"{}").is_err());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
 
         let history = History {
@@ -561,6 +573,19 @@ pub(crate) mod tests {
             .record(run_file(RunOutcome::Passed), SystemTime::now())
             .unwrap_err();
         assert!(err.to_string().contains("file"), "{err}");
+    }
+
+    /// A file of the same name, as another process could have written in
+    /// the same millisecond, is never replaced.
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = file_name(UNIX_EPOCH, 0);
+        write_new(tmp.path(), &name, b"first").unwrap();
+        let err = write_new(tmp.path(), &name, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"first");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     /// 53 runs, the oldest pinned, and two files that aren't runs: the
@@ -728,6 +753,11 @@ pub(crate) mod tests {
         assert_eq!(
             RecordedSelection::of(&Selection::Matching(vec!["t".into()]), None),
             RecordedSelection::Matching(vec!["t".into()])
+        );
+        assert_eq!(
+            RecordedSelection::of(&exact, Some("@smoke")),
+            RecordedSelection::Exact(["s::t".to_string()].into()),
+            "a rerun under --tags records what it reran"
         );
         assert_eq!(
             RecordedSelection::of(&Selection::All, Some("@smoke")),
