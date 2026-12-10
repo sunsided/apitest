@@ -65,7 +65,10 @@ pub enum Verdict {
     Fail(Option<String>),
     /// End the test as skipped.
     Skip,
-    /// Abort the whole run.
+    /// Fail the test, then cancel the run through
+    /// [`RunConfig::cancel`](crate::RunConfig::cancel): the other tests stop
+    /// after [`RunConfig::cancel_grace`](crate::RunConfig::cancel_grace) or
+    /// do not start, and every cleanup still runs.
     Abort,
 }
 
@@ -365,8 +368,8 @@ impl Ctx {
     /// # Errors
     ///
     /// Fails when the person fails, skips or aborts (the test then ends that
-    /// way, even if the error is caught), or when the run does not ask
-    /// (mark the test interactive).
+    /// way, even if the error is caught; an abort also cancels the run), or
+    /// when the run does not ask (mark the test interactive).
     pub async fn pause(&self, message: impl Into<String>) -> Result<()> {
         self.prompt(PromptKind::Pause, message.into(), None).await
     }
@@ -446,6 +449,10 @@ impl Ctx {
         {
             self.pause_state().0.lock().unwrap().ended = Some(outcome);
         }
+        // After the test's own outcome is set, so the abort fails it rather than cancelling it.
+        if label == "abort" {
+            cfg.cancel.cancel();
+        }
 
         self.record_step(StepReport {
             name: format!("{kind}: {message}"),
@@ -499,9 +506,7 @@ fn conclude(
         Ok(Some(Verdict::Skip)) => ("skip".into(), Err(anyhow::anyhow!("skipped at a pause"))),
         Ok(Some(Verdict::Abort)) => (
             "abort".into(),
-            Err(anyhow::anyhow!(
-                "the run was to be aborted at a pause; aborting needs #127, so this test fails instead"
-            )),
+            Err(anyhow::anyhow!("the run was aborted at a pause")),
         ),
     }
 }

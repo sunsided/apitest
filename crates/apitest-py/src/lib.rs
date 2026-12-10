@@ -333,8 +333,9 @@ impl PyCtx {
     }
 
     /// Waits until a person continues after reading `message`; for tests
-    /// marked `interactive=True`. Raises when the person fails or skips, or
-    /// without an answer within `timeout_ms`.
+    /// marked `interactive=True`. Raises when the person fails, skips or
+    /// aborts (which also cancels the run), or without an answer within
+    /// `timeout_ms`.
     #[pyo3(signature = (message, *, timeout_ms=None))]
     fn pause(&self, py: Python<'_>, message: &str, timeout_ms: Option<u64>) -> PyResult<()> {
         self.prompt(py, PromptKind::Pause, message, timeout_ms)
