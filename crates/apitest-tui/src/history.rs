@@ -947,6 +947,65 @@ pub(crate) mod tests {
         assert_eq!(Runs::load(&dir.join("missing")).entries.len(), 0);
     }
 
+    /// A replayed run shows every step with its duration and error: steps
+    /// with ids nest by their parent, and a report whose steps have no ids
+    /// (written without an event sink) shows them from the report.
+    #[test]
+    fn a_replayed_run_keeps_its_steps() {
+        use apitest::events::StepId;
+
+        use crate::tree::{Row, Tree};
+
+        let step = |name: &str, id: Option<u64>, parent: Option<u64>| StepReport {
+            name: name.into(),
+            duration_ms: 2.0,
+            error: Some(format!("{name} broke")),
+            id: id.map(StepId),
+            parent: parent.map(StepId),
+            verdict: None,
+        };
+        for (steps, depths) in [
+            (
+                vec![
+                    step("inner", Some(2), Some(1)),
+                    step("outer", Some(1), None),
+                ],
+                vec![0, 1],
+            ),
+            (
+                vec![step("a", None, None), step("b", None, None)],
+                vec![0, 0],
+            ),
+        ] {
+            let mut file = run_file(RunOutcome::Failed);
+            let mut t = failed_test();
+            t.steps = steps;
+            file.reports = vec![SuiteReport {
+                suite: "s".into(),
+                tests: vec![t],
+                setup_error: None,
+                setup_chain: vec![],
+                teardown_errors: vec![],
+                drift: vec![],
+                notes: vec![],
+                duration_ms: 4.0,
+                not_run: false,
+            }];
+
+            let mut tree = Tree::default();
+            let at = std::time::Instant::now();
+            tree.start(at);
+            for e in file.events() {
+                tree.on_event(&e, at);
+            }
+            assert_eq!(tree.rows(""), [Row::Suite(0), Row::Test(0, 0)]);
+            let shown = &tree.suites[0].tests[0].steps;
+            assert_eq!(shown.len(), 2);
+            assert!(shown.iter().all(|s| s.ms == Some(2.0) && s.error.is_some()));
+            assert_eq!(shown.iter().map(|s| s.depth).collect::<Vec<_>>(), depths);
+        }
+    }
+
     /// A failed test of suite `s` with its chain.
     fn failed_test() -> TestReport {
         TestReport {
