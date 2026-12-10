@@ -204,6 +204,9 @@ pub struct ProjectConfig {
     /// Keys response signatures are verified with, by `keyid`; `${VAR}` in a
     /// key is resolved when it is used.
     pub signing_keys: crate::signature::SigningKeys,
+    /// URLs of JSON Web Key Sets whose keys verify signatures by `kid`, after
+    /// `signing_keys`; `${VAR}` is resolved when they are fetched.
+    pub signing_jwks: Vec<String>,
     /// Whether tests may pause for a person. Below the command-line flags and
     /// `APITEST_INTERACTIVE`, so [`ProjectConfig::apply`] leaves it alone.
     /// Callers resolve it with the higher levels, for example
@@ -368,6 +371,7 @@ impl ProjectConfig {
         base.auth.extend(self.auth.clone());
         base.actors.extend(self.actors.clone());
         base.signing_keys.extend(self.signing_keys.clone());
+        base.signing_jwks.extend(self.signing_jwks.iter().cloned());
         self.apply_drift(&mut base);
 
         Ok(base)
@@ -667,6 +671,15 @@ auth:
         );
         assert_eq!(run.signing_keys["k1"].key, "${PUB}");
 
+        let cfg = ProjectConfig::parse(
+            "signing_jwks:\n  - https://idp.test/.well-known/jwks.json\n",
+            "apitest.nova",
+        )
+        .unwrap();
+        let run = cfg.apply(run).unwrap();
+        assert_eq!(run.signing_jwks, ["https://idp.test/.well-known/jwks.json"]);
+        assert_eq!(run.signing_keys.len(), 2);
+
         let err = ProjectConfig::parse(
             "signing_keys:\n  k:\n    alg: rsa-v1_5-sha1\n    key: x\n",
             "apitest.nova",
@@ -681,7 +694,7 @@ auth:
     #[test]
     fn older_schema_versions_still_load() {
         for version in [
-            "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5",
+            "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6",
         ] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();

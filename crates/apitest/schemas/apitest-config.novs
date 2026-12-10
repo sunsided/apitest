@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.6
+@schema apitest-config@0.2.7
 @root Config
 
 record Config:
@@ -47,6 +47,10 @@ record Config:
   # Keys response signatures (RFC 9421) are verified with, by keyid:
   # r.verify_signature() in scripts, verify_signature_with_run_keys() in Rust.
   signing_keys?: map<string, SigningKey>
+  # URLs of JSON Web Key Sets (RFC 7517) whose keys verify signatures by kid,
+  # after signing_keys; fetched once per run when first needed. May reference
+  # variables: "${IDP_URL}/.well-known/jwks.json".
+  signing_jwks?: list<string @len(1..)>
   # Tests that need a person: ask at the terminal, skip them, or fail them.
   # Default: ask with a terminal and no CI or coding agent, else skip.
   # --interactive / --skip-interactive and APITEST_INTERACTIVE win.

@@ -92,9 +92,9 @@ Rhai and JavaScript files are run by the CLI. A Python suite is run from Python:
 
 | Call | Rhai | JavaScript | Python |
 |---|---|---|---|
-| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None)` returns a dict; `report["passed"]` is the verdict |
+| Run and return the report | not available | not available | `s.run(base_url, vars=None, lockfile=None, update_lock=False, check_drift=True, only=None, max_parallel=None, junit=None, quiet=False, interactive=None, signing_keys=None, signing_jwks=None)` returns a dict; `report["passed"]` is the verdict |
 | Run and raise on failure | not available | not available | `s.check(base_url, ..)` takes the same arguments and raises `apitest.SuiteFailed` (an `AssertionError`) unless everything passed |
-| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None)`; `stages` wins over `iterations`, which wins over `duration` |
+| Run one test as a load scenario | not available | not available | `s.load(test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None, signing_jwks=None)`; `stages` wins over `iterations`, which wins over `duration` |
 | Suite name | not available | not available | `s.name` |
 | Test names in registration order | not available | not available | `s.tests` |
 
@@ -208,7 +208,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Check the status and return the response for chaining | `r.expect(201)` | `r.expect(201)` | `r.expect(201)` |
 | Check the status with a message in front of the error | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` | `r.expect(401, "must be refused")` |
 | Check the `Content-Digest`, `Repr-Digest`, `Digest` or `Content-MD5` header against the body bytes | `r.verify_digest()` | `r.verifyDigest()` | `r.verify_digest()` |
-| Verify the HTTP message signatures (RFC 9421) with the run's `signing_keys` | `r.verify_signature()` | `r.verifySignature()` | `r.verify_signature()` |
+| Verify the HTTP message signatures (RFC 9421) with the run's `signing_keys` and `signing_jwks` | `r.verify_signature()` | `r.verifySignature()` | `r.verify_signature()` |
 | Text form | not available | not available | `repr(r)` gives `<Response 200>` |
 
 - `r.request.headers` holds every header that went out, including the trace headers and `User-Agent`, with the names as sent. `r.request.url` is the absolute URL without the query string; `r.request.query` is the query string as sent, without the `?` (missing when there was none). Reports and error messages never show the query, since it may carry a credential.
@@ -217,7 +217,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 - In Rhai and JavaScript a failed `expect` is a script error. In Python it raises `AssertionError`. Other request failures raise `RuntimeError` in Python.
 - `r.bytes` holds the body before any decoding, also when it is not text. In Rhai, a value that holds a `Blob` becomes an array of byte values when it is stored with `cx.set` or compared with `assert_eq`; in JavaScript, `JSON.stringify(r)` leaves `bytes` out.
 - `verify_digest` / `verifyDigest` fails with `Content-Digest sha-256 mismatch: expected …, got …` and when the response carries no digest with a known algorithm (`sha-256`, `sha-512`, `sha`, `md5`), since then nothing was checked. A failure is a script error in Rhai and JavaScript and raises `AssertionError` in Python.
-- `verify_signature` / `verifySignature` checks every signature in `Signature-Input` with the key its `keyid` names in `signing_keys:` (in `apitest.nova`; for Python the `signing_keys=` argument of `run`, `check` and `load`). It fails with the reason (no keys configured, an unknown `keyid`, an `alg` that differs from the key's, a time out of range, a missing covered header) or with the signature base an invalid signature was checked over. It works inside fixtures, hooks, tests and cleanups. See the [README](https://github.com/sunsided/apitest/blob/main/README.md#response-signatures) for the covered components and algorithms.
+- `verify_signature` / `verifySignature` checks every signature in `Signature-Input` with the key its `keyid` names in `signing_keys:`, or else by `kid` in the JSON Web Key Sets of `signing_jwks:` (both in `apitest.nova`; for Python the `signing_keys=` and `signing_jwks=` arguments of `run`, `check` and `load`). A JWKS is fetched once per run, the first time a signature needs it; that call waits for the fetch. It fails with the reason (no keys configured, an unknown `keyid` with the sources searched, a JWKS that cannot be fetched with its URL, an `alg` that differs from the key's, a time out of range, a missing covered header) or with the signature base an invalid signature was checked over. It works inside fixtures, hooks, tests and cleanups. See the [README](https://github.com/sunsided/apitest/blob/main/README.md#response-signatures) for the covered components and algorithms.
 
 ### Hashes and HMACs
 
