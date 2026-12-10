@@ -118,7 +118,7 @@ where
             let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
             let error = result.as_ref().err().map(|e| format!("{e:#}"));
             if let Some((id, _)) = ids {
-                crate::events::step_finished(cx, id, duration_ms, error.clone());
+                crate::events::step_finished(cx, id, started, duration_ms, error.clone());
             }
 
             cx.record_step(StepReport {

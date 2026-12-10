@@ -53,6 +53,9 @@ struct Sink {
     reported: Mutex<Option<(Instant, u64)>>,
     /// The last step id handed out.
     steps: AtomicU64,
+    /// When the last `RunStarted` was queued, else when the sink was made:
+    /// the zero of every `at_ms`.
+    epoch: Mutex<Instant>,
 }
 
 /// Bytes in the queue, by class.
@@ -108,6 +111,7 @@ impl EventSink {
             dropped_lifecycle: AtomicU64::new(0),
             reported: Mutex::new(None),
             steps: AtomicU64::new(0),
+            epoch: Mutex::new(Instant::now()),
         };
 
         (EventSink(Arc::new(sink)), EventReceiver { rx, queued })
@@ -118,12 +122,23 @@ impl EventSink {
         StepId(self.0.steps.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
+    /// Milliseconds from the run's start (its `RunStarted`) to `at`, for the
+    /// `at_ms` of events with a duration; 0 for an `at` before it.
+    pub(crate) fn offset_ms(&self, at: Instant) -> f64 {
+        let epoch = *self.0.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+        at.saturating_duration_since(epoch).as_secs_f64() * 1000.0
+    }
+
     /// Redacts `event` with `redactor` and queues it, or counts it as dropped
     /// (see [`EventSink`]). [`Event::Unknown`] is never queued.
     pub(crate) fn emit(&self, event: Event, redactor: &Redactor) {
         if matches!(event, Event::Unknown) {
             debug_assert!(false, "Event::Unknown is only for reading");
             return;
+        }
+
+        if matches!(event, Event::RunStarted { .. }) {
+            *self.0.epoch.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         }
 
         let bulk = event.is_bulk();

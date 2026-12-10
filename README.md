@@ -1131,7 +1131,7 @@ The CLI uses it for suite output and for its own errors. `--color auto|always|ne
 
 ### Live progress: `--events ndjson`
 
-`apitest run --events ndjson` streams what the run does as newline-delimited JSON on stderr, one event per line: `run_started`, `suite_started`, `drift_checked`, `scope_started`/`scope_finished` (fixtures, hooks, test setup and teardown), `test_waiting`, `test_started`, `step_started`/`step_finished`, `request`, `log`, `cleanup_finished`, `test_finished`, `suite_finished`, `dropped`, `truncated` and `run_finished`. `--events ndjson=PATH` writes them to a file instead. Stdout keeps the usual report, and JUnit and JSON reports don't change, except that steps in the JSON report gain `id` and `parent` while events are on.
+`apitest run --events ndjson` streams what the run does as newline-delimited JSON on stderr, one event per line: `run_started`, `suite_started`, `drift_checked`, `scope_started`/`scope_finished` (fixtures, hooks, test setup and teardown), `test_waiting`, `test_started`, `step_started`/`step_finished`, `request`, `log`, `cleanup_finished`, `test_finished`, `suite_finished`, `dropped`, `truncated` and `run_finished`. `--events ndjson=PATH` writes them to a file instead. Stdout keeps the usual report, and JUnit and JSON reports don't change, except that steps in the JSON report gain `id` and `parent` while events are on. Events with a duration (`step_finished`, `scope_finished`, `cleanup_finished`, `request`) also say when the thing began, as `at_ms` since `run_started`.
 
 ```bash
 cd demo && cargo run -p apitest-cli -- run --events ndjson=../target/apitest/events.ndjson

@@ -612,6 +612,7 @@ impl Ctx {
                     scope: self.path(),
                     label: d.label.clone(),
                     ms: started.elapsed().as_secs_f64() * 1000.0,
+                    at_ms: self.shared.config.since_run(started),
                     error: result.as_ref().err().map(|e| format!("{e:#}")),
                 });
             if let Err(e) = result {

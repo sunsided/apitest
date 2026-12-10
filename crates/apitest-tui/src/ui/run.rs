@@ -426,6 +426,7 @@ mod tests {
             operation: op.map(Into::into),
             status,
             ms: 5.0,
+            at_ms: Some(2400.0),
             trace_id: op.map(|_| "4bf9".into()),
             validation,
             capture: None,

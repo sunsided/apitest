@@ -160,6 +160,7 @@ impl Tree {
                 step,
                 ms,
                 error,
+                ..
             } => self.with_test(test, |n| {
                 if let Some(s) = n.steps.iter_mut().find(|s| s.id == *step) {
                     s.ms = Some(*ms);
@@ -614,6 +615,7 @@ mod tests {
                 test: id(TESTS[2]),
                 step: StepId(99),
                 ms: 1.0,
+                at_ms: None,
                 error: None,
             },
             Event::Log {

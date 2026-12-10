@@ -230,6 +230,7 @@ pub(crate) async fn scoped<T>(
         path,
         kind,
         ms: started.elapsed().as_secs_f64() * 1000.0,
+        at_ms: cfg.since_run(started),
         error: result.as_ref().err().map(|e| format!("{e:#}")),
     });
 
@@ -251,12 +252,21 @@ pub(crate) fn step_started(cx: &Ctx, name: &str) -> Option<(StepId, Option<StepI
     Some((step, parent))
 }
 
-/// Sends `StepFinished` for `step` in `cx`.
-pub(crate) fn step_finished(cx: &Ctx, step: StepId, ms: f64, error: Option<String>) {
-    cx.config().emit(|| Event::StepFinished {
+/// Sends `StepFinished` for `step` in `cx`, which began `started` and
+/// took `ms`.
+pub(crate) fn step_finished(
+    cx: &Ctx,
+    step: StepId,
+    started: Instant,
+    ms: f64,
+    error: Option<String>,
+) {
+    let cfg = cx.config();
+    cfg.emit(|| Event::StepFinished {
         test: step_owner(cx),
         step,
         ms,
+        at_ms: cfg.since_run(started),
         error,
     });
 }
