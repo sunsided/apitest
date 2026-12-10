@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::ColorChoice;
 
+use apitest::config::ProjectConfig;
 use apitest::redact::Redactor;
 use apitest::runner::selects_tests;
 use apitest::script::LoadOptions;
@@ -32,6 +33,30 @@ pub(crate) struct Args {
     /// Maximum number of parallel tests (default from config).
     #[arg(long)]
     max_parallel: Option<usize>,
+    /// Directory finished runs are kept in, for baselines and opening earlier
+    /// runs. Default: .apitest/runs next to apitest.nova, else in the current
+    /// directory.
+    #[arg(long, value_name = "DIR")]
+    history_dir: Option<PathBuf>,
+    /// Write no run files.
+    #[arg(long, conflicts_with = "history_dir")]
+    no_history: bool,
+}
+
+/// The directory runs are kept in: `--history-dir`, else `.apitest/runs`
+/// next to the project's config, else in the current directory; `None`
+/// with `--no-history`.
+fn history_dir(args: &Args, project: Option<&ProjectConfig>) -> Option<PathBuf> {
+    if args.no_history {
+        return None;
+    }
+
+    let default = || {
+        project
+            .map_or_else(PathBuf::new, |p| p.root.clone())
+            .join(".apitest/runs")
+    };
+    Some(args.history_dir.clone().unwrap_or_else(default))
 }
 
 /// Loads and checks the suites as `apitest run` does, sets up the project's
@@ -46,6 +71,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     let project = project_or_below(&mut args.common, &args.files)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
+    let history = history_dir(&args, project.as_ref());
     cfg.only = args.only;
     if let Some(n) = args.max_parallel {
         cfg.max_parallel = n;
@@ -57,7 +83,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
 
     let opts = LoadOptions {
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
-        tags: args.tags,
+        tags: args.tags.clone(),
     };
     let (suites, files) = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
@@ -83,6 +109,8 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         suites,
         cfg: cfg.clone(),
         files,
+        history,
+        tags: args.tags,
     })
     .await;
     let torn_down = match session {

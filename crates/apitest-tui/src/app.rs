@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -10,6 +10,7 @@ use apitest::events::{Event, RunOutcome};
 use apitest::runner::Selection;
 
 use crate::driver::RunResult;
+use crate::history::{History, RecordedSelection, Recorder};
 use crate::model::RunInfo;
 use crate::run_tab::{Request, RunTab};
 use crate::timings::Timings;
@@ -31,6 +32,14 @@ pub(crate) enum Action {
 pub(crate) struct App {
     /// The selection the command line asked for: `All`, or `--only`.
     pub(crate) base: Selection,
+    /// The selection of the current or last run.
+    selection: Selection,
+    /// Where finished runs are written; `None` with `--no-history`.
+    pub(crate) history: Option<History>,
+    /// The `--tags` expression the suites were loaded with, if any.
+    pub(crate) tags: Option<String>,
+    /// Builds the current run's file, while history is on.
+    recorder: Option<Recorder>,
     /// The current or last run.
     pub(crate) run: RunInfo,
     /// Every suite and test seen, as of its latest run.
@@ -57,7 +66,11 @@ impl App {
     /// loaded from `files`.
     pub(crate) fn new(base: Selection, files: HashMap<String, PathBuf>) -> Self {
         Self {
+            selection: base.clone(),
             base,
+            history: None,
+            tags: None,
+            recorder: None,
             run: RunInfo::default(),
             tree: Tree::default(),
             timings: Timings::default(),
@@ -132,6 +145,7 @@ impl App {
             return Action::None;
         }
 
+        self.selection = select.clone();
         Action::Run(select)
     }
 
@@ -145,6 +159,15 @@ impl App {
 
     /// Folds a run event, received `at`, in.
     pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
+        if matches!(event, Event::RunStarted { .. }) && self.history.is_some() {
+            let selection = RecordedSelection::of(&self.selection, self.tags.as_deref());
+            self.recorder = Some(Recorder::new(selection));
+        }
+
+        if let Some(r) = &mut self.recorder {
+            r.on_event(event);
+        }
+
         self.run.on_event(event, at);
         self.tree.on_event(event, at);
         self.timings.on_event(event);
@@ -180,9 +203,33 @@ impl App {
             Ok(_) | Err(_) => {}
         }
 
+        self.save_run();
         if self.quitting {
             self.quit = true;
         }
+    }
+
+    /// Writes the finished run to the history, if it is on and the run's
+    /// stream ended with `RunFinished`. Says where on the first run, so
+    /// the directory isn't a hidden location.
+    fn save_run(&mut self) {
+        let file = self.recorder.take().and_then(Recorder::finish);
+        let (Some(history), Some(file)) = (&self.history, file) else {
+            return;
+        };
+
+        let said = match history.record(file, SystemTime::now()) {
+            Ok(true) => format!(
+                "runs are kept in {} (--no-history turns this off)",
+                history.shown().display()
+            ),
+            Ok(false) => return,
+            Err(e) => format!("history not written: {e}"),
+        };
+        self.notice = Some(match self.notice.take() {
+            Some(n) => format!("{n}; {said}"),
+            None => said,
+        });
     }
 }
 
