@@ -76,7 +76,7 @@ use crate::contract::DriftReport;
 use crate::interactive::InteractivePolicy;
 use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
-use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite};
+use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite, update_lockfile};
 use crate::suite::Suite;
 
 /// What to run, plus resources (servers, temp dirs, ...) to keep alive meanwhile.
@@ -448,6 +448,7 @@ fn execute(
             });
         }
 
+        lock_after_run((all, suites), config, &mut reports);
         let mut checks = vec![];
         if nextest_run.is_none() && !suites.is_empty() && set_up {
             for (name, f) in finally {
@@ -474,6 +475,27 @@ fn execute(
 
         (reports, checks)
     })
+}
+
+/// Writes the run's usage to the lockfile ([`update_lockfile`]). The run is
+/// partial when the selected `suites` hold fewer tests than `all`, as every
+/// process under nextest does. A refusal goes to stderr, a failed write to
+/// the teardown errors of the last report.
+fn lock_after_run(
+    (all, suites): (&[Suite], &[Suite]),
+    config: &RunConfig,
+    reports: &mut [SuiteReport],
+) {
+    let count = |s: &[Suite]| s.iter().map(|s| s.tests.len()).sum::<usize>();
+    match update_lockfile(config, suites, reports, count(suites) < count(all)) {
+        Ok(None) => {}
+        Ok(Some(reason)) => eprintln!("apitest: lockfile not updated: {reason}"),
+        Err(e) => {
+            if let Some(last) = reports.last_mut() {
+                last.teardown_errors.push(format!("{e:#}"));
+            }
+        }
+    }
 }
 
 /// Writes a `JUnit` report to `$APITEST_JUNIT`, if set. Failures go to stderr.
