@@ -118,8 +118,9 @@ pub struct RunConfig {
     pub events: Option<crate::events::EventSink>,
     /// Cancels the run when [`Cancel::cancel`] is called on it or a clone.
     pub cancel: Cancel,
-    /// How long running test bodies may go on after the run was cancelled
-    /// before they are dropped (default: 5 s).
+    /// How long running tests (their fixtures, `before_each` hooks, setup and
+    /// body) may go on after the run was cancelled before they are dropped
+    /// (default: 5 s). Cleanups are not dropped; `hook_timeout` bounds them.
     pub cancel_grace: Duration,
 }
 
@@ -462,7 +463,12 @@ pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Res
             name: f.name.clone(),
             scope,
         };
-        let value = scoped(cx, kind, guarded_value(cx, (f.setup)(cx.clone()), timeout))
+        let mut setup = (f.setup)(cx.clone());
+        if scope == Scope::Test {
+            setup = Box::pin(cancellable(cx.config(), setup));
+        }
+
+        let value = scoped(cx, kind, guarded_value(cx, setup, timeout))
             .await
             .with_context(|| format!("fixture '{}' ({scope}) setup", f.name))?;
         cx.set(f.name.clone(), value)?;
@@ -512,10 +518,7 @@ pub(crate) async fn run_test(
     let mut result = setup_fixtures(suite, &cx, Scope::Test).await;
     let fixtures_ok = result.is_ok();
     if fixtures_ok {
-        let errs = run_hooks(suite, &cx, HookKind::BeforeEach).await;
-        if !errs.is_empty() {
-            result = Err(anyhow!(errs.join("; ")));
-        }
+        result = before_each(suite, &cx).await;
     }
 
     let mut setup_attempted = false;
@@ -523,7 +526,7 @@ pub(crate) async fn run_test(
         && let Some(setup) = &test.opts.setup
     {
         setup_attempted = true;
-        let work = guarded(&cx, setup(cx.clone()), cfg.hook_timeout);
+        let work = guarded(&cx, cancellable(&cfg, setup(cx.clone())), cfg.hook_timeout);
         result = scoped(&cx, || ScopeEvent::TestSetup, work)
             .await
             .context("test setup");
@@ -549,23 +552,58 @@ pub(crate) async fn run_test(
     (result, teardown_errors, cx.take_steps())
 }
 
-/// `body`, unless the run is cancelled: then it is not started, or, if it
-/// runs, dropped after [`RunConfig::cancel_grace`] with a [`Cancelled`]
-/// error. Dropping it sets the stop flag of a script callback in it.
-fn cancellable<F>(cfg: &RunConfig, body: F) -> impl Future<Output = Result<()>> + Send + 'static
+/// Runs the `before_each` hooks in `cx` until one fails. Unlike
+/// [`run_hooks`], a hook that a cancelled run dropped keeps [`Cancelled`] as
+/// its error, so the test reports `cancelled` rather than failing.
+async fn before_each(suite: &Suite, cx: &Ctx) -> Result<()> {
+    let cfg = cx.config();
+    for h in suite.hooks(HookKind::BeforeEach) {
+        let work = guarded(cx, cancellable(cfg, h(cx.clone())), cfg.hook_timeout);
+        scoped(
+            cx,
+            || ScopeEvent::Hook {
+                hook: HookKind::BeforeEach,
+            },
+            work,
+        )
+        .await
+        .map_err(|e| {
+            if e.is::<Cancelled>() {
+                e
+            } else {
+                anyhow!("BeforeEach: {e:#}")
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+/// `work` of a test (a fixture setup, hook, setup or body), unless the run
+/// is cancelled: then it is not started, or, if it runs, dropped after
+/// [`RunConfig::cancel_grace`] with a [`Cancelled`] error. Dropping it sets
+/// the stop flag of a script callback in it. Both mark the run as cut short
+/// ([`crate::Cancel::cut_short`]).
+///
+/// Wrap the future handed to [`guarded`], not the `guarded` call: dropping
+/// that would leave its task running.
+fn cancellable<T, F>(cfg: &RunConfig, work: F) -> impl Future<Output = Result<T>> + Send + 'static
 where
-    F: Future<Output = Result<()>> + Send + 'static,
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
 {
     let (cancel, grace) = (cfg.cancel.clone(), cfg.cancel_grace);
     async move {
         if cancel.is_cancelled() {
+            cancel.mark_cut_short();
             return Err(Cancelled.into());
         }
 
         tokio::select! {
             biased;
-            r = body => r,
+            r = work => r,
             () = async { cancel.cancelled().await; tokio::time::sleep(grace).await } => {
+                cancel.mark_cut_short();
                 Err(Cancelled.into())
             }
         }
@@ -639,6 +677,7 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
 /// `Skipped { reason: "cancelled" }` reports for the selected tests, each
 /// sent as `TestFinished`.
 fn cancelled_reports(suite: &Suite, selected: &[usize], cfg: &RunConfig) -> Vec<TestReport> {
+    cfg.cancel.mark_cut_short();
     let reports = skipped_reports(suite, selected, CANCELLED);
     for report in &reports {
         cfg.emit(|| Event::TestFinished {

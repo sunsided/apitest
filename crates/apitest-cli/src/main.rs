@@ -658,7 +658,8 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         eprintln!("updated {}", l.display());
     }
 
-    let cancelled = cfg.cancel.is_cancelled();
+    // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
+    let cancelled = cfg.cancel.cut_short();
     Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
 }
 

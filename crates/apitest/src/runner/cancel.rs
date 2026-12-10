@@ -1,6 +1,7 @@
 //! Cancelling a running run ([`Cancel`]).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
 
@@ -12,37 +13,60 @@ pub(crate) const CANCELLED: &str = "cancelled";
 ///
 /// Clones share the state, so keep a clone of [`RunConfig::cancel`](crate::RunConfig::cancel)
 /// and call [`Cancel::cancel`] on it while the run goes on. The run then
-/// starts no further test, gives running test bodies
-/// [`RunConfig::cancel_grace`](crate::RunConfig::cancel_grace) to finish,
-/// drops those still running, and runs every cleanup of every open scope
-/// as usual, each bounded by `hook_timeout`. Tests that did not run or were
-/// dropped are `Skipped { reason: "cancelled" }`, and the run's
-/// `RunFinished` event says `cancelled`.
+/// starts no further test, gives the tests that are running
+/// [`RunConfig::cancel_grace`](crate::RunConfig::cancel_grace) to finish
+/// their fixtures, `before_each` hooks, setup and body, drops those still
+/// running, and runs every cleanup of every open scope as usual, each
+/// bounded by `hook_timeout`. A fixture dropped during its setup registers
+/// no teardown, as on a timeout. Suite and run setup (`before_all`, suite and
+/// run fixtures) are not dropped: they run to `hook_timeout`. Tests that did
+/// not run or were dropped are `Skipped { reason: "cancelled" }`, and the
+/// run's `RunFinished` event says `cancelled` if that happened to any test.
 #[derive(Debug, Clone)]
-pub struct Cancel(Arc<watch::Sender<bool>>);
+pub struct Cancel {
+    /// `true` once [`Cancel::cancel`] was called.
+    state: Arc<watch::Sender<bool>>,
+    /// `true` once the cancel kept a test from running or dropped one.
+    cut_short: Arc<AtomicBool>,
+}
 
 impl Default for Cancel {
     fn default() -> Self {
-        Cancel(Arc::new(watch::Sender::new(false)))
+        Cancel {
+            state: Arc::new(watch::Sender::new(false)),
+            cut_short: Arc::default(),
+        }
     }
 }
 
 impl Cancel {
     /// Cancels the run. Calling it again does nothing.
     pub fn cancel(&self) {
-        self.0.send_replace(true);
+        self.state.send_replace(true);
     }
 
     /// Whether [`Cancel::cancel`] was called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
+        *self.state.borrow()
+    }
+
+    /// Whether the cancel cut the run short: it kept a test from running or
+    /// dropped one. A cancel that came after the last test ended did not.
+    #[must_use]
+    pub fn cut_short(&self) -> bool {
+        self.cut_short.load(Ordering::SeqCst)
+    }
+
+    /// Records that the cancel kept a test from running or dropped one.
+    pub(crate) fn mark_cut_short(&self) {
+        self.cut_short.store(true, Ordering::SeqCst);
     }
 
     /// Resolves once the run is cancelled (at once if it already is).
     pub async fn cancelled(&self) {
         // The sender lives in `self`, so the channel cannot close while we wait.
-        let _ = self.0.subscribe().wait_for(|c| *c).await;
+        let _ = self.state.subscribe().wait_for(|c| *c).await;
     }
 }
 

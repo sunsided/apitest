@@ -1096,7 +1096,7 @@ Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 u
 
 ### Cancelling a run
 
-The first Ctrl-C in `apitest run` cancels the run: no further test starts, running test bodies get 5 seconds to finish and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.
+The first Ctrl-C in `apitest run` cancels the run: no further test starts, running tests get 5 seconds to finish their fixtures, `before_each` hooks, setup and body and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. A fixture dropped during its setup registers no teardown, as on a timeout; suite and run setup are not dropped and run to `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A Ctrl-C that comes after the last test ended changes neither. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.
 
 ### Terminal diagnostics
 
