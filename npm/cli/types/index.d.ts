@@ -105,8 +105,11 @@ declare namespace apitest {
      */
     verifyDigest(): void;
     /**
-     * Verifies the HTTP message signatures (RFC 9421) with the run's `signing_keys`; throws with the
-     * reason, or with the signature base an invalid signature was checked over.
+     * Verifies the HTTP message signatures (RFC 9421) with the key each `keyid` names in the run's
+     * `signing_keys`, or else by `kid` in the JSON Web Key Sets of `signing_jwks` (fetched once per
+     * run, on first use; this call waits for the fetch). Throws with the reason (no key source
+     * configured, an unknown `keyid`, a JWKS that cannot be fetched, ...), or with the signature
+     * base an invalid signature was checked over.
      */
     verifySignature(): void;
   }
@@ -137,6 +140,10 @@ declare namespace apitest {
     totp(secret: string, opts?: { digits?: number; period?: number; algorithm?: "SHA1" | "SHA256" | "SHA512"; time?: number }): string;
     /** The current TOTP code for an `otpauth://totp/…?secret=…` enrollment URI. */
     totpUri(uri: string): string;
+    /** Waits until a person continues (tests marked `interactive`). Throws when they fail or skip the test, or without an answer within `timeoutMs`. */
+    pause(message: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
+    /** Asks a person a yes/no question; no throws with their note. */
+    confirm(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
     /** Any credentials for the rest of this scope. */
     auth(auth: Auth): void;
     /** Raw request. Relative paths are resolved against the base URL. */

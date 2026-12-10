@@ -109,6 +109,8 @@ pub(crate) struct Frame {
     /// the suite they belong to succeeded (see [`Ctx::record_usage`]); only
     /// filled on test and suite frames.
     usage: Mutex<Vec<(Arc<Contract>, OpUsage)>>,
+    /// Time paused in this scope, how a person ended it, and its last response.
+    pause: crate::prompt::PauseState,
     /// Load-test metrics sink, inherited by child frames.
     #[cfg(feature = "load")]
     metrics: Option<Arc<crate::load::Metrics>>,
@@ -126,6 +128,10 @@ pub(crate) struct Shared {
     pub(crate) validate_counter: AtomicU64,
     /// The run's parent trace (from `TRACEPARENT` or config), resolved once.
     pub(crate) trace_parent: Option<(crate::trace::Traceparent, Option<String>)>,
+    /// The JWKS of `signing_jwks:`, fetched when a signature first needs them,
+    /// or why they could not be.
+    pub(crate) jwks:
+        tokio::sync::OnceCell<std::result::Result<Vec<crate::signature::jwks::KeySet>, String>>,
 }
 
 /// The handle tests, hooks and fixtures receive.
@@ -158,6 +164,7 @@ impl Ctx {
                 trace: Mutex::default(),
                 auth: Mutex::default(),
                 usage: Mutex::default(),
+                pause: crate::prompt::PauseState::default(),
                 #[cfg(feature = "load")]
                 metrics: None,
             }),
@@ -211,6 +218,7 @@ impl Ctx {
                 trace: Mutex::default(),
                 auth: Mutex::default(),
                 usage: Mutex::default(),
+                pause: crate::prompt::PauseState::default(),
                 #[cfg(feature = "load")]
                 metrics: self.frame.metrics.clone(),
             }),
@@ -429,6 +437,68 @@ impl Ctx {
             .collect()
     }
 
+    /// The keys signatures are verified with in this run: the resolved
+    /// `signing_keys:`, then the JWKS of `signing_jwks:`, fetched once per run
+    /// when first needed (a failed fetch is not repeated).
+    ///
+    /// # Errors
+    ///
+    /// Fails when neither source is configured, when a variable is not set,
+    /// and when a JWKS cannot be fetched or read; the message names its URL
+    /// without the query.
+    pub(crate) async fn run_signing_keys(&self) -> Result<crate::signature::jwks::RunKeys> {
+        let config = &self.shared.config;
+        if config.signing_keys.is_empty() && config.signing_jwks.is_empty() {
+            bail!("no signing keys configured (signing_keys: or signing_jwks: in apitest.nova)");
+        }
+
+        let inline = if config.signing_keys.is_empty() {
+            crate::signature::SigningKeys::new()
+        } else {
+            self.signing_keys()?
+        };
+        let sets = self
+            .shared
+            .jwks
+            .get_or_init(|| async { self.fetch_jwks().await.map_err(|e| format!("{e:#}")) })
+            .await
+            .clone()
+            .map_err(|e| anyhow!(e))?;
+        Ok(crate::signature::jwks::RunKeys { inline, sets })
+    }
+
+    /// Fetches and parses every JWKS of `signing_jwks:`, registering `oct`
+    /// secrets with the run's redactor.
+    async fn fetch_jwks(&self) -> Result<Vec<crate::signature::jwks::KeySet>> {
+        let mut sets = vec![];
+        for (i, template) in self.shared.config.signing_jwks.iter().enumerate() {
+            let url = crate::auth::interpolate(template, self)
+                .with_context(|| format!("signing_jwks[{i}]"))?;
+            let shown = crate::http::without_query(&url);
+            let response = self
+                .shared
+                .http
+                .get(&url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| anyhow!("fetching the JWKS at {shown}: {}", e.without_url()))?;
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| anyhow!("fetching the JWKS at {shown}: {}", e.without_url()))?;
+            let set = crate::signature::jwks::parse(&shown, &body)?;
+            for key in set.keys.values().flatten() {
+                if key.alg == crate::signature::KeyAlgorithm::HmacSha256 {
+                    self.shared.config.redactor.secret(&key.key);
+                }
+            }
+            sets.push(set);
+        }
+
+        Ok(sets)
+    }
+
     /// Like [`Ctx::env`] but optional. A non-UTF-8 environment value reads as
     /// `None` here.
     #[must_use]
@@ -623,6 +693,16 @@ impl Ctx {
         }
     }
 
+    /// The pause bookkeeping of this context's own frame.
+    pub(crate) fn pause_state(&self) -> &crate::prompt::PauseState {
+        &self.frame.pause
+    }
+
+    /// The pause bookkeeping of this context's frame and all its ancestors.
+    pub(crate) fn pause_states(&self) -> impl Iterator<Item = &crate::prompt::PauseState> {
+        self.frames().map(|frame| &frame.pause)
+    }
+
     /// Removes and returns the steps recorded on this context's own frame.
     pub(crate) fn take_steps(&self) -> Vec<crate::report::StepReport> {
         std::mem::take(&mut *self.frame.steps.lock().unwrap())
@@ -640,7 +720,9 @@ where
 
 /// [`guarded`] for futures that produce a value (fixture setups).
 ///
-/// On timeout the task is aborted, so it stops at its next `.await`.
+/// On timeout the task is aborted, so it stops at its next `.await`. Time
+/// the scope spends paused for a person ([`crate::prompt`]) moves the
+/// timeout back.
 pub(crate) async fn guarded_value<T, F>(cx: &Ctx, fut: F, timeout: Duration) -> Result<T>
 where
     T: Send + 'static,
@@ -648,8 +730,8 @@ where
 {
     let handle = tokio::spawn(cx.enter(fut));
     let abort = handle.abort_handle();
-    match tokio::time::timeout(timeout, handle).await {
-        Err(_) => {
+    match crate::prompt::within(cx, timeout, handle).await.ok_or(()) {
+        Err(()) => {
             abort.abort();
             Err(anyhow!("timed out after {timeout:?}"))
         }

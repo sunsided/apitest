@@ -74,6 +74,20 @@ pub struct StepReport {
     /// active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<crate::events::StepId>,
+    /// How a person answered, for a `pause:` or `confirm:` step: `continue`,
+    /// `fail: <note>`, `skip`, `abort` or `timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// Whether `ms` is zero, so `paused_ms` stays out of JSON for tests that
+/// never paused.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(ms: &f64) -> bool {
+    *ms == 0.0
 }
 
 /// Result of one functional test.
@@ -87,6 +101,10 @@ pub struct TestReport {
     pub outcome: Outcome,
     /// Wall-clock duration in milliseconds, including setup and cleanup.
     pub duration_ms: f64,
+    /// Time spent waiting for a person at pauses, in milliseconds; part of
+    /// `duration_ms`. Left out of JSON when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub paused_ms: f64,
     /// Cleanup failures. A test with failed cleanups counts as failed.
     pub teardown_errors: Vec<String>,
     /// Steps in execution order (outer steps after their inner ones).
@@ -116,6 +134,10 @@ impl TestReport {
             r.redact_in_place(&mut st.name);
             if let Some(e) = &mut st.error {
                 r.redact_in_place(e);
+            }
+
+            if let Some(v) = &mut st.verdict {
+                r.redact_in_place(v);
             }
         }
     }
@@ -172,7 +194,10 @@ pub struct SuiteReport {
     pub duration_ms: f64,
     /// `true` if no test was selected, so nothing of the suite ran: no drift
     /// check, no fixtures, no hooks. Such a suite counts as passed, since a
-    /// filter that leaves it out is not a failure.
+    /// filter that leaves it out is not a failure. A suite that a cancelled
+    /// run did not start is not `not_run`: tests were selected, and each
+    /// reports `Skipped { reason: "cancelled" }`, as a failed suite setup
+    /// reports its tests skipped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_run: bool,
 }

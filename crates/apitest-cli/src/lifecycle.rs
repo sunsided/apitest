@@ -207,9 +207,11 @@ impl Session<'_> {
 
         if let Some(file) = &step.suite {
             // `--only` and `--update-lock` are about the run's suites, not this one.
+            // Ctrl-C cancels the run's suites; setup and teardown steps still run to the end.
             let cfg = RunConfig {
                 only: vec![],
                 update_lock: false,
+                cancel: apitest::Cancel::default(),
                 ..cfg.clone()
             };
             let file = self.project.resolve(file);
