@@ -455,6 +455,8 @@ impl Tree {
 mod tests {
     use std::time::Duration;
 
+    use apitest::contract::{Finding, Severity};
+
     use super::*;
     use crate::sample::{self, TESTS, id};
 
@@ -552,6 +554,123 @@ mod tests {
         assert!(matches!(suite.tests[4].status, Status::Skipped(_)));
         assert_eq!(suite.notes[0].label, "[teardown]");
         assert_eq!(suite.ms, Some(2500.0));
+    }
+
+    /// Findings grade a contract note: compatible without a breaking one,
+    /// breaking with one.
+    #[test]
+    fn drift_findings_grade_the_contract_note() {
+        let finding = |severity| Finding {
+            severity,
+            operation: "op".into(),
+            location: "-".into(),
+            message: "changed".into(),
+        };
+        let drift = |f| DriftReport {
+            contract: "billing".into(),
+            target: "qa".into(),
+            pinned_version: "1".into(),
+            live_version: "2".into(),
+            source: "spec.yaml".into(),
+            scope: "all".into(),
+            findings: vec![finding(f)],
+        };
+        let mut tree = Tree::default();
+        let reports = vec![drift(Severity::Warning), drift(Severity::Breaking)];
+        tree.on_event(
+            &Event::DriftChecked {
+                suite: "billing".into(),
+                reports,
+            },
+            Instant::now(),
+        );
+        let notes: Vec<(&str, bool)> = tree.suites[0]
+            .notes
+            .iter()
+            .map(|n| (n.text.as_str(), n.bad))
+            .collect();
+        assert_eq!(notes, [("compatible", false), ("breaking", true)]);
+    }
+
+    /// `TestWaiting` marks a test waiting; events for steps, suites or
+    /// tests the tree doesn't know change nothing.
+    #[test]
+    fn waits_and_stray_events() {
+        let t0 = Instant::now();
+        let mut app = sample::app(t0);
+        let at = t0 + Duration::from_secs(3);
+        let refund = id(TESTS[3]);
+        app.on_event(
+            &Event::TestWaiting {
+                id: refund.clone(),
+                on: vec!["db".into()],
+            },
+            at,
+        );
+        assert_eq!(status(&app.tree, TESTS[3]), Status::Waiting);
+
+        let stray = [
+            Event::StepFinished {
+                test: id(TESTS[2]),
+                step: StepId(99),
+                ms: 1.0,
+                error: None,
+            },
+            Event::Log {
+                scope: "nowhere/void_invoice".into(),
+                line: "lost".into(),
+            },
+            Event::Log {
+                scope: "billing/nobody".into(),
+                line: "lost".into(),
+            },
+        ];
+        for e in &stray {
+            app.on_event(e, at);
+        }
+
+        let logs: Vec<&String> = app.tree.suites[0]
+            .tests
+            .iter()
+            .flat_map(|t| &t.logs)
+            .collect();
+        assert_eq!(logs, ["voiding 42"]);
+    }
+
+    /// A test without step events gets its steps from its report.
+    #[test]
+    fn a_report_fills_in_missing_steps() {
+        let t0 = Instant::now();
+        let mut app = sample::app(t0);
+        let report = TestReport {
+            name: TESTS[3].into(),
+            id: id(TESTS[3]),
+            outcome: Outcome::Passed,
+            duration_ms: 5.0,
+            paused_ms: 0.0,
+            teardown_errors: vec![],
+            steps: vec![apitest::report::StepReport {
+                name: "from the report".into(),
+                duration_ms: 4.0,
+                error: None,
+                id: None,
+                parent: None,
+                verdict: None,
+            }],
+        };
+        app.on_event(
+            &Event::TestFinished {
+                report,
+                chain: vec![],
+            },
+            t0 + Duration::from_secs(3),
+        );
+        let steps = &app.tree.suites[0].tests[3].steps;
+        assert_eq!(steps.len(), 1);
+        assert_eq!(
+            (steps[0].id, steps[0].name.as_str()),
+            (StepId(0), "from the report")
+        );
     }
 
     #[test]
