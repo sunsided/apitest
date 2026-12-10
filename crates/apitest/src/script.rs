@@ -50,7 +50,7 @@ impl Drop for CancelOnDrop {
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
 /// `cx` as the callback's context: [`hmac()`] registers keys with its run's
 /// redactor, [`verify_signature()`] reads its signing keys, and its event sink
-/// gets [`print()`] output.
+/// gets `print()` output.
 pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: SyncCtx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
     let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
