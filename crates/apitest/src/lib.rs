@@ -80,7 +80,7 @@ pub use contract::{Compat, Contract};
 pub use http::{RequestOpts, Response};
 pub use redact::Redactor;
 pub use report::{Outcome, SuiteReport, TestReport};
-pub use runner::{RunConfig, Selection, run_suite, run_suites};
+pub use runner::{Cancel, RunConfig, Selection, run_suite, run_suites};
 pub use serve::TestServer;
 pub use suite::{Concurrency, Suite, TestOpts};
 pub use trace::{TraceFormat, TraceScope, TracingConfig};

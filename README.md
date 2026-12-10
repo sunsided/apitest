@@ -169,7 +169,7 @@ Plan::new(cfg)
 
 They follow the same rules, with the state in `.apitest/` of the package (`Plan::state_dir` moves it, `Plan::stale` sets the policy). Closures can't be recorded, so cleaning up after an aborted run uses the plan's current teardown steps. `APITEST_PHASE=setup cargo test --test api` and `APITEST_PHASE=teardown cargo test --test api` run one half on their own. For nextest see [below](#nextest).
 
-Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. There is no Ctrl-C handler; an interrupted run is cleaned up by the next start.
+Limits: rollbacks registered inside suites are not replayed after an abort, so run teardown is the safety net for them. Ctrl-C in `apitest run` cancels the run's suites but still runs the teardown steps (see [Cancelling a run](https://github.com/sunsided/apitest#cancelling-a-run)); a killed run is cleaned up by the next start.
 
 **Run fixtures** hand a value to every suite, which run setup does not. `#[apitest::fixture(scope = "run")]` (or `Suite::fixture(name, Scope::Run, ..)`, or scope `"run"` in a script suite) is set up once per run, after the run setup and before the first suite, and its value sits on the run frame of every suite: tests take it as a parameter or read it with `cx.get(name)`. Its teardown runs after the last suite and the `finally` checks. A failing run fixture skips every test, like a failing setup step, but the `finally` checks still run: the run setup they check against is in place.
 
@@ -441,7 +441,16 @@ signing_keys:
     key: "${WEBHOOK_SIGNING_SECRET}"  # the shared secret in base64, here from a variable
 ```
 
-Then `r.verify_signature()` (Rhai, Python), `r.verifySignature()` (JavaScript) or `resp.verify_signature_with_run_keys()?` (Rust) reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components and verifies each signature with the key its `keyid` names. Python passes the keys as `s.run(base_url, signing_keys={"webhooks": {"alg": "hmac-sha256", "key": "${WEBHOOK_SIGNING_SECRET}"}})`, and Rust code with keys at hand calls `resp.verify_signature(&keys)?` with an `apitest::signature::SigningKeys` map. `${NAME}` in a key is resolved like in actors: a run whose keys name an unset variable stops before the first test, and an `hmac-sha256` secret is masked in logs and reports.
+Keys a service publishes as a JSON Web Key Set go into `signing_jwks:`, a list of URLs (`${NAME}` allowed). A signature's `keyid` is looked up in `signing_keys:` first, then in each JWKS by `kid`:
+
+```yaml
+signing_jwks:
+  - "${IDP_URL}/.well-known/jwks.json"
+```
+
+Each JWKS is fetched once per run, when a signature first needs a key, and a failed fetch fails every verification of the run with its URL (without the query) and the reason. The algorithm follows from the JWK: `OKP`/`Ed25519` is `ed25519`, `EC` with `P-256` or `P-384` is `ecdsa-p256-sha256` or `ecdsa-p384-sha384`, `RSA` with `alg: PS512` or `RS256` is `rsa-pss-sha512` or `rsa-v1_5-sha256` (an RSA JWK without `alg` cannot be used, since the key does not say which padding it signs with), and `oct` (with `alg: HS256` or none; other `HS*` algorithms are refused) is `hmac-sha256`. An `oct` secret is masked in logs and reports as soon as its JWKS is fetched, whether or not a signature uses it. ML-DSA has no finished JWK form yet, so ML-DSA keys go into `signing_keys:`. A `keyid` found nowhere is reported with the sources searched (`unknown keyid 'x': not in signing_keys or the JWKS at https://…`), and a JWK that cannot be used says why.
+
+Then `r.verify_signature()` (Rhai, Python), `r.verifySignature()` (JavaScript) or `resp.verify_signature_with_run_keys().await?` (Rust) reads `Signature-Input` and `Signature`, rebuilds the signature base from the covered components and verifies each signature with the key its `keyid` names. Python passes the keys as `s.run(base_url, signing_keys={"webhooks": {"alg": "hmac-sha256", "key": "${WEBHOOK_SIGNING_SECRET}"}}, signing_jwks=["https://idp.example/.well-known/jwks.json"])`, and Rust code with keys at hand calls `resp.verify_signature(&keys)?` with an `apitest::signature::SigningKeys` map. `${NAME}` in a key is resolved like in actors: a run whose keys name an unset variable stops before the first test, and an `hmac-sha256` secret is masked in logs and reports.
 
 The covered components can be `@status`, header fields of the response, header fields of the request with `;req`, and the request's `@method`, `@scheme`, `@authority`, `@path`, `@query`, `@query-param;name=..`, `@target-uri` and `@request-target`. Request components are accepted with or without `;req`, since some services leave it out. The query is the one the request was sent with; it is recorded in `r.request.query` (`Response::request.query`) and, as before, never shown in reports or error messages.
 
@@ -1100,7 +1109,11 @@ drift:
       billing: specs/billing-2.0.yaml
 ```
 
-Exit codes: 0 passed, 1 tests or thresholds failed, 2 usage or config error.
+Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 usage or config error, 130 after a second Ctrl-C.
+
+### Cancelling a run
+
+The first Ctrl-C in `apitest run` cancels the run: no further test starts, running tests get 5 seconds to finish their fixtures, `before_each` hooks, setup and body and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. A fixture dropped during its setup registers no teardown, as on a timeout; suite and run setup are not dropped and run to `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A Ctrl-C that comes after the last test ended changes neither. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.
 
 ### Terminal diagnostics
 
@@ -1231,7 +1244,6 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Report-only drift targets.** Every selected target gates the suite today. A per-target `fail: false` would let `dev` report drift without blocking the run.
 - **Per-test contract usage.** The lockfile records usage per contract; recording it per test would make "which tests depend on X" queries possible.
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
-- **Ctrl-C.** Cleanups currently run on normal completion, failures, panics and timeouts, but not on SIGINT. That needs a cancellation token threaded through the runner.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
 - **Terminal UI.** An optional `apitest tui`: a visual runner and rerunner with live timings, baselines from earlier runs and watch mode, plus views for `call`, contract drift, load and variables. It builds on a live event stream from the runner, which also gives `apitest run --events ndjson`. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).

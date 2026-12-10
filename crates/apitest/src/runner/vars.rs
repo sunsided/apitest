@@ -134,6 +134,11 @@ impl RunConfig {
             self.check_field(&format!("signing_keys.{keyid}.key"), &field, &mut problems);
         }
 
+        for (i, url) in self.signing_jwks.iter().enumerate() {
+            let field = TemplateField::new(format!("[{i}]"), url, false);
+            self.check_field(&format!("signing_jwks[{i}]"), &field, &mut problems);
+        }
+
         problems.into_result()
     }
 

@@ -30,8 +30,9 @@ thread_local! {
     /// The context of the script callback running on this thread, for helpers
     /// without a `cx`: `hmac` registers its key with the run's redactor, and
     /// `verify_signature` reads the run's signing keys, and `print` output goes
-    /// to the run's event sink.
-    static CALLBACK: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    /// to the run's event sink. A [`SyncCtx`], so a helper can also wait for
+    /// async work of the run (the JWKS fetch of `verify_signature`).
+    static CALLBACK: RefCell<Option<SyncCtx>> = const { RefCell::new(None) };
 }
 
 /// Sets its flag when dropped.
@@ -50,7 +51,7 @@ impl Drop for CancelOnDrop {
 /// `cx` as the callback's context: [`hmac()`] registers keys with its run's
 /// redactor, [`verify_signature()`] reads its signing keys, and its event sink
 /// gets [`print()`] output.
-pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: SyncCtx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
     let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
     let out = f();
@@ -60,7 +61,7 @@ pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: Ctx, f: impl FnOnce() ->
 }
 
 /// The context of the script callback running on this thread, if any.
-fn callback_cx() -> Option<Ctx> {
+fn callback_cx() -> Option<SyncCtx> {
     CALLBACK.with(|c| c.borrow().clone())
 }
 
@@ -69,8 +70,8 @@ fn callback_cx() -> Option<Ctx> {
 /// otherwise a masked line on stderr.
 pub(crate) fn print(line: &str) {
     let sent = CALLBACK.with(|c| match c.borrow().as_ref() {
-        Some(cx) if cx.config().events.is_some() => {
-            cx.log_event(line.to_string());
+        Some(sync) if sync.cx.config().events.is_some() => {
+            sync.cx.log_event(line.to_string());
             true
         }
         _ => false,
@@ -136,9 +137,9 @@ pub fn hash(algorithm: &str, data: &[u8]) -> Result<Vec<u8>> {
 pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let algorithm = algorithm.parse()?;
     if let Ok(text) = std::str::from_utf8(key)
-        && let Some(cx) = callback_cx()
+        && let Some(sync) = callback_cx()
     {
-        cx.config().redactor.secret(text);
+        sync.cx.config().redactor.secret(text);
     }
 
     Ok(crate::digest::hmac(algorithm, key, data))
@@ -163,19 +164,19 @@ pub fn verify_digest(headers: &Value, bytes: &[u8]) -> Result<()> {
 }
 
 /// `r.verify_signature()` of the script frontends:
-/// [`Response::verify_signature`] with the run's configured keys
-/// ([`Ctx::signing_keys`]).
+/// [`Response::verify_signature_with_run_keys`] for the callback running on
+/// this thread: `signing_keys:`, then the JWKS of `signing_jwks:`, which this
+/// waits for when it is the first to need them.
 ///
 /// # Errors
 ///
-/// Fails outside a fixture, hook, test or cleanup, when no keys are
-/// configured or a key's variable is not set, and like
-/// [`Response::verify_signature`].
+/// Fails outside a fixture, hook, test or cleanup, and like
+/// [`Response::verify_signature_with_run_keys`].
 pub fn verify_signature(response: &Response) -> Result<()> {
-    let cx = callback_cx().ok_or_else(|| {
+    let sync = callback_cx().ok_or_else(|| {
         anyhow::anyhow!("verify_signature works inside a fixture, hook, test or cleanup only")
     })?;
-    response.verify_signature(&cx.signing_keys()?)
+    sync.block_on(response.verify_signature_in(&sync.cx))
 }
 
 /// The parts of a response value ([`Response::to_value`]) a signature can
@@ -486,8 +487,8 @@ where
             let sync = SyncCtx::new(cx);
             let stop = Arc::new(AtomicBool::new(false));
             let _stop_on_drop = CancelOnDrop(stop.clone());
-            let cx = sync.cx.clone();
-            tokio::task::spawn_blocking(move || with_cancel(stop, cx, || f(sync))).await?
+            let callback = sync.clone();
+            tokio::task::spawn_blocking(move || with_cancel(stop, callback, || f(sync))).await?
         })
     })
 }

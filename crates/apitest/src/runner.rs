@@ -12,6 +12,7 @@
 //!     td --> lock[update lockfile]
 //! ```
 
+mod cancel;
 mod drift;
 mod run_fixtures;
 mod selection;
@@ -37,6 +38,8 @@ use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
+pub use cancel::Cancel;
+use cancel::{CANCELLED, Cancelled};
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
 
@@ -106,6 +109,10 @@ pub struct RunConfig {
     /// and an HMAC secret registered with [`RunConfig::redactor`], when the
     /// keys are used ([`crate::Ctx::signing_keys`]).
     pub signing_keys: crate::signature::SigningKeys,
+    /// URLs of JSON Web Key Sets (`signing_jwks:` in `apitest.nova`) whose keys
+    /// verify signatures by `kid` after [`RunConfig::signing_keys`]; fetched
+    /// once per run when first needed. `${NAME}` is resolved.
+    pub signing_jwks: Vec<String>,
     /// What the run does with tests that need a person. Defaults to `Skip`, so
     /// a run never blocks; the CLI, the harness and Python resolve it with
     /// [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process).
@@ -116,6 +123,12 @@ pub struct RunConfig {
     /// Asks a person at `cx.pause` and `cx.confirm` (default: the plain
     /// terminal, [`crate::prompt::TerminalPrompter`]). A UI plugs in its own.
     pub prompter: Arc<dyn crate::prompt::Prompter>,
+    /// Cancels the run when [`Cancel::cancel`] is called on it or a clone.
+    pub cancel: Cancel,
+    /// How long running tests (their fixtures, `before_each` hooks, setup and
+    /// body) may go on after the run was cancelled before they are dropped
+    /// (default: 5 s). Cleanups are not dropped; `hook_timeout` bounds them.
+    pub cancel_grace: Duration,
 }
 
 impl Default for RunConfig {
@@ -145,9 +158,12 @@ impl Default for RunConfig {
             auth: BTreeMap::new(),
             actors: BTreeMap::new(),
             signing_keys: BTreeMap::new(),
+            signing_jwks: vec![],
             interactive: crate::interactive::InteractivePolicy::Skip,
             events: None,
             prompter: Arc::new(crate::prompt::TerminalPrompter),
+            cancel: Cancel::default(),
+            cancel_grace: Duration::from_secs(5),
         }
     }
 }
@@ -213,6 +229,13 @@ impl RunConfig {
             base_url: base_url.into(),
             ..Default::default()
         }
+    }
+
+    /// Adds JSON Web Key Set URLs to [`RunConfig::signing_jwks`].
+    #[must_use]
+    pub fn signing_jwks(mut self, urls: impl IntoIterator<Item = String>) -> Self {
+        self.signing_jwks.extend(urls);
+        self
     }
 
     /// Registers a named service, e.g. `.service("hub", hub_server.base_url())`.
@@ -386,6 +409,7 @@ pub(crate) fn make_shared(suite: &Suite, cfg: &RunConfig) -> Result<Arc<Shared>>
         trace_parent,
         contracts,
         validate_counter: AtomicU64::default(),
+        jwks: tokio::sync::OnceCell::new(),
     }))
 }
 
@@ -463,7 +487,12 @@ pub(crate) async fn setup_fixtures(suite: &Suite, cx: &Ctx, scope: Scope) -> Res
             name: f.name.clone(),
             scope,
         };
-        let value = scoped(cx, kind, guarded_value(cx, (f.setup)(cx.clone()), timeout))
+        let mut setup = (f.setup)(cx.clone());
+        if scope == Scope::Test {
+            setup = Box::pin(cancellable(cx.config(), setup));
+        }
+
+        let value = scoped(cx, kind, guarded_value(cx, setup, timeout))
             .await
             .with_context(|| format!("fixture '{}' ({scope}) setup", f.name))?;
         cx.set(f.name.clone(), value)?;
@@ -519,10 +548,7 @@ pub(crate) async fn run_test(
     let mut result = setup_fixtures(suite, &cx, Scope::Test).await;
     let fixtures_ok = result.is_ok();
     if fixtures_ok {
-        let errs = run_hooks(suite, &cx, HookKind::BeforeEach).await;
-        if !errs.is_empty() {
-            result = Err(anyhow!(errs.join("; ")));
-        }
+        result = before_each(suite, &cx).await;
     }
 
     let mut setup_attempted = false;
@@ -530,7 +556,7 @@ pub(crate) async fn run_test(
         && let Some(setup) = &test.opts.setup
     {
         setup_attempted = true;
-        let work = guarded(&cx, setup(cx.clone()), cfg.hook_timeout);
+        let work = guarded(&cx, cancellable(&cfg, setup(cx.clone())), cfg.hook_timeout);
         result = scoped(&cx, || ScopeEvent::TestSetup, work)
             .await
             .context("test setup");
@@ -538,7 +564,7 @@ pub(crate) async fn run_test(
 
     if result.is_ok() {
         let timeout = test.opts.timeout.unwrap_or(cfg.test_timeout);
-        result = guarded(&cx, (test.body)(cx.clone()), timeout).await;
+        result = guarded(&cx, cancellable(&cfg, (test.body)(cx.clone())), timeout).await;
     }
 
     let mut teardown_errors = vec![];
@@ -556,9 +582,75 @@ pub(crate) async fn run_test(
     let paused_ms = cx.pause_state().paused().as_secs_f64() * 1000.0;
     let result = match (cx.pause_state().ended(), result) {
         (Some(outcome), _) => Err(outcome),
-        (None, r) => r.map_err(|e| Outcome::failed(&e)),
+        (None, r) => r.map_err(|e| {
+            if e.is::<Cancelled>() {
+                Outcome::Skipped {
+                    reason: CANCELLED.into(),
+                }
+            } else {
+                Outcome::failed(&e)
+            }
+        }),
     };
     (result, teardown_errors, cx.take_steps(), paused_ms)
+}
+
+/// Runs the `before_each` hooks in `cx` until one fails. Unlike
+/// [`run_hooks`], a hook that a cancelled run dropped keeps [`Cancelled`] as
+/// its error, so the test reports `cancelled` rather than failing.
+async fn before_each(suite: &Suite, cx: &Ctx) -> Result<()> {
+    let cfg = cx.config();
+    for h in suite.hooks(HookKind::BeforeEach) {
+        let work = guarded(cx, cancellable(cfg, h(cx.clone())), cfg.hook_timeout);
+        scoped(
+            cx,
+            || ScopeEvent::Hook {
+                hook: HookKind::BeforeEach,
+            },
+            work,
+        )
+        .await
+        .map_err(|e| {
+            if e.is::<Cancelled>() {
+                e
+            } else {
+                anyhow!("BeforeEach: {e:#}")
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+/// `work` of a test (a fixture setup, hook, setup or body), unless the run
+/// is cancelled: then it is not started, or, if it runs, dropped after
+/// [`RunConfig::cancel_grace`] with a [`Cancelled`] error. Dropping it sets
+/// the stop flag of a script callback in it. Both mark the run as cut short
+/// ([`crate::Cancel::cut_short`]).
+///
+/// Wrap the future handed to [`guarded`], not the `guarded` call: dropping
+/// that would leave its task running.
+fn cancellable<T, F>(cfg: &RunConfig, work: F) -> impl Future<Output = Result<T>> + Send + 'static
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
+{
+    let (cancel, grace) = (cfg.cancel.clone(), cfg.cancel_grace);
+    async move {
+        if cancel.is_cancelled() {
+            cancel.mark_cut_short();
+            return Err(Cancelled.into());
+        }
+
+        tokio::select! {
+            biased;
+            r = work => r,
+            () = async { cancel.cancelled().await; tokio::time::sleep(grace).await } => {
+                cancel.mark_cut_short();
+                Err(Cancelled.into())
+            }
+        }
+    }
 }
 
 /// Runs the test's own teardown (if `run_teardown`), then the `after_each` hooks.
@@ -590,6 +682,10 @@ async fn test_cleanup(
 async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
     let test = &suite.tests[index];
     let cfg = vu.config();
+    if cfg.cancel.is_cancelled() {
+        return cancelled_reports(&suite, &[index], cfg).remove(0);
+    }
+
     cfg.emit(|| Event::TestStarted {
         id: suite.test_id(test),
     });
@@ -614,6 +710,21 @@ async fn run_one(suite: Arc<Suite>, vu: Ctx, index: usize) -> TestReport {
     });
 
     report
+}
+
+/// `Skipped { reason: "cancelled" }` reports for the selected tests, each
+/// sent as `TestFinished`.
+fn cancelled_reports(suite: &Suite, selected: &[usize], cfg: &RunConfig) -> Vec<TestReport> {
+    cfg.cancel.mark_cut_short();
+    let reports = skipped_reports(suite, selected, CANCELLED);
+    for report in &reports {
+        cfg.emit(|| Event::TestFinished {
+            report: report.clone(),
+            chain: vec![],
+        });
+    }
+
+    reports
 }
 
 /// Milliseconds since `started`.
@@ -754,6 +865,12 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     // effects, no lockfile update.
     if selected.is_empty() {
         report.not_run = true;
+        return report;
+    }
+
+    // Nothing of a suite starts once the run is cancelled.
+    if cfg.cancel.is_cancelled() {
+        report.tests = cancelled_reports(&suite, &selected, cfg);
         return report;
     }
 

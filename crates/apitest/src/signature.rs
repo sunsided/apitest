@@ -48,6 +48,8 @@ use sfv::{BareItem, Dictionary, FieldType as _, InnerList, Item, ListEntry, Pars
 
 use crate::http::Response;
 
+pub(crate) mod jwks;
+
 /// How far a signature's `created` time may lie in the future, for clocks
 /// that are not quite in step.
 const CLOCK_SKEW_SECS: i64 = 60;
@@ -214,6 +216,16 @@ impl Response {
             }
         }
 
+        self.verify_with(|keyid| {
+            keys.get(keyid)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown keyid '{keyid}'"))
+        })
+    }
+
+    /// [`Response::verify_signature`] with the key `lookup` returns for each
+    /// `keyid`, or the error that explains why there is none.
+    fn verify_with(&self, lookup: impl Fn(&str) -> Result<SigningKey>) -> Result<()> {
         let signatures = self.signatures()?;
         ensure!(
             !signatures.is_empty(),
@@ -224,22 +236,30 @@ impl Response {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         for signed in &signatures {
-            self.verify_one(signed, keys, now)?;
+            self.verify_one(signed, &lookup, now)?;
         }
 
         Ok(())
     }
 
-    /// [`Response::verify_signature`] with the run's configured keys
-    /// (`signing_keys:` in `apitest.nova`, see [`crate::Ctx::signing_keys`]),
-    /// for use inside a fixture, hook, test or cleanup.
+    /// [`Response::verify_signature`] with the run's keys, for use inside a
+    /// fixture, hook, test or cleanup: `signing_keys:` in `apitest.nova` (see
+    /// [`crate::Ctx::signing_keys`]), then the JSON Web Key Sets of
+    /// `signing_jwks:`, fetched once per run when first needed.
     ///
     /// # Errors
     ///
-    /// Fails outside a run, when no keys are configured or a key's variable
-    /// is not set, and like [`Response::verify_signature`].
-    pub fn verify_signature_with_run_keys(&self) -> Result<()> {
-        self.verify_signature(&crate::context::current()?.signing_keys()?)
+    /// Fails outside a run, when no keys are configured, a key's variable is
+    /// not set or a JWKS cannot be fetched (the message names its URL), when a
+    /// `keyid` is in neither source, and like [`Response::verify_signature`].
+    pub async fn verify_signature_with_run_keys(&self) -> Result<()> {
+        self.verify_signature_in(&crate::context::current()?).await
+    }
+
+    /// [`Response::verify_signature_with_run_keys`] with the run of `cx`.
+    pub(crate) async fn verify_signature_in(&self, cx: &crate::Ctx) -> Result<()> {
+        let keys = cx.run_signing_keys().await?;
+        self.verify_with(|keyid| keys.get(keyid))
     }
 
     /// The signatures `Signature-Input` lists, each with its `Signature`.
@@ -276,13 +296,16 @@ impl Response {
     }
 
     /// Checks one signature: key, algorithm, times, then the cryptography.
-    fn verify_one(&self, signed: &Signed, keys: &SigningKeys, now: i64) -> Result<()> {
+    fn verify_one(
+        &self,
+        signed: &Signed,
+        lookup: &impl Fn(&str) -> Result<SigningKey>,
+        now: i64,
+    ) -> Result<()> {
         let label = &signed.label;
         let keyid = string_param(&signed.input, "keyid")
             .ok_or_else(|| anyhow!("signature {label} has no keyid"))?;
-        let key = keys
-            .get(keyid)
-            .ok_or_else(|| anyhow!("signature {label}: unknown keyid '{keyid}'"))?;
+        let key = lookup(keyid).with_context(|| format!("signature {label}"))?;
         if let Some(alg) = string_param(&signed.input, "alg") {
             ensure!(
                 alg.eq_ignore_ascii_case(key.alg.name()),
@@ -295,7 +318,7 @@ impl Response {
         let base = self
             .signature_base(&signed.input)
             .with_context(|| format!("signature {label}"))?;
-        if verify_bytes(key, base.as_bytes(), &signed.signature)? {
+        if verify_bytes(&key, base.as_bytes(), &signed.signature)? {
             return Ok(());
         }
 
@@ -554,7 +577,7 @@ fn key_bytes(key: &SigningKey) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, PqdsaKeyPair, RsaKeyPair};
 
@@ -633,7 +656,7 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
     }
 
     /// RFC 9421's test-response with a signature (B.2.4).
-    fn b24() -> Response {
+    pub(super) fn b24() -> Response {
         response(
             200,
             &[
@@ -660,7 +683,7 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
     /// RFC's request signatures, which then cover `@method`, `@path` and
     /// `@authority` without `;req`: the form some services send. It carries the
     /// test-request's `Content-Digest` too, for B.2.2 and B.2.3.
-    fn signed_like_the_request(input: &str, signature: &str) -> Response {
+    pub(super) fn signed_like_the_request(input: &str, signature: &str) -> Response {
         response(
             200,
             &[

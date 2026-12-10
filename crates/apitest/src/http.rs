@@ -1129,7 +1129,7 @@ async fn fetch(client: &reqwest::Client, req: reqwest::Request) -> reqwest::Resu
 /// `url` without its userinfo, query and fragment, for error messages: a path may carry a
 /// credential inline (`/export?access_token=...`), and the redactor only knows
 /// secrets it was told about.
-fn without_query(url: &str) -> String {
+pub(crate) fn without_query(url: &str) -> String {
     if let Ok(mut u) = reqwest::Url::parse(url) {
         let _ = u.set_username("");
         let _ = u.set_password(None);

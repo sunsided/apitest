@@ -105,8 +105,11 @@ declare namespace apitest {
      */
     verifyDigest(): void;
     /**
-     * Verifies the HTTP message signatures (RFC 9421) with the run's `signing_keys`; throws with the
-     * reason, or with the signature base an invalid signature was checked over.
+     * Verifies the HTTP message signatures (RFC 9421) with the key each `keyid` names in the run's
+     * `signing_keys`, or else by `kid` in the JSON Web Key Sets of `signing_jwks` (fetched once per
+     * run, on first use; this call waits for the fetch). Throws with the reason (no key source
+     * configured, an unknown `keyid`, a JWKS that cannot be fetched, ...), or with the signature
+     * base an invalid signature was checked over.
      */
     verifySignature(): void;
   }

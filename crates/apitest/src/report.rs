@@ -194,7 +194,10 @@ pub struct SuiteReport {
     pub duration_ms: f64,
     /// `true` if no test was selected, so nothing of the suite ran: no drift
     /// check, no fixtures, no hooks. Such a suite counts as passed, since a
-    /// filter that leaves it out is not a failure.
+    /// filter that leaves it out is not a failure. A suite that a cancelled
+    /// run did not start is not `not_run`: tests were selected, and each
+    /// reports `Skipped { reason: "cancelled" }`, as a failed suite setup
+    /// reports its tests skipped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_run: bool,
 }

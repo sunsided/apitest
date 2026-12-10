@@ -169,9 +169,10 @@ impl PyResponse {
     }
 
     /// Verifies the response's HTTP message signatures (RFC 9421) with the
-    /// run's `signing_keys`; raises `AssertionError` with the reason.
-    fn verify_signature(&self) -> PyResult<()> {
-        apitest::script::verify_signature(&self.response)
+    /// run's `signing_keys` and `signing_jwks`; raises `AssertionError` with
+    /// the reason. The GIL is released while a JWKS is fetched.
+    fn verify_signature(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| apitest::script::verify_signature(&self.response))
             .map_err(|e| PyAssertionError::new_err(format!("{e:#}")))
     }
 
@@ -651,7 +652,7 @@ impl PySuite {
     }
 
     /// Runs the suite and returns the report as a dict (`report["passed"]`).
-    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false, interactive=None, signing_keys=None))]
+    #[pyo3(signature = (base_url, vars=None, lockfile=None, update_lock=false, check_drift=true, only=None, max_parallel=None, junit=None, quiet=false, interactive=None, signing_keys=None, signing_jwks=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.run"
@@ -670,8 +671,10 @@ impl PySuite {
         quiet: bool,
         interactive: Option<&str>,
         signing_keys: Option<&Bound<'py, PyDict>>,
+        signing_jwks: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut cfg = base_config(py, base_url, vars, interactive, signing_keys)?
+            .signing_jwks(signing_jwks.unwrap_or_default())
             .quiet(quiet)
             .update_lock(update_lock);
         cfg.check_drift = check_drift;
@@ -704,7 +707,7 @@ impl PySuite {
 
     /// Runs one test as a load scenario.
     /// Either `duration` ("10s"), `iterations` (shared budget) or `stages` ([("10s", 20), ("5s", 0)]).
-    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None))]
+    #[pyo3(signature = (test, base_url, vus=10, duration="10s", iterations=None, stages=None, thresholds=None, vars=None, validate_every=100, interactive=None, signing_keys=None, signing_jwks=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments of Suite.load"
@@ -723,8 +726,11 @@ impl PySuite {
         validate_every: u64,
         interactive: Option<&str>,
         signing_keys: Option<&Bound<'py, PyDict>>,
+        signing_jwks: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = base_config(py, base_url, vars, interactive, signing_keys)?.quiet(true);
+        let mut cfg = base_config(py, base_url, vars, interactive, signing_keys)?
+            .signing_jwks(signing_jwks.unwrap_or_default())
+            .quiet(true);
         cfg.validate_every = validate_every;
 
         let executor = load_executor(vus, duration, iterations, stages).map_err(|e| rt_err(&e))?;

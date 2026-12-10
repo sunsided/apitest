@@ -128,6 +128,10 @@ pub(crate) struct Shared {
     pub(crate) validate_counter: AtomicU64,
     /// The run's parent trace (from `TRACEPARENT` or config), resolved once.
     pub(crate) trace_parent: Option<(crate::trace::Traceparent, Option<String>)>,
+    /// The JWKS of `signing_jwks:`, fetched when a signature first needs them,
+    /// or why they could not be.
+    pub(crate) jwks:
+        tokio::sync::OnceCell<std::result::Result<Vec<crate::signature::jwks::KeySet>, String>>,
 }
 
 /// The handle tests, hooks and fixtures receive.
@@ -431,6 +435,68 @@ impl Ctx {
                 Ok((keyid.clone(), key))
             })
             .collect()
+    }
+
+    /// The keys signatures are verified with in this run: the resolved
+    /// `signing_keys:`, then the JWKS of `signing_jwks:`, fetched once per run
+    /// when first needed (a failed fetch is not repeated).
+    ///
+    /// # Errors
+    ///
+    /// Fails when neither source is configured, when a variable is not set,
+    /// and when a JWKS cannot be fetched or read; the message names its URL
+    /// without the query.
+    pub(crate) async fn run_signing_keys(&self) -> Result<crate::signature::jwks::RunKeys> {
+        let config = &self.shared.config;
+        if config.signing_keys.is_empty() && config.signing_jwks.is_empty() {
+            bail!("no signing keys configured (signing_keys: or signing_jwks: in apitest.nova)");
+        }
+
+        let inline = if config.signing_keys.is_empty() {
+            crate::signature::SigningKeys::new()
+        } else {
+            self.signing_keys()?
+        };
+        let sets = self
+            .shared
+            .jwks
+            .get_or_init(|| async { self.fetch_jwks().await.map_err(|e| format!("{e:#}")) })
+            .await
+            .clone()
+            .map_err(|e| anyhow!(e))?;
+        Ok(crate::signature::jwks::RunKeys { inline, sets })
+    }
+
+    /// Fetches and parses every JWKS of `signing_jwks:`, registering `oct`
+    /// secrets with the run's redactor.
+    async fn fetch_jwks(&self) -> Result<Vec<crate::signature::jwks::KeySet>> {
+        let mut sets = vec![];
+        for (i, template) in self.shared.config.signing_jwks.iter().enumerate() {
+            let url = crate::auth::interpolate(template, self)
+                .with_context(|| format!("signing_jwks[{i}]"))?;
+            let shown = crate::http::without_query(&url);
+            let response = self
+                .shared
+                .http
+                .get(&url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| anyhow!("fetching the JWKS at {shown}: {}", e.without_url()))?;
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| anyhow!("fetching the JWKS at {shown}: {}", e.without_url()))?;
+            let set = crate::signature::jwks::parse(&shown, &body)?;
+            for key in set.keys.values().flatten() {
+                if key.alg == crate::signature::KeyAlgorithm::HmacSha256 {
+                    self.shared.config.redactor.secret(&key.key);
+                }
+            }
+            sets.push(set);
+        }
+
+        Ok(sets)
     }
 
     /// Like [`Ctx::env`] but optional. A non-UTF-8 environment value reads as
