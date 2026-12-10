@@ -29,7 +29,8 @@ pub struct LockedContract {
     /// `info.version` of the pinned spec.
     pub version: String,
     /// Lowercase hex SHA-256 of the pinned spec file. A different hash means
-    /// the contract was re-pinned and the usage record starts over.
+    /// the contract was re-pinned: the next passed full run starts the usage
+    /// record over, a partial one keeps it ([`Lockfile::merge`]).
     pub sha256: String,
     /// Usage recorded by the suites, one entry per operation, sorted by
     /// [`OpUsage::op`].
@@ -89,8 +90,24 @@ impl Lockfile {
 
     /// Merges a contract's recorded usage into the lockfile. `lock_dir` is the
     /// directory the lockfile lives in, which [`LockedContract::spec`] is made
-    /// relative to. Usage accumulates across runs until the spec's hash changes.
+    /// relative to. Usage accumulates across runs until the spec's hash changes;
+    /// then it starts over with this contract's usage.
     pub fn record(&mut self, c: &Contract, lock_dir: &Path) {
+        if let Some(entry) = self.contract.get_mut(&c.name)
+            && entry.sha256 != c.pinned.sha256
+        {
+            // Re-pinned to a different spec: start the usage record over.
+            entry.used.clear();
+        }
+
+        self.merge(c, lock_dir);
+    }
+
+    /// Like [`Lockfile::record`], but keeps the recorded usage even when the
+    /// spec's hash changed: what a run of only part of the tests records, so
+    /// it cannot shrink the lock. Usage the new spec no longer has stays until
+    /// it is pruned (`apitest contract pin --prune`).
+    pub fn merge(&mut self, c: &Contract, lock_dir: &Path) {
         let spec = pathdiff(&c.spec_path, lock_dir);
         let entry = self
             .contract
@@ -101,11 +118,6 @@ impl Lockfile {
                 sha256: c.pinned.sha256.clone(),
                 used: vec![],
             });
-        if entry.sha256 != c.pinned.sha256 {
-            // Re-pinned to a different spec: start the usage record over.
-            entry.used.clear();
-        }
-
         entry.spec = spec;
         entry.version.clone_from(&c.pinned.version);
         entry.sha256.clone_from(&c.pinned.sha256);

@@ -471,40 +471,23 @@ async fn unchecked_drift_is_noted_and_never_blocks_a_disabled_check() {
     );
 }
 
-/// What a failed test called stays out of the lockfile: it shows what went
-/// wrong, not what the suite depends on.
+/// A run that failed leaves the lockfile as it was, whether a test, a suite
+/// fixture or a cleanup on the suite's scope failed: it shows what went
+/// wrong, not what the suite depends on. The last report says why.
 #[tokio::test(flavor = "multi_thread")]
-async fn lockfile_ignores_the_calls_of_failed_tests() {
+async fn lockfile_is_not_updated_by_a_failed_run() {
     let dir = std::env::temp_dir().join(format!("apitest-lock-failed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let lock = dir.join("apitest.lock.nova");
     let _ = std::fs::remove_file(&lock);
 
     let srv = server(demo::Variant::V1_0).await;
-    let suite = rust_suite::billing_suite().unwrap().test(
-        "pays an invoice that is not there",
-        |cx| async move {
-            cx.call("billing", "payInvoice")?
-                .path("id", 999_999)
-                .send()
-                .await?
-                .expect(200)?;
-            Ok(())
-        },
-    );
-    let report = run_suite(&suite, &cfg(&srv).lockfile(&lock).update_lock(true)).await;
-    assert_eq!(report.counts().1, 1, "{}", report.render());
+    let c = cfg(&srv).lockfile(&lock).update_lock(true);
+    run_suite(&rust_suite::billing_suite().unwrap(), &c)
+        .await
+        .assert_passed();
+    let before = std::fs::read_to_string(&lock).unwrap();
 
-    let parsed = Lockfile::load(&lock).unwrap().unwrap();
-    let used = &parsed.contract["billing"].used;
-    assert!(used.iter().any(|u| u.op == "createInvoice"));
-    // The suite fixture logged in and its teardown logged out.
-    assert!(used.iter().any(|u| u.op == "issueToken"));
-    assert!(used.iter().all(|u| u.op != "payInvoice"), "{used:?}");
-
-    // Neither does what a failed suite fixture called, nor a cleanup on the
-    // suite's scope that failed.
-    let _ = std::fs::remove_file(&lock);
     let pay = |cx: Ctx| async move {
         cx.call("billing", "payInvoice")?
             .path("id", 999_999)
@@ -513,6 +496,9 @@ async fn lockfile_ignores_the_calls_of_failed_tests() {
             .expect(200)?;
         Ok(())
     };
+    let failed_test = rust_suite::billing_suite()
+        .unwrap()
+        .test("pays an invoice that is not there", pay);
     let pinned = || Contract::pinned("billing", rust_suite::specs_dir().join("billing-1.0.yaml"));
     let broken_fixture = Suite::new("fixture")
         .contract(pinned().unwrap())
@@ -525,14 +511,21 @@ async fn lockfile_ignores_the_calls_of_failed_tests() {
             Ok(())
         })
         .test("runs", |_cx| async { Ok(()) });
-    for suite in [broken_fixture, broken_cleanup] {
-        let report = run_suite(&suite, &cfg(&srv).lockfile(&lock).update_lock(true)).await;
+    for (suite, why) in [
+        (failed_test, "1 test failed"),
+        (broken_fixture, "1 suite setup failed"),
+        (broken_cleanup, "1 suite teardown failed"),
+    ] {
+        let report = run_suite(&suite, &c).await;
         assert!(!report.passed(), "{}", report.render());
-        let used = Lockfile::load(&lock)
-            .unwrap()
-            .map(|l| l.contract["billing"].used.clone())
-            .unwrap_or_default();
-        assert!(used.iter().all(|u| u.op != "payInvoice"), "{used:?}");
+        assert!(
+            report
+                .notes
+                .contains(&format!("lockfile not updated: {why}")),
+            "{:?}",
+            report.notes
+        );
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), before);
     }
 
     let _ = std::fs::remove_dir_all(&dir);

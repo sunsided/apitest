@@ -16,6 +16,9 @@ summary: Rust, Rhai, JS and Python see the same cx API and semantics, Gherkin co
   it for the failing path.
 - `serial` and `resources` must hold across processes under nextest (`nextest_locks` test).
   Lock changes run `cargo nextest run` with several threads, not only `cargo test`.
+- Every driver of a run (CLI, harness, TUI, `run_suite`/`run_suites`, so Python too) writes
+  the lockfile only through `runner::update_lockfile`, once after the last suite, and tells
+  it whether the run covered only part of the tests.
 - Gherkin `.feature` files compile into ordinary `Suite`s (`cucumber.rs`); they never get a
   runner, scheduler or report format of their own. Each Gherkin step runs as a `dsl::step`,
   step names stay the text as written (`${..}` and `{{..}}` unresolved), and every step is

@@ -9,17 +9,18 @@
 //!     vu --> sched[schedule: serial barriers, parallel tasks]
 //!     sched --> td[vu unwind, after_all, suite unwind]
 //!     suite -->|failed| td
-//!     td --> lock[update lockfile]
+//!     td --> lock[update lockfile, once per passed run]
 //! ```
 
 mod cancel;
 mod drift;
+mod lock;
 mod run_fixtures;
 mod selection;
 mod vars;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -32,8 +33,10 @@ use crate::context::{Ctx, Scope, Shared, guarded, guarded_value};
 use crate::events::{Event, ScopeEvent, observe_run, scoped};
 pub use drift::check_drift;
 pub(crate) use drift::drift_failure;
+pub use lock::update_lockfile;
+use lock::update_lockfile_into;
 
-use crate::contract::{Contract, DriftReport, DriftTarget, Lockfile};
+use crate::contract::{Contract, DriftReport, DriftTarget};
 use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
@@ -69,7 +72,8 @@ pub struct RunConfig {
     pub validate_every: u64,
     /// Path of `apitest.lock.nova`. `None` disables lockfile use entirely.
     pub lockfile: Option<PathBuf>,
-    /// Merge this run's contract usage into the lockfile afterwards.
+    /// Merge this run's contract usage into the lockfile afterwards, if the
+    /// run passed (see [`update_lockfile`]).
     pub update_lock: bool,
     /// Fail the suite before running tests if a compared spec broke the used surface.
     pub check_drift: bool,
@@ -316,7 +320,8 @@ impl RunConfig {
         self
     }
 
-    /// Whether to merge this run's contract usage into the lockfile afterwards.
+    /// Whether to merge this run's contract usage into the lockfile
+    /// afterwards, if the run passed (see [`update_lockfile`]).
     #[must_use]
     pub fn update_lock(mut self, yes: bool) -> Self {
         self.update_lock = yes;
@@ -770,6 +775,11 @@ async fn run_one_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
 
     let mut report = run_suite_unmasked(suite, cfg, &run).await;
     report.teardown_errors.extend(run.teardown().await);
+    update_lockfile_into(
+        cfg,
+        std::slice::from_ref(suite),
+        std::slice::from_mut(&mut report),
+    );
     finish_suite(report, cfg)
 }
 
@@ -779,7 +789,8 @@ async fn run_one_suite(suite: &Suite, cfg: &RunConfig) -> SuiteReport {
 /// again.
 ///
 /// With an event sink set, the suite's events are sent, but no run
-/// boundaries: wrap the whole run in [`observe_run`] for those.
+/// boundaries: wrap the whole run in [`observe_run`] for those. Nor does it
+/// write the lockfile: call [`update_lockfile`] after the last suite.
 pub async fn run_suite_in(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> SuiteReport {
     let report = run_suite_unmasked(suite, cfg, run).await;
     finish_suite(report, cfg)
@@ -797,9 +808,9 @@ fn finish_suite(mut report: SuiteReport, cfg: &RunConfig) -> SuiteReport {
 }
 
 /// After the tests of a suite, whatever became of them: runs the `after_all`
-/// hooks and the suite's cleanups, hands over the usage the suite held back
-/// and, with [`RunConfig::update_lock`], writes it to the lockfile.
-async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut SuiteReport) {
+/// hooks and the suite's cleanups and hands over the usage the suite held
+/// back. The lockfile is written once for the whole run ([`update_lockfile`]).
+async fn suite_teardown(suite: &Suite, scx: &Ctx, report: &mut SuiteReport) {
     report
         .teardown_errors
         .extend(run_hooks(suite, scx, HookKind::AfterAll).await);
@@ -820,15 +831,6 @@ async fn suite_teardown(suite: &Suite, scx: &Ctx, cfg: &RunConfig, report: &mut 
                     c.name
                 )
             }));
-    }
-
-    if cfg.update_lock
-        && let Some(path) = &cfg.lockfile
-        && let Err(e) = update_lockfile(path, &suite.contracts)
-    {
-        report
-            .teardown_errors
-            .push(format!("updating {}: {e:#}", path.display()));
     }
 }
 
@@ -908,7 +910,7 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
         Ok(()) => run_tests_in_vu(&suite, &scx, &selected, cfg, &mut report).await,
     }
 
-    suite_teardown(&suite, &scx, cfg, &mut report).await;
+    suite_teardown(&suite, &scx, &mut report).await;
     report.duration_ms = elapsed_ms(started);
     report
 }
@@ -1123,54 +1125,6 @@ async fn run_tests_in_vu(
     report.teardown_errors.extend(vu.unwind().await);
 }
 
-/// Merges the contracts' pins and used surface into the lockfile at `path`.
-///
-/// Spec paths are recorded relative to the lockfile's directory. Does nothing
-/// without contracts.
-///
-/// Processes that update the same lockfile at once (nextest runs one per test)
-/// take turns, so none overwrites the usage another just recorded.
-///
-/// # Errors
-///
-/// Fails if the update cannot be locked, the existing lockfile cannot be read or
-/// parsed, or the result cannot be written.
-pub(crate) fn update_lockfile(path: &Path, contracts: &[Arc<Contract>]) -> Result<()> {
-    if contracts.is_empty() {
-        return Ok(());
-    }
-
-    let _turn = lockfile_turn(path).context("locking the lockfile update")?;
-    let mut lock = Lockfile::load(path)?.unwrap_or_default();
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    for c in contracts {
-        lock.record(c, dir);
-    }
-
-    lock.save(path)
-}
-
-/// An exclusive cross-process lock for updating the lockfile at `path`, held
-/// until the returned file is dropped.
-///
-/// The lock sits on a file in the temp directory named after the lockfile's
-/// absolute path: the lockfile itself is replaced by a rename on every update,
-/// which a lock on it would not survive.
-fn lockfile_turn(path: &Path) -> std::io::Result<std::fs::File> {
-    let key = crate::auth::digest(&std::path::absolute(path)?.display().to_string());
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(std::env::temp_dir().join(format!("apitest-lockfile-{key}.lock")))?;
-    file.lock()?;
-
-    Ok(file)
-}
-
 /// Waits for all running parallel tests and stores their reports by test index.
 ///
 /// Tasks that panicked are dropped from the results.
@@ -1302,8 +1256,12 @@ async fn run_all_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
     }
 
     let errors = run.teardown().await;
-    if let Some(mut last) = out.pop() {
+    if let Some(last) = out.last_mut() {
         last.teardown_errors.extend(errors);
+    }
+
+    update_lockfile_into(cfg, suites, &mut out);
+    if let Some(last) = out.pop() {
         out.push(finish_suite(last, cfg));
     }
 

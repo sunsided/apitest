@@ -195,7 +195,8 @@ class Suite:
         check_drift, only, max_parallel, junit, quiet, interactive ("ask", "skip" or
         "fail"; default: APITEST_INTERACTIVE, else ask only in a terminal outside CI),
         signing_keys (keyid -> {"alg", "key"}, as signing_keys: in apitest.nova),
-        signing_jwks (JWKS URLs, as signing_jwks: in apitest.nova)."""
+        signing_jwks (JWKS URLs, as signing_jwks: in apitest.nova). With update_lock, only
+        a passing run writes the lockfile; otherwise report["notes"] says why."""
         return self._native.run(base_url, **kwargs)
 
     def check(self, base_url: str, **kwargs: Any) -> dict:

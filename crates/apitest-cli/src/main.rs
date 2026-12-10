@@ -33,7 +33,7 @@ use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_durati
 use apitest::redact::Redactor;
 use apitest::report::junit_xml;
 use apitest::runner::{
-    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
+    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite, update_lockfile,
 };
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
@@ -241,7 +241,9 @@ struct RunArgs {
     /// Write a JSON report.
     #[arg(long)]
     json: Option<PathBuf>,
-    /// Record the used API surface into the lockfile.
+    /// Record the used API surface into the lockfile. Only a run in which
+    /// everything passed writes it; a run of part of the suites or tests
+    /// (`--only`, `--tags`, suite files) keeps the usage it did not reach.
     #[arg(long)]
     update_lock: bool,
     /// Maximum number of parallel tests (default from config).
@@ -643,6 +645,9 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         apitest::cucumber::TagFilter::parse(t).context("--tags")?;
     }
 
+    // Explicit suite files or tags run part of the project: the lockfile
+    // update must not drop the usage of the rest.
+    let partial = !args.files.is_empty() || args.tags.is_some();
     let opts = LoadOptions {
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
@@ -685,15 +690,36 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     }
 
     write_reports(&reports, args.junit, args.json, project.as_ref())?;
-    if args.update_lock
-        && let Some(l) = &cfg.lockfile
-    {
-        eprintln!("updated {}", l.display());
-    }
+    update_lock(&cfg, &suites, &reports, partial)?;
 
     // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
     let cancelled = cfg.cancel.cut_short();
     Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// With `--update-lock`, writes the run's usage to the lockfile if the run
+/// passed and says whether it did. `partial` runs keep the recorded usage of
+/// what they did not run.
+///
+/// # Errors
+///
+/// Fails if the lockfile cannot be read or written.
+fn update_lock(
+    cfg: &RunConfig,
+    suites: &[Suite],
+    reports: &[apitest::SuiteReport],
+    partial: bool,
+) -> Result<()> {
+    let Some(path) = cfg.lockfile.as_ref().filter(|_| cfg.update_lock) else {
+        return Ok(());
+    };
+
+    match update_lockfile(cfg, suites, reports, partial)? {
+        None => eprintln!("updated {}", path.display()),
+        Some(reason) => eprintln!("lockfile not updated: {reason}"),
+    }
+
+    Ok(())
 }
 
 /// Cancels the run on the first Ctrl-C, so its cleanups still run, and

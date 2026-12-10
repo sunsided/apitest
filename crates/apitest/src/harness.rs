@@ -76,7 +76,7 @@ use crate::contract::DriftReport;
 use crate::interactive::InteractivePolicy;
 use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
-use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite};
+use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite, update_lockfile};
 use crate::suite::Suite;
 
 /// What to run, plus resources (servers, temp dirs, ...) to keep alive meanwhile.
@@ -472,8 +472,41 @@ fn execute(
             checks.push(("apitest::[teardown]".to_string(), hooks.end(held).await));
         }
 
+        lock_after_run((all, suites), config, &mut reports, &checks);
         (reports, checks)
     })
+}
+
+/// Writes the run's usage to the lockfile ([`update_lockfile`]), after the
+/// `finally` checks and the teardowns: a failed one of those `checks` fails
+/// the run, so it leaves the lockfile alone too. The run is partial when the
+/// selected `suites` hold fewer tests than `all`, as every process under
+/// nextest does. A refusal goes to stderr, a failed write to the teardown
+/// errors of the last report.
+fn lock_after_run(
+    (all, suites): (&[Suite], &[Suite]),
+    config: &RunConfig,
+    reports: &mut [SuiteReport],
+    checks: &[(String, Result<()>)],
+) {
+    let failed = checks.iter().filter(|(_, r)| r.is_err()).count();
+    let outcome = if failed > 0 && config.update_lock && config.lockfile.is_some() {
+        let checks = if failed == 1 { "check" } else { "checks" };
+        Ok(Some(format!("{failed} run {checks} failed")))
+    } else {
+        let count = |s: &[Suite]| s.iter().map(|s| s.tests.len()).sum::<usize>();
+        update_lockfile(config, suites, reports, count(suites) < count(all))
+    };
+
+    match outcome {
+        Ok(None) => {}
+        Ok(Some(reason)) => eprintln!("apitest: lockfile not updated: {reason}"),
+        Err(e) => {
+            if let Some(last) = reports.last_mut() {
+                last.teardown_errors.push(format!("{e:#}"));
+            }
+        }
+    }
 }
 
 /// Writes a `JUnit` report to `$APITEST_JUNIT`, if set. Failures go to stderr.
@@ -737,8 +770,11 @@ mod xlock {
 mod tests {
     use anyhow::{Context as _, anyhow};
 
-    use super::test_failure;
-    use crate::report::{Outcome, StepReport, TestReport};
+    use super::{lock_after_run, test_failure};
+    use crate::contract::{Contract, LockedContract, Lockfile, OpUsage};
+    use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
+    use crate::runner::RunConfig;
+    use crate::suite::Suite;
 
     /// libtest messages keep the joined chain and carry no miette glyphs or colours.
     #[test]
@@ -815,5 +851,69 @@ mod tests {
         );
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].0, "apitest::[finally] still checked");
+    }
+
+    /// A passed report of `suite` with its tests run.
+    fn passed(suite: &Suite) -> SuiteReport {
+        SuiteReport {
+            suite: suite.name.clone(),
+            tests: vec![],
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec![],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 0.0,
+            not_run: false,
+        }
+    }
+
+    /// After a spec change, a harness run of fewer tests than the plan has
+    /// (every process under nextest) keeps the recorded usage; a run of the
+    /// whole plan starts it over, unless a run check failed.
+    #[test]
+    fn a_filtered_run_keeps_the_recorded_usage() {
+        let dir = std::env::temp_dir().join(format!("apitest-harness-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("apitest.lock.nova");
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/specs/billing-1.0.yaml");
+        let all = [Suite::new("s")
+            .contract(Contract::pinned("billing", &spec).unwrap())
+            .test("one", |_cx| async { Ok(()) })
+            .test("two", |_cx| async { Ok(()) })];
+        let mut one = all[0].clone();
+        one.tests.truncate(1);
+        let config = RunConfig::default().lockfile(&path).update_lock(true);
+        let used = |filtered: &[Suite]| {
+            let mut lock = Lockfile::default();
+            lock.contract.insert(
+                "billing".into(),
+                LockedContract {
+                    spec: "spec.yaml".into(),
+                    version: "1.0.0".into(),
+                    sha256: "0".repeat(64),
+                    used: vec![OpUsage {
+                        op: "createInvoice".into(),
+                        ..OpUsage::default()
+                    }],
+                },
+            );
+            lock.save(&path).unwrap();
+            lock_after_run((&all, filtered), &config, &mut [passed(&filtered[0])], &[]);
+            let lock = Lockfile::load(&path).unwrap().unwrap();
+            assert_ne!(lock.contract["billing"].sha256, "0".repeat(64));
+            lock.contract["billing"].used.len()
+        };
+
+        assert_eq!(used(std::slice::from_ref(&one)), 1);
+        assert_eq!(used(&all), 0);
+
+        // A failed `finally` check or run teardown fails the run: no write.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let failed = [("apitest::[finally] x".to_string(), Err(anyhow!("down")))];
+        lock_after_run((&all, &all), &config, &mut [passed(&all[0])], &failed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
