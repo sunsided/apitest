@@ -108,7 +108,7 @@ impl Baselines {
     pub(crate) fn of(runs: &Runs, basis: &BTreeSet<String>, shown: &Shown) -> Self {
         let pinned = runs.pinned.as_deref().and_then(|p| runs.get(p));
         if let Some(entry @ Entry { run: Ok(run), .. }) = pinned {
-            return Self::pinned(entry, run, shown);
+            return Self::pinned(entry, run, basis, shown);
         }
 
         let earlier: Vec<&RunFile> = runs
@@ -137,8 +137,10 @@ impl Baselines {
     }
 
     /// The durations of the pinned run `run` in `entry`; none if it is the
-    /// shown run itself.
-    fn pinned(entry: &Entry, run: &RunFile, shown: &Shown) -> Self {
+    /// shown run itself. The label names what differs, including why the
+    /// pin can't be a baseline for the suites `basis` (pinned by another
+    /// configuration sharing the directory).
+    fn pinned(entry: &Entry, run: &RunFile, basis: &BTreeSet<String>, shown: &Shown) -> Self {
         let n = entry.number;
         if shown.name == Some(entry.name.as_str()) {
             return Self {
@@ -157,6 +159,10 @@ impl Baselines {
             && Some(host.as_str()) != shown.host
         {
             label = format!("{label} · host {host}");
+        }
+
+        if let Some(why) = unusable(run, basis) {
+            label = format!("{label} · {why}");
         }
 
         let values = items(run)
@@ -612,6 +618,16 @@ pub(crate) mod tests {
         let b = Baselines::of(&all, &basis(), &shown);
         assert_eq!(b.label, "pinned #2 is this run");
         assert_eq!(test(&b), None);
+
+        // A pin another suite set wrote still compares, and says so.
+        let other = BTreeSet::from(["x".to_string()]);
+        let b = Baselines::of(&all, &other, &live(&now));
+        assert!(
+            b.label
+                .ends_with(" · not a full run: the suite set differs"),
+            "{}",
+            b.label
+        );
 
         // A pin naming an unreadable or pruned file is ignored.
         all.entries[1].run = Err("x".into());
