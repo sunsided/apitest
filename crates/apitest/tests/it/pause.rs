@@ -13,7 +13,8 @@ use apitest::prompt::{Prompt, Prompter, Verdict};
 use apitest::suite::{BoxFut, Suite, TestOpts};
 use apitest::{Outcome, RunConfig, SuiteReport, TestReport, run_suite};
 
-/// Answers with scripted verdicts after `delay`; remembers every prompt.
+/// Answers with scripted verdicts after `delay`, then reports end of input;
+/// remembers every prompt.
 #[derive(Debug, Default)]
 struct Scripted {
     /// Verdicts still to give, in order.
@@ -31,7 +32,7 @@ impl Prompter for Scripted {
         let delay = self.delay;
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            Ok(answer.unwrap_or(Verdict::Continue))
+            answer.ok_or_else(|| anyhow::anyhow!("no answer: end of input"))
         })
     }
 }
@@ -244,4 +245,54 @@ async fn paused_time_extends_a_script_deadline() {
     let t = only(&report);
     assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
     assert!(t.paused_ms >= 400.0, "{}", t.paused_ms);
+}
+
+#[tokio::test]
+async fn end_of_input_fails_even_when_caught() {
+    let (cfg, _) = cfg(vec![], Duration::ZERO);
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        let _ = cx.pause("anyone?").await;
+        Ok(())
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let outcome = format!("{:?}", only(&report).outcome);
+    assert!(outcome.contains("end of input"), "{outcome}");
+    assert_eq!(only(&report).steps[0].verdict.as_deref(), Some("error"));
+}
+
+#[tokio::test]
+async fn notes_and_last_responses_are_redacted() {
+    let (cfg, seen) = cfg(
+        vec![Verdict::Fail(Some("saw hunter2-token in the mail".into()))],
+        Duration::ZERO,
+    );
+    cfg.redactor.secret("hunter2-token");
+    let server = apitest::TestServer::axum(axum::Router::new().route(
+        "/echo",
+        axum::routing::get(|| async { "body with hunter2-token" }),
+    ))
+    .await
+    .unwrap();
+    let cfg = RunConfig {
+        base_url: server.base_url(),
+        ..cfg
+    };
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        cx.request("GET", "/echo").send().await?;
+        cx.pause("look").await
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    let last = seen.lock().unwrap()[0].last_response.clone().unwrap();
+    assert!(
+        last.contains("body with ***") && !last.contains("hunter2"),
+        "{last}"
+    );
+    assert_eq!(
+        t.steps.last().unwrap().verdict.as_deref(),
+        Some("fail: saw *** in the mail")
+    );
+    let outcome = format!("{:?}", t.outcome);
+    assert!(outcome.contains("saw *** in the mail"), "{outcome}");
+    assert!(!format!("{report:?}").contains("hunter2"));
 }

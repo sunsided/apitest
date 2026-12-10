@@ -19,7 +19,7 @@ mod events;
 #[cfg(all(feature = "axum", feature = "rhai", feature = "js"))]
 mod headers;
 mod interactive;
-#[cfg(all(feature = "rhai", feature = "js"))]
+#[cfg(all(feature = "axum", feature = "rhai", feature = "js"))]
 mod pause;
 mod props;
 #[cfg(all(feature = "axum", feature = "load", feature = "rhai", feature = "js"))]

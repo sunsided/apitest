@@ -11,6 +11,7 @@
 //! [`TestReport::paused_ms`]: crate::report::TestReport::paused_ms
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,7 +79,8 @@ pub trait Prompter: Send + Sync + std::fmt::Debug {
 }
 
 /// Prompts on stderr and reads the answers as lines from stdin. Shown even
-/// with `--quiet`. End of input fails the test.
+/// with `--quiet`. End of input is an error, which fails the test, and so
+/// does every prompt after it.
 #[derive(Debug, Default)]
 pub struct TerminalPrompter;
 
@@ -89,7 +91,7 @@ impl Prompter for TerminalPrompter {
             eprint!("{}", render(&prompt));
             loop {
                 let Some(line) = read_line().await else {
-                    return Ok(Verdict::Fail(Some("no answer (end of input)".into())));
+                    bail!("no answer: end of input");
                 };
                 match key(&line) {
                     Key::Answer(Verdict::Fail(_)) => {
@@ -169,30 +171,55 @@ fn menu(kind: PromptKind) -> &'static str {
 }
 
 /// Lines read from stdin and not yet taken by a prompt.
-type Lines = tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>;
+type Lines = tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>;
+
+/// How many typed lines wait for a prompt before the reader thread blocks.
+const TYPED_AHEAD: usize = 16;
+
+/// Set once stdin ended; every prompt after that fails at once.
+static STDIN_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// The next line from stdin, `None` at its end. One thread reads stdin for
 /// the whole process, so an abandoned prompt leaves no read behind.
 async fn read_line() -> Option<String> {
-    stdin_lines().lock().await.recv().await
+    if STDIN_ENDED.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let line = stdin_lines().lock().await.recv().await;
+    if line.is_none() {
+        STDIN_ENDED.store(true, Ordering::Relaxed);
+    }
+    line
 }
 
 /// Drops lines typed before the prompt was shown (e.g. after an earlier
-/// pause timed out), so they don't answer it.
+/// pause timed out), so they don't answer it, and notes the end of stdin.
 async fn drain_typed_ahead() {
+    use tokio::sync::mpsc::error::TryRecvError;
+
     let mut lines = stdin_lines().lock().await;
-    while lines.try_recv().is_ok() {}
+    loop {
+        match lines.try_recv() {
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                STDIN_ENDED.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
 }
 
 /// The stdin lines, starting the reader thread on first use.
 fn stdin_lines() -> &'static Lines {
     static LINES: OnceLock<Lines> = OnceLock::new();
     LINES.get_or_init(|| {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(TYPED_AHEAD);
         std::thread::spawn(move || {
             for line in std::io::stdin().lines() {
                 let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
+                if tx.blocking_send(line).is_err() {
                     break;
                 }
             }
@@ -387,6 +414,13 @@ impl Ctx {
         let paused_ms = pausing.started.elapsed().as_secs_f64() * 1000.0;
         drop(pausing);
 
+        // The note is typed by a person and may hold a secret of the run.
+        let verdict = verdict.map(|v| {
+            v.map(|v| match v {
+                Verdict::Fail(Some(note)) => Verdict::Fail(Some(redactor.redact(&note))),
+                other => other,
+            })
+        });
         let (label, result) = conclude(kind, verdict.transpose(), timeout);
         if let Err(e) = &result
             && let Some(outcome) = ending(e, &label)
@@ -454,13 +488,14 @@ fn conclude(
 }
 
 /// The outcome the test keeps after a pause that ended with `e` labelled
-/// `label`: skipped for `skip`, failed for a person's `fail` or `abort`.
+/// `label`: skipped for `skip`, failed for a person's `fail` or `abort` and
+/// for a prompter error such as end of input.
 fn ending(e: &anyhow::Error, label: &str) -> Option<Outcome> {
     if label == "skip" {
         Some(Outcome::Skipped {
             reason: "skipped at a pause".into(),
         })
-    } else if label.starts_with("fail") || label == "abort" {
+    } else if label.starts_with("fail") || label == "abort" || label == "error" {
         Some(Outcome::failed(e))
     } else {
         None
