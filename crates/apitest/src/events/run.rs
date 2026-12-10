@@ -115,7 +115,8 @@ fn plan(suite: &Suite, cfg: &RunConfig) -> SuitePlan {
 /// What changes what a run measures, as readable `(name, value)` pairs:
 /// endpoints, pinned spec hashes, timeouts, parallelism, sampling, tracing
 /// and every variable. A variable whose value the redactor masks counts by
-/// its name only.
+/// its name only; any other value is redacted, so the hash covers exactly
+/// what the readable pairs show and no secret.
 fn fingerprint_inputs(suites: &[Suite], cfg: &RunConfig) -> Vec<(String, String)> {
     let mut inputs = vec![("base_url".to_string(), cfg.base_url.clone())];
     inputs.extend(
@@ -152,6 +153,10 @@ fn fingerprint_inputs(suites: &[Suite], cfg: &RunConfig) -> Vec<(String, String)
             MASK.to_string()
         };
         inputs.push((format!("var.{name}"), shown));
+    }
+
+    for (_, v) in &mut inputs {
+        cfg.redactor.redact_in_place(v);
     }
 
     inputs
@@ -284,4 +289,54 @@ pub(crate) async fn in_step<F: Future>(id: StepId, work: F) -> F::Output {
 /// The innermost step running on this task, if a sink is set.
 pub(crate) fn current_step() -> Option<StepId> {
     STEP.try_with(|s| *s).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fingerprint inputs and hash of a run of no suites under `cfg`.
+    fn of(cfg: &RunConfig) -> (Vec<(String, String)>, String) {
+        let inputs = fingerprint_inputs(&[], cfg);
+        let hash = fingerprint(&inputs);
+        (inputs, hash)
+    }
+
+    /// A secret variable goes in by its name only, so changing it keeps the
+    /// fingerprint; a plain one goes in as `name=value` and changes it.
+    #[test]
+    fn secrets_count_by_name_only() {
+        let cfg = |password: &str, user: &str| {
+            let cfg = RunConfig::new("http://api.test")
+                .var("PASSWORD", password)
+                .var("USER", user);
+            cfg.redactor.secret(password);
+            cfg
+        };
+        let (inputs, hash) = of(&cfg("hunter22", "ann"));
+        assert!(inputs.contains(&("var.PASSWORD".into(), MASK.into())));
+        assert!(inputs.contains(&("var.USER".into(), "ann".into())));
+        assert!(!format!("{inputs:?}").contains("hunter22"));
+
+        assert_eq!(of(&cfg("correct-horse", "ann")).1, hash);
+        assert_ne!(of(&cfg("hunter22", "bob")).1, hash);
+        assert_eq!(hash.len(), 64);
+    }
+
+    /// A secret inside another input, here the base URL, is masked before
+    /// hashing: the hash matches what the readable inputs show.
+    #[test]
+    fn secrets_in_other_inputs_are_masked_before_hashing() {
+        let cfg = |token: &str| {
+            let cfg = RunConfig::new(format!("http://api.test/?t={token}"));
+            cfg.redactor.secret(token);
+            cfg
+        };
+        let (inputs, hash) = of(&cfg("s3cr3t-1"));
+        assert_eq!(
+            inputs[0],
+            ("base_url".into(), format!("http://api.test/?t={MASK}"))
+        );
+        assert_eq!(of(&cfg("s3cr3t-2")).1, hash);
+    }
 }
