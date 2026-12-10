@@ -842,9 +842,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     cfg.validate_every = args.validate_every;
     cfg.quiet = true;
     // A load run never asks: a `pause:` step in setup stops it, one in teardown is passed over.
-    if cfg.interactive == InteractivePolicy::Ask {
-        cfg.interactive = InteractivePolicy::Skip;
-    }
+    cfg.interactive = InteractivePolicy::Skip;
 
     let mut scenario = Scenario::new(&args.test, executor(&args)?);
     for t in &args.thresholds {
@@ -867,7 +865,13 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
         Some(session) => session.setup(&cfg).await,
         None => Ok(()),
     };
-    if let Err(e) = setup {
+    if let Err(mut e) = setup {
+        if e.is::<lifecycle::SetupSkipped>() {
+            e = e.context(
+                "load runs cannot pause for a person; set up first with `apitest setup`, which can ask",
+            );
+        }
+
         eprintln!("{}", render_error(&e, redactor, color).trim_end());
         if let Some(session) = session {
             session.end(&cfg, false).await;

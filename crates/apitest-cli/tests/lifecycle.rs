@@ -302,3 +302,24 @@ fn a_paused_setup_under_fail_fails_the_run_and_still_tears_down() {
     assert!(!out.contains("[Enter] continue"), "{out}");
     assert_eq!(p.log(), ["teardown"]);
 }
+
+#[test]
+fn a_load_run_never_pauses_and_says_why_it_stops() {
+    let p = project("pause-load", PAUSES);
+
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .args(["load", "ok.rhai", "-t", "passes", "--iterations", "1"])
+        .env("APITEST_INTERACTIVE", "ask")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+
+    let out = output(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("load runs cannot pause for a person"), "{out}");
+    assert!(!out.contains("[Enter] continue"), "{out}");
+    // Nothing of the setup ran; the teardown passed over its pause.
+    assert_eq!(p.log(), ["teardown"]);
+    assert!(!p.has_state());
+}
