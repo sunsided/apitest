@@ -444,8 +444,10 @@ pub(crate) struct PauseState(Mutex<PauseInner>);
 struct PauseInner {
     /// Time spent in finished pauses.
     paused: Duration,
-    /// When the pause running now began.
+    /// When the pauses running now began: the start of the first of them.
     since: Option<Instant>,
+    /// How many pauses are running now; `since` is cleared when the last ends.
+    active: usize,
     /// How a person ended the scope, if they did (skip or fail).
     ended: Option<Outcome>,
     /// A summary of the last response received in the scope.
@@ -498,7 +500,8 @@ pub(crate) async fn within<F: Future>(cx: &Ctx, timeout: Duration, fut: F) -> Op
 }
 
 /// Marks a pause on every frame of a scope chain while it lives; dropping it
-/// (also when the pausing task is aborted) books the time.
+/// (also when the pausing task is aborted) ends it, and the last of
+/// concurrent pauses books the time they spanned together.
 struct Pausing {
     /// The scope that paused.
     cx: Ctx,
@@ -511,7 +514,9 @@ impl Pausing {
     fn start(cx: &Ctx) -> Self {
         let started = Instant::now();
         for state in cx.pause_states() {
-            state.0.lock().unwrap().since.get_or_insert(started);
+            let mut s = state.0.lock().unwrap();
+            s.since.get_or_insert(started);
+            s.active += 1;
         }
 
         Pausing {
@@ -525,9 +530,12 @@ impl Drop for Pausing {
     fn drop(&mut self) {
         for state in self.cx.pause_states() {
             let mut s = state.0.lock().unwrap();
-            if s.since == Some(self.started) {
-                s.since = None;
-                s.paused += self.started.elapsed();
+            s.active -= 1;
+            // The frame stays paused until the last of concurrent pauses ends.
+            if s.active == 0
+                && let Some(since) = s.since.take()
+            {
+                s.paused += since.elapsed();
             }
         }
     }
