@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use apitest::events::{Event, EventSink, RunOutcome, observe_run};
 use apitest::interactive::InteractivePolicy;
 use apitest::prompt::{Prompt, Prompter, Verdict};
 use apitest::suite::{BoxFut, Suite, TestOpts};
@@ -107,7 +108,7 @@ async fn fail_skip_and_abort_end_the_test_and_cleanups_run() {
             Verdict::Fail(Some("no mail".into())),
             "failed at a pause: no mail",
         ),
-        (Verdict::Abort, "#127"),
+        (Verdict::Abort, "the run was aborted at a pause"),
         (Verdict::Skip, "skipped at a pause"),
     ];
     for (verdict, expected) in cases {
@@ -118,6 +119,55 @@ async fn fail_skip_and_abort_end_the_test_and_cleanups_run() {
         assert!(outcome.contains(expected), "{verdict:?}: {outcome}");
         assert_eq!(cleaned.load(Ordering::SeqCst), 1, "{verdict:?}");
     }
+}
+
+/// An abort fails the paused test and cancels the run: the next test is
+/// skipped as `cancelled`, the cleanup still runs, the run fails and its
+/// events end with a cancelled `RunFinished`.
+#[tokio::test]
+async fn abort_cancels_the_run() {
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let (sink, mut rx) = EventSink::new();
+    let (cfg, _) = cfg(vec![Verdict::Abort], Duration::ZERO);
+    let cfg = cfg.events(sink);
+    let suite = pausing("look", &cleaned, TestOpts::interactive()).test("later", |_| async {
+        panic!("an aborted run starts no further test")
+    });
+    let report = observe_run(std::slice::from_ref(&suite), &cfg, {
+        let (suite, cfg) = (suite.clone(), cfg.clone());
+        async move {
+            let report = Box::pin(run_suite(&suite, &cfg)).await;
+            let passed = report.passed();
+            (report, passed)
+        }
+    })
+    .await;
+
+    assert!(cfg.cancel.cut_short());
+    let [first, later] = &report.tests[..] else {
+        panic!("{report:?}");
+    };
+    assert!(
+        matches!(&first.outcome, Outcome::Failed { message, .. } if message.contains("aborted at a pause")),
+        "{first:?}"
+    );
+    let cancelled = Outcome::Skipped {
+        reason: "cancelled".into(),
+    };
+    assert_eq!(later.outcome, cancelled);
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    assert!(!report.passed());
+    let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::RunFinished {
+                outcome: RunOutcome::Cancelled,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

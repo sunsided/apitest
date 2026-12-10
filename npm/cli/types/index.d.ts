@@ -140,7 +140,7 @@ declare namespace apitest {
     totp(secret: string, opts?: { digits?: number; period?: number; algorithm?: "SHA1" | "SHA256" | "SHA512"; time?: number }): string;
     /** The current TOTP code for an `otpauth://totp/…?secret=…` enrollment URI. */
     totpUri(uri: string): string;
-    /** Waits until a person continues (tests marked `interactive`). Throws when they fail or skip the test, or without an answer within `timeoutMs`. */
+    /** Waits until a person continues (tests marked `interactive`). Throws when they fail, skip or abort (which also cancels the run), or without an answer within `timeoutMs`. */
     pause(message: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
     /** Asks a person a yes/no question; no throws with their note. */
     confirm(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
