@@ -17,6 +17,7 @@ mod targets;
 mod tui;
 mod vars;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -500,13 +501,15 @@ fn load_all(
 }
 
 /// [`load_all`] for a run, which also warns on stderr when `--tags` selected
-/// no scenario, or when no `.feature` file was there to apply it to.
+/// no scenario, or when no `.feature` file was there to apply it to. Also
+/// returns the file each suite came from, by suite name (see [`origins`]).
 fn load_tagged(
     files: &[PathBuf],
     project: Option<&ProjectConfig>,
     opts: &LoadOptions,
-) -> Result<Vec<Suite>> {
+) -> Result<(Vec<Suite>, HashMap<String, PathBuf>)> {
     let mut suites = vec![];
+    let mut loaded_from = vec![];
     // Scenarios selected from `.feature` files, once one was loaded.
     let mut scenarios = None;
     for f in suite_files(files, project)? {
@@ -514,6 +517,7 @@ fn load_tagged(
         if f.extension().is_some_and(|e| e == "feature") {
             *scenarios.get_or_insert(0) += loaded.iter().map(|s| s.tests.len()).sum::<usize>();
         }
+        loaded_from.extend(loaded.iter().map(|s| (s.name.clone(), f.clone())));
         suites.extend(loaded);
     }
     match (&opts.tags, scenarios) {
@@ -524,7 +528,25 @@ fn load_tagged(
         _ => {}
     }
 
-    Ok(suites)
+    Ok((suites, origins(loaded_from)))
+}
+
+/// The file of each suite name in `loaded_from`. A name that suites of
+/// two different files share is left out: it names no single file, and
+/// guessing one would open the wrong suite.
+fn origins(loaded_from: Vec<(String, PathBuf)>) -> HashMap<String, PathBuf> {
+    let mut origins = HashMap::new();
+    let mut shared = HashSet::new();
+    for (name, file) in loaded_from {
+        if origins.get(&name).is_some_and(|f| *f != file) {
+            shared.insert(name.clone());
+        }
+
+        origins.insert(name, file);
+    }
+
+    origins.retain(|name, _| !shared.contains(name));
+    origins
 }
 
 /// The project whose other suites [`drift::check_targets`] must also look at:
@@ -625,7 +647,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
     };
-    let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
+    let (suites, _) = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     cancel_on_ctrl_c(cfg.cancel.clone());
@@ -1002,7 +1024,27 @@ fn print_findings(d: &DriftReport) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::CommandFactory as _;
+
+    #[test]
+    fn origins_leave_out_names_of_several_files() {
+        let loaded = [
+            ("billing", "billing.rhai"),
+            ("Checkout", "a.feature"),
+            ("Checkout", "b.feature"),
+            ("Checkout", "a.feature"),
+            ("Twice", "twice.feature"),
+            ("Twice", "twice.feature"),
+        ]
+        .map(|(n, f)| (n.to_string(), PathBuf::from(f)));
+        let origins = super::origins(loaded.to_vec());
+
+        assert_eq!(origins.len(), 2, "{origins:?}");
+        assert_eq!(origins["billing"], PathBuf::from("billing.rhai"));
+        assert_eq!(origins["Twice"], PathBuf::from("twice.feature"));
+    }
 
     #[test]
     fn flags_of_every_subcommand_are_consistent() {

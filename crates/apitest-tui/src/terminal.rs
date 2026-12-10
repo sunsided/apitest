@@ -2,18 +2,19 @@
 //! keys, and a panic hook that gives the terminal back.
 
 use std::io::{Stdout, stdout};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, KeyEvent, KeyEventKind};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use tokio::sync::mpsc;
 
@@ -28,6 +29,8 @@ pub(crate) struct Screen {
     term: Terminal<CrosstermBackend<Stdout>>,
     /// Key presses from the reader thread.
     keys: mpsc::UnboundedReceiver<KeyEvent>,
+    /// The reader thread's end of `keys`.
+    tx: mpsc::UnboundedSender<KeyEvent>,
     /// Tells the reader thread to stop.
     stop: Arc<AtomicBool>,
     /// The reader thread.
@@ -49,15 +52,56 @@ impl Screen {
         let term = Terminal::new(CrosstermBackend::new(stdout()))?;
 
         let (tx, keys) = mpsc::unbounded_channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let reader = std::thread::spawn(move || read_keys(&tx, &flag));
-        Ok(Self {
+        let mut screen = Self {
             term,
             keys,
-            stop,
-            reader: Some(reader),
-        })
+            tx,
+            stop: Arc::default(),
+            reader: None,
+        };
+        screen.start_reader();
+        Ok(screen)
+    }
+
+    /// Starts a key reader thread with a stop flag of its own.
+    fn start_reader(&mut self) {
+        let (tx, stop) = (self.tx.clone(), Arc::new(AtomicBool::new(false)));
+        self.stop = stop.clone();
+        self.reader = Some(std::thread::spawn(move || read_keys(&tx, &stop)));
+    }
+
+    /// Opens `path` in `$VISUAL`, else `$EDITOR`, else `vi`, with the
+    /// terminal handed over until it exits. The run goes on meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the editor can't be started or exits with an error, or
+    /// the terminal can't be taken back.
+    pub(crate) fn edit(&mut self, path: &Path) -> Result<()> {
+        let editor = ["VISUAL", "EDITOR"]
+            .iter()
+            .find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()))
+            .unwrap_or_else(|| "vi".into());
+        // `code -w` and the like: the command, then its arguments.
+        let mut words = editor.split_whitespace();
+        let program = words.next().unwrap_or("vi");
+
+        self.stop_reader();
+        restore()?;
+        let status = std::process::Command::new(program)
+            .args(words)
+            .arg(path)
+            .status();
+        enable_raw_mode()?;
+        execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
+        // A new terminal draws every cell again; `Terminal::clear` can wait
+        // for a cursor position report that never comes.
+        self.term = Terminal::new(CrosstermBackend::new(stdout()))?;
+        self.start_reader();
+
+        let status = status.with_context(|| format!("starting {program}"))?;
+        anyhow::ensure!(status.success(), "{program} exited with {status}");
+        Ok(())
     }
 
     /// Draws `app` as of `now`.

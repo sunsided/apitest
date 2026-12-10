@@ -1,5 +1,7 @@
 //! The UI's state and what keys and events do to it, without a terminal.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -9,6 +11,8 @@ use apitest::runner::Selection;
 
 use crate::driver::RunResult;
 use crate::model::RunInfo;
+use crate::run_tab::{Request, RunTab};
+use crate::tree::Tree;
 
 /// What the event loop does after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -17,6 +21,8 @@ pub(crate) enum Action {
     None,
     /// Start a run of these tests.
     Run(Selection),
+    /// Open this file in the editor.
+    Edit(PathBuf),
 }
 
 /// The UI's state.
@@ -26,6 +32,13 @@ pub(crate) struct App {
     pub(crate) base: Selection,
     /// The current or last run.
     pub(crate) run: RunInfo,
+    /// Every suite and test seen, as of its latest run.
+    pub(crate) tree: Tree,
+    /// The Run tab's selection, focus and filter.
+    pub(crate) tab: RunTab,
+    /// The file each suite was loaded from, by name; names that several
+    /// files use are missing.
+    files: HashMap<String, PathBuf>,
     /// Whether the help screen is open.
     pub(crate) help: bool,
     /// Set by `q` during a run: quit once it finished.
@@ -37,11 +50,15 @@ pub(crate) struct App {
 }
 
 impl App {
-    /// The state before the first run, which runs `base`.
-    pub(crate) fn new(base: Selection) -> Self {
+    /// The state before the first run, which runs `base`, of suites
+    /// loaded from `files`.
+    pub(crate) fn new(base: Selection, files: HashMap<String, PathBuf>) -> Self {
         Self {
             base,
             run: RunInfo::default(),
+            tree: Tree::default(),
+            tab: RunTab::default(),
+            files,
             help: false,
             quitting: false,
             notice: None,
@@ -63,14 +80,34 @@ impl App {
             return Action::None;
         }
 
-        match key.code {
-            _ if ctrl_c => self.request_quit(),
-            KeyCode::Char('q') => self.request_quit(),
-            KeyCode::Char('?') => self.help = true,
-            KeyCode::Char('a') => return self.rerun(self.base.clone()),
-            _ => {}
+        if ctrl_c {
+            self.request_quit();
+            return Action::None;
         }
 
+        match self.tab.on_key(key, &mut self.tree) {
+            Request::None => {}
+            Request::Run(select) => return self.rerun(select),
+            Request::Edit(suite) => return self.edit(&suite),
+            Request::Notice(n) => self.notice = Some(n.into()),
+            Request::Unhandled => match key.code {
+                KeyCode::Char('q') => self.request_quit(),
+                KeyCode::Char('?') => self.help = true,
+                KeyCode::Char('a') => return self.rerun(self.base.clone()),
+                _ => {}
+            },
+        }
+
+        Action::None
+    }
+
+    /// `e`: the file of `suite`, if it came from exactly one.
+    fn edit(&mut self, suite: &str) -> Action {
+        if let Some(path) = self.files.get(suite) {
+            return Action::Edit(path.clone());
+        }
+
+        self.notice = Some(format!("suite {suite} has no single file to open"));
         Action::None
     }
 
@@ -97,12 +134,20 @@ impl App {
     /// A run was started `at`.
     pub(crate) fn run_started(&mut self, at: Instant) {
         self.run.start(at);
+        self.tree.start(at);
         self.notice = None;
     }
 
     /// Folds a run event, received `at`, in.
     pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
         self.run.on_event(event, at);
+        self.tree.on_event(event, at);
+        if let Event::RunFinished { outcome, .. } = event {
+            self.tree.end();
+            if let RunOutcome::Crashed { message } = outcome {
+                self.notice = Some(format!("the run crashed: {message}"));
+            }
+        }
     }
 
     /// The run's stream closed: without `RunFinished`, the run crashed.
@@ -113,6 +158,7 @@ impl App {
                 message: "stream ended without RunFinished".into(),
             },
         );
+        self.tree.end();
     }
 
     /// The run task ended with `result`, after its stream.
@@ -154,7 +200,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_runs_everything_again_once_the_run_finished() {
-        let mut app = App::new(Selection::All);
+        let mut app = App::new(Selection::All, HashMap::new());
         let now = Instant::now();
         app.run_started(now);
         assert_eq!(app.on_key(key('a')), Action::None);
@@ -166,7 +212,7 @@ pub(crate) mod tests {
 
     #[test]
     fn q_during_a_run_waits_for_it() {
-        let mut app = App::new(Selection::All);
+        let mut app = App::new(Selection::All, HashMap::new());
         let now = Instant::now();
         app.run_started(now);
         app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -179,7 +225,7 @@ pub(crate) mod tests {
 
     #[test]
     fn q_without_a_run_quits_and_help_takes_the_next_key() {
-        let mut app = App::new(Selection::All);
+        let mut app = App::new(Selection::All, HashMap::new());
         app.on_key(key('?'));
         assert!(app.help);
         app.on_key(key('q'));
@@ -190,7 +236,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stream_without_run_finished_is_a_crash() {
-        let mut app = App::new(Selection::All);
+        let mut app = App::new(Selection::All, HashMap::new());
         let now = Instant::now();
         app.run_started(now);
         app.stream_closed(now);

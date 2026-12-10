@@ -1,9 +1,11 @@
 //! What the UI knows about the current or last run, folded from its events.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use apitest::Outcome;
 use apitest::events::{Event, RunOutcome};
+use apitest::report::TestReport;
 
 /// The current or last run.
 #[derive(Debug, Default)]
@@ -22,6 +24,8 @@ pub(crate) struct RunInfo {
     pub(crate) failed: usize,
     /// Finished tests that were skipped.
     pub(crate) skipped: usize,
+    /// Ids of the tests counted in `finished`.
+    seen: HashSet<String>,
 }
 
 impl RunInfo {
@@ -52,16 +56,29 @@ impl RunInfo {
             Event::RunStarted { suites, .. } => {
                 self.planned = suites.iter().map(|s| s.tests.len()).sum();
             }
-            Event::TestFinished { report, .. } => {
-                self.finished += 1;
-                match report.outcome {
-                    Outcome::Failed { .. } => self.failed += 1,
-                    Outcome::Skipped { .. } => self.skipped += 1,
-                    Outcome::Passed if !report.passed() => self.failed += 1,
-                    Outcome::Passed => {}
+            Event::TestFinished { report, .. } => self.count(report),
+            // Tests skipped with their suite's setup have no `TestFinished`.
+            Event::SuiteFinished { report, .. } => {
+                for t in &report.tests {
+                    if !self.seen.contains(&t.id) {
+                        self.count(t);
+                    }
                 }
             }
             Event::RunFinished { outcome, .. } => self.end(at, outcome.clone()),
+            _ => {}
+        }
+    }
+
+    /// Counts the finished test `report`.
+    fn count(&mut self, report: &TestReport) {
+        self.seen.insert(report.id.clone());
+        self.finished += 1;
+        // Tests the run's policy held back are reported but not planned.
+        self.planned = self.planned.max(self.finished);
+        match report.outcome {
+            Outcome::Skipped { .. } => self.skipped += 1,
+            _ if !report.passed() => self.failed += 1,
             _ => {}
         }
     }

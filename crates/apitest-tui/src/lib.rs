@@ -17,10 +17,16 @@ mod app;
 mod driver;
 mod keys;
 mod model;
+mod run_tab;
+#[cfg(test)]
+mod sample;
 mod terminal;
+mod tree;
 mod ui;
 
+use std::collections::HashMap;
 use std::io::IsTerminal as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -52,6 +58,10 @@ pub struct Options {
     /// The run configuration, its variables already checked. Each run
     /// gets its own event sink in place of [`RunConfig::events`].
     pub cfg: RunConfig,
+    /// The file each suite was loaded from, by suite name, for `e`. A name
+    /// that suites of several files share is best left out: `e` then says
+    /// so instead of opening one of them.
+    pub files: HashMap<String, PathBuf>,
 }
 
 /// Fails unless stdin and stdout are terminals and no coding agent runs
@@ -98,7 +108,7 @@ pub async fn run(opts: Options) -> Result<()> {
 
     let runner = Runner::new(opts.suites, cfg);
     let mut screen = Screen::enter()?;
-    let result = event_loop(&mut screen, &mut App::new(base), &runner).await;
+    let result = event_loop(&mut screen, &mut App::new(base, opts.files), &runner).await;
     screen.leave()?;
     result
 }
@@ -113,9 +123,17 @@ async fn event_loop(screen: &mut Screen, app: &mut App, runner: &Runner) -> Resu
         tokio::select! {
             key = screen.next_key() => {
                 let Some(key) = key else { bail!("the terminal's input ended") };
-                if let Action::Run(select) = app.on_key(key) {
-                    active = Some(runner.start(select));
-                    app.run_started(Instant::now());
+                match app.on_key(key) {
+                    Action::None => {}
+                    Action::Run(select) => {
+                        active = Some(runner.start(select));
+                        app.run_started(Instant::now());
+                    }
+                    Action::Edit(path) => {
+                        if let Err(e) = screen.edit(&path) {
+                            app.notice = Some(format!("{e:#}"));
+                        }
+                    }
                 }
             }
             event = next_event(active.as_mut()) => {

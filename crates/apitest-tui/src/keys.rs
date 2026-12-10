@@ -15,9 +15,44 @@ pub(crate) struct Binding {
 /// The key map of the Run tab, in the design's order.
 pub(crate) const RUN_TAB: &[Binding] = &[
     Binding {
+        keys: "r",
+        bar: Some("rerun"),
+        help: "Rerun the selected test, or the shown tests of the selected suite",
+    },
+    Binding {
+        keys: "f",
+        bar: Some("failed"),
+        help: "Rerun the tests that failed in their latest run",
+    },
+    Binding {
         keys: "a",
         bar: Some("all"),
         help: "Run everything again",
+    },
+    Binding {
+        keys: "/",
+        bar: Some("filter"),
+        help: "Filter the tree by test name, like --only (Enter keeps it, Esc clears it)",
+    },
+    Binding {
+        keys: "e",
+        bar: Some("edit"),
+        help: "Open the selected suite's file in $VISUAL or $EDITOR",
+    },
+    Binding {
+        keys: "↑ ↓",
+        bar: None,
+        help: "Move in the tree, or scroll the detail pane",
+    },
+    Binding {
+        keys: "Tab",
+        bar: None,
+        help: "Move between the tree and the detail pane",
+    },
+    Binding {
+        keys: "← → Enter",
+        bar: None,
+        help: "Collapse, expand or toggle a suite",
     },
     Binding {
         keys: "1",
@@ -36,7 +71,7 @@ pub(crate) const RUN_TAB: &[Binding] = &[
     },
 ];
 
-/// The key bar: `a all · ? help · q quit`.
+/// The key bar: `r rerun · f failed · … · q quit`.
 pub(crate) fn bar(map: &[Binding]) -> String {
     map.iter()
         .filter_map(|b| b.bar.map(|label| format!("{} {label}", b.keys)))

@@ -179,6 +179,7 @@ dependencies = [
  "apitest",
  "ratatui",
  "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

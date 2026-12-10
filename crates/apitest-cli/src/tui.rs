@@ -59,7 +59,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
     };
-    let suites = load_tagged(&args.files, project.as_ref(), &opts)?;
+    let (suites, files) = load_tagged(&args.files, project.as_ref(), &opts)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     let color = use_color(color, &std::io::stdout());
@@ -82,6 +82,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     let ui = apitest_tui::run(apitest_tui::Options {
         suites,
         cfg: cfg.clone(),
+        files,
     })
     .await;
     let torn_down = match session {
