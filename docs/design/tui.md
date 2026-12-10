@@ -91,7 +91,9 @@ A rerun is a **fresh `run_suite`** that selects exactly the chosen test ids. Sui
 - a changed suite file reruns that suite (the selection filter still applies);
 - a changed `apitest.nova`, `.env` file or spec reloads the config, checks variables again and reruns everything selected.
 
-If a run is still going, it is cancelled first and its cleanups run before the new run starts. Watch mode covers suites the CLI loads (`.rhai`, `.js`). Rust suites are compiled into a test binary, see [Rust suites](#rust-suites).
+If a run is still going, it is cancelled first and its cleanups run before the new run starts. Watch mode covers suites the CLI loads (`.rhai`, `.js`, `.feature`). Rust suites are compiled into a test binary, see [Rust suites](#rust-suites).
+
+`--watch` starts the TUI in watch mode, and `w` turns it on and off. Every change reloads through the same path as the start (config, `.env` files, variable check, suites, drift targets), since a changed suite file must be loaded again to run its new code. A failing reload shows its error and starts nothing. The project's `setup:` steps ran once before the UI opened and are not run again. The watcher watches each file's directory, because editors often save by replacing the file, and passes on writes, creations and removals of exactly the watched files. A rerun of some suites records only those suites as the run's suite set, so it is never a full run.
 
 ### Timings
 

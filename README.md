@@ -1167,6 +1167,7 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 | `r` | Rerun the selected test, or the shown tests of the selected suite |
 | `f` | Rerun the tests that failed in their latest run |
 | `a` | Run everything again |
+| `w` | Watch mode on or off (see below) |
 | `/` | Filter the tree by test name, like `--only` (Enter keeps it, Esc clears it) |
 | `t` | Cycle the right pane: detail, waterfall, slowest, percentiles per operation |
 | `b` | Pin the shown run as the baseline (in the runs pane: the selected run); again unpins |
@@ -1194,7 +1195,9 @@ A changed test is marked `▲` or `▼` in the tree. The detail pane shows the w
 
 The **runs pane** below the timeline lists the run files, newest first, with their number, time, outcome, selection, fingerprint and host. `●` marks the pinned run, and unreadable files are listed with their reason. `Enter` opens a run in place of the live one, with its tree, failures and timings, until `Esc`. The test detail ends with the test's **history**: its durations over the kept runs as a sparkline, with its outcomes below.
 
-Not built yet: a stop key and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
+**Watch mode.** `--watch` starts it, and `w` turns it on and off; the key bar shows `w watch: on` or `off`. It watches the suite files, `apitest.nova`, the `.env` files the configuration reads, and the local spec files of pinned contracts and drift targets. Once the files have been quiet for 300 ms, it loads the configuration and the suites again as at the start and checks the variables. A changed suite file then reruns the suites loaded from it, and any other change reruns everything selected. `--only` and `--tags` still apply. If the reload fails, for example on a variable that is no longer set, the status line says why and nothing runs. A run that is still going is cancelled first, and its cleanups and the run fixtures' teardown finish before the rerun starts. The project's `setup:` steps are not run again. A rerun of some suites covers fewer than all of them, so it never becomes a baseline. Rust suites are not watched.
+
+Not built yet: a stop key. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
 
 ### One-off requests: `apitest call`
 
@@ -1297,7 +1300,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. Still to come: stopping a run (needs a cancellation token in the runner), watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. It reruns on file changes in watch mode. Still to come: a key to stop a run, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License
