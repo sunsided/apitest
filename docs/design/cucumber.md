@@ -107,6 +107,17 @@ Given a unique value with prefix "case" as "case_name"
 
 The unique values are those of `unique_email(..)` and `unique(..)`: unique across runs and parallel tests.
 
+**People** (in scenarios tagged `@interactive` or `@manual`; see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)):
+
+```gherkin
+Then I pause: "check the inbox for {{email}}"
+Then a person confirms "invoice ok?"
+Given I ask "enter the code" as "otp"
+Given I ask secretly "password" as "pw"
+```
+
+They are `cx.pause`, `cx.confirm`, `cx.ask` and `cx.ask_secret`: same prompt, verdicts, step records and policy. Continue (or yes) goes on, fail (or no) fails the scenario with the person's note, skip ends it as skipped. An answer is remembered for `{{otp}}` in later steps. A secret answer is also registered as a secret of the run and recorded only as `provided`; one under 4 characters is too short to mask. They cannot take `within …,`, which would ask again on every attempt; the load rejects it. In a run that does not ask, these steps fail with "mark the test interactive", unless the scenario is tagged and thus skipped (or failed) before it starts.
+
 **Checks** (on the latest response):
 
 ```gherkin

@@ -320,6 +320,21 @@ mod tests {
         )
     }
 
+    /// `within …,` would ask a person again on every attempt, so a step that
+    /// asks cannot take it.
+    #[test]
+    fn steps_that_ask_cannot_be_retried() {
+        for step in [
+            r#"I pause: "look""#,
+            r#"a person confirms "ok?""#,
+            r#"I ask secretly "pin" as "pin""#,
+        ] {
+            let src = format!("Feature: f\n  Scenario: s\n    Then within 5 seconds, {step}\n");
+            let e = compile(&src).err().unwrap().to_string();
+            assert!(e.contains("x.feature:3: `within …,` would ask"), "{e}");
+        }
+    }
+
     #[test]
     fn undefined_and_ambiguous_steps_fail_the_load() {
         let src = r#"

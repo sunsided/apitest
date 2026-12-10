@@ -1,6 +1,7 @@
 //! `cx.pause`, `cx.confirm`, `cx.ask` and `cx.ask_secret` driven by a
 //! scripted prompter: each verdict, paused time and the deadline it extends,
-//! timeouts, redaction, secret answers and the script frontends.
+//! timeouts, redaction, secret answers, the script frontends and the Gherkin
+//! steps.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -634,4 +635,164 @@ async fn scripts_ask() {
         kinds,
         [PromptKind::Ask, PromptKind::AskSecret, PromptKind::Pause]
     );
+}
+
+/// The Gherkin steps `I pause: "…"`, `a person confirms "…"`, `I ask "…" as
+/// "…"` and `I ask secretly "…" as "…"`.
+#[cfg(feature = "cucumber")]
+mod gherkin {
+    use super::*;
+    use apitest::cucumber::{FeatureOptions, Steps, load_str};
+
+    /// Compiles one `@interactive` scenario of `steps` with the built-in steps
+    /// and `the value "a" is "b"`, which checks an interpolated value.
+    fn scenario(steps: &str) -> Suite {
+        let src = format!("Feature: people\n  @interactive\n  Scenario: check\n{steps}");
+        let library = Steps::builtin()
+            .step(r#"the value "([^"]*)" is "([^"]*)""#, |w, a| async move {
+                let got = w.interpolate(a.get(1)?)?;
+                anyhow::ensure!(got == a.get(2)?, "got {got}");
+                Ok(())
+            })
+            .unwrap();
+        load_str(
+            &src,
+            Path::new("people.feature"),
+            &FeatureOptions::default(),
+            Arc::new(library),
+        )
+        .unwrap()
+    }
+
+    /// Continue passes a pause step, recorded under the Gherkin step it ran
+    /// in; skip and fail end the scenario that way.
+    #[tokio::test]
+    async fn pause_continues_skips_or_fails() {
+        let (cfg, seen) = cfg_with(vec![Verdict::Continue]);
+        let suite = scenario("    Then I pause: \"check the inbox\"\n");
+        let report = run_suite(&suite, &cfg).await;
+        let t = only(&report);
+        assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+        let pause = t
+            .steps
+            .iter()
+            .find(|s| s.name == "pause: check the inbox")
+            .unwrap();
+        assert_eq!(pause.verdict.as_deref(), Some("continue"));
+        let step = seen.lock().unwrap()[0].step.clone();
+        assert_eq!(step.as_deref(), Some("Then I pause: \"check the inbox\""));
+
+        for (verdict, expected) in [
+            (Verdict::Skip, "skipped at a pause"),
+            (
+                Verdict::Fail(Some("no mail".into())),
+                "failed at a pause: no mail",
+            ),
+        ] {
+            let (cfg, _) = cfg_with(vec![verdict.clone()]);
+            let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
+            assert!(outcome.contains(expected), "{verdict:?}: {outcome}");
+        }
+    }
+
+    /// Yes passes a confirm step, no fails it with the person's note.
+    #[tokio::test]
+    async fn confirm_passes_or_fails() {
+        let suite = scenario("    Then a person confirms \"invoice ok?\"\n");
+        let (cfg, seen) = cfg_with(vec![Verdict::Continue]);
+        assert_eq!(
+            only(&run_suite(&suite, &cfg).await).outcome,
+            Outcome::Passed
+        );
+        assert_eq!(seen.lock().unwrap()[0].kind, PromptKind::Confirm);
+
+        let (cfg, _) = cfg_with(vec![Verdict::Fail(Some("wrong total".into()))]);
+        let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
+        assert!(outcome.contains("wrong total"), "{outcome}");
+    }
+
+    /// An ask's answer is remembered for `{{name}}` in later steps.
+    #[tokio::test]
+    async fn an_answer_reaches_later_steps() {
+        let (cfg, seen) = cfg_with(vec![Verdict::Answer("c-42".into())]);
+        let suite = scenario(
+            "    Given I ask \"code\" as \"otp\"\n    Then the value \"{{otp}}\" is \"c-42\"\n",
+        );
+        let report = run_suite(&suite, &cfg).await;
+        let t = only(&report);
+        assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+        assert_eq!(seen.lock().unwrap()[0].kind, PromptKind::Ask);
+        let ask = t.steps.iter().find(|s| s.name == "ask: code").unwrap();
+        assert_eq!(ask.verdict.as_deref(), Some("answer: c-42"));
+    }
+
+    /// A secret answer reaches later steps but no report, `JUnit` file or
+    /// event; it is recorded as `provided` and masked from then on, also in
+    /// a later question it is interpolated into. The feature never holds the
+    /// secret itself, so only its registration can mask it.
+    #[tokio::test]
+    async fn a_secret_answer_appears_nowhere() {
+        let secret = "Zebra-Quokka-77";
+        let (sink, mut rx) = EventSink::new();
+        let (cfg, seen) = cfg_with(vec![Verdict::Answer(secret.into()), Verdict::Continue]);
+        let cfg = cfg.events(sink);
+        let suite = scenario(
+            "    Given I ask secretly \"password\" as \"pw\"\n    Then I pause: \"type {{pw}} at the reader\"\n",
+        );
+        let report = observe_run(std::slice::from_ref(&suite), &cfg, {
+            let (suite, cfg) = (suite.clone(), cfg.clone());
+            async move {
+                let report = Box::pin(run_suite(&suite, &cfg)).await;
+                let passed = report.passed();
+                (report, passed)
+            }
+        })
+        .await;
+
+        let t = only(&report);
+        assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+        let (kind, message) = {
+            let seen = seen.lock().unwrap();
+            (seen[0].kind, seen[1].message.clone())
+        };
+        assert_eq!(kind, PromptKind::AskSecret);
+        // The answer reached the later step, masked in its question.
+        assert_eq!(message, "type *** at the reader");
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.name == "pause: type *** at the reader")
+        );
+        assert_eq!(cfg.redactor.redact(secret), "***");
+        let ask = t.steps.iter().find(|s| s.name == "ask_secret: password");
+        assert_eq!(ask.unwrap().verdict.as_deref(), Some("provided"));
+        let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
+        let written = [
+            serde_json::to_string(&report).unwrap(),
+            apitest::report::junit_xml(std::slice::from_ref(&report)),
+            serde_json::to_string(&events).unwrap(),
+        ];
+        for text in written {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    /// Without `@interactive`, a pause step fails in a run that does not ask,
+    /// as `cx.pause` does, without asking.
+    #[tokio::test]
+    async fn an_undeclared_pause_step_fails_in_a_run_that_does_not_ask() {
+        let (mut cfg, seen) = cfg_with(vec![]);
+        cfg.interactive = InteractivePolicy::Skip;
+        let src = "Feature: people\n  Scenario: check\n    Then I pause: \"look\"\n";
+        let suite = load_str(
+            src,
+            Path::new("people.feature"),
+            &FeatureOptions::default(),
+            Arc::new(Steps::builtin()),
+        )
+        .unwrap();
+        let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
+        assert!(outcome.contains("mark the test interactive"), "{outcome}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
 }
