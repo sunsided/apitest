@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.8
+@schema apitest-config@0.2.9
 @root Config
 
 record Config:
@@ -76,13 +76,17 @@ record SigningKey:
   # "${SIGNING_SECRET}". An hmac-sha256 key is masked in logs and reports.
   key: string @len(1..)
 
-# One step of `setup:` or `teardown:`: exactly one of the two fields.
+# One step of `setup:` or `teardown:`: exactly one of the three fields.
 record RunStep:
   # A shell command, run in the directory of this file. The variables of the
   # run are in its environment.
   run?: string @len(1..)
   # A suite file (.rhai, .js, .feature), relative to this file. It must pass.
   suite?: string @len(1..)
+  # A text shown to a person, who continues, skips, fails or aborts the run.
+  # Under `interactive: skip` a setup with a pause runs no tests, under
+  # `fail` it fails; a teardown pause is then passed over.
+  pause?: string @len(1..)
 
 enum Stale = teardown | ignore | fail
 

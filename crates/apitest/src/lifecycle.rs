@@ -275,7 +275,7 @@ mod tests {
 
         let step = RunStep {
             run: Some("./drop.sh ${DB}".into()),
-            suite: None,
+            ..RunStep::default()
         };
         let state = State::started("run-1", vec![step]);
         run_dir.write(&state).unwrap();

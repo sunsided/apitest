@@ -18,6 +18,11 @@
 //!   - suites/billing.js
 //! user_agent: my-api-tests/1.0
 //! interactive: skip           # ask, skip or fail; the flags and APITEST_INTERACTIVE win
+//! setup:                      # once per run, before the first suite
+//!   - run: ./seed.sh
+//!   - pause: plug in the card reader
+//! teardown:                   # once after the last suite, last step first
+//!   - run: ./drop.sh
 //! tui:
 //!   regression: { percent: 20, ms: 20 }   # when `apitest tui` flags a duration change
 //! tracing:
@@ -117,8 +122,8 @@ pub struct Drift {
     pub targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// One step of `setup:` or `teardown:`: a shell command or a suite file.
-/// Exactly one of the two fields is set once parsed.
+/// One step of `setup:` or `teardown:`: a shell command, a suite file or a
+/// pause for a person. Exactly one of the three fields is set once parsed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunStep {
@@ -128,14 +133,19 @@ pub struct RunStep {
     /// A suite file, relative to [`ProjectConfig::root`]; it must pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suite: Option<PathBuf>,
+    /// A text shown to a person, who then continues, skips, fails or aborts
+    /// (see the run's interactive policy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause: Option<String>,
 }
 
 impl std::fmt::Display for RunStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (&self.run, &self.suite) {
-            (Some(command), _) => write!(f, "run: {command}"),
-            (None, Some(file)) => write!(f, "suite: {}", file.display()),
-            (None, None) => f.write_str("empty step"),
+        match (&self.run, &self.suite, &self.pause) {
+            (Some(command), _, _) => write!(f, "run: {command}"),
+            (None, Some(file), _) => write!(f, "suite: {}", file.display()),
+            (None, None, Some(text)) => write!(f, "pause: {text}"),
+            (None, None, None) => f.write_str("empty step"),
         }
     }
 }
@@ -279,11 +289,14 @@ impl ProjectConfig {
         }
 
         for (list, steps) in [("setup", &cfg.setup), ("teardown", &cfg.teardown)] {
-            if let Some(i) = steps
-                .iter()
-                .position(|s| s.run.is_some() == s.suite.is_some())
-            {
-                bail!("{what}: {list}[{i}] needs exactly one of `run` and `suite`");
+            if let Some(i) = steps.iter().position(|s| {
+                [s.run.is_some(), s.suite.is_some(), s.pause.is_some()]
+                    .iter()
+                    .filter(|set| **set)
+                    .count()
+                    != 1
+            }) {
+                bail!("{what}: {list}[{i}] needs exactly one of `run`, `suite` and `pause`");
             }
         }
 
@@ -661,12 +674,13 @@ auth:
     #[test]
     fn run_steps_are_one_command_or_one_suite() {
         let cfg = ProjectConfig::parse(
-            "setup:\n  - run: ./seed.sh\n  - suite: suites/bootstrap.rhai\nteardown:\n  - run: ./drop.sh\nstale: fail\n",
+            "setup:\n  - run: ./seed.sh\n  - suite: suites/bootstrap.rhai\n  - pause: plug in the reader\nteardown:\n  - run: ./drop.sh\nstale: fail\n",
             "apitest.nova",
         )
         .unwrap();
         assert_eq!(cfg.setup[0].to_string(), "run: ./seed.sh");
         assert_eq!(cfg.setup[1].to_string(), "suite: suites/bootstrap.rhai");
+        assert_eq!(cfg.setup[2].to_string(), "pause: plug in the reader");
         assert_eq!((cfg.teardown.len(), cfg.stale), (1, Stale::Fail));
         assert_eq!(ProjectConfig::default().stale, Stale::Teardown);
         assert_eq!(ProjectConfig::default().interactive, None);
@@ -676,7 +690,11 @@ auth:
             Some(crate::interactive::InteractivePolicy::Fail)
         );
 
-        for bad in ["setup:\n  - run: a\n    suite: b\n", "teardown:\n  - {}\n"] {
+        for bad in [
+            "setup:\n  - run: a\n    suite: b\n",
+            "setup:\n  - run: a\n    pause: b\n",
+            "teardown:\n  - {}\n",
+        ] {
             let err = ProjectConfig::parse(bad, "apitest.nova").unwrap_err();
             assert!(format!("{err:#}").contains("exactly one of"), "{err:#}");
         }
@@ -739,6 +757,7 @@ auth:
     fn older_schema_versions_still_load() {
         for version in [
             "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7",
+            "0.2.8",
         ] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
