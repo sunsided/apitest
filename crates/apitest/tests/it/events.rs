@@ -80,7 +80,8 @@ fn timings_match(events: &[Event], report: &SuiteReport) {
 }
 
 /// Checks that every step starts before its requests and ends after them,
-/// and returns how many requests were sent in a step.
+/// in the stream and on the clock, and returns how many requests were sent
+/// in a step.
 fn requests_in_steps(events: &[Event]) -> usize {
     let mut requests = 0;
     for (i, e) in events.iter().enumerate() {
@@ -100,10 +101,41 @@ fn requests_in_steps(events: &[Event]) -> usize {
                 started < i && i < finished,
                 "request {i} outside step {s:?}"
             );
+            let Event::StepFinished { at_ms, ms, .. } = &events[finished] else {
+                unreachable!("found as StepFinished")
+            };
+            assert!(within(r.at_ms, r.ms, *at_ms, *ms), "request {i} times");
         }
     }
 
     requests
+}
+
+/// Whether the span of `at` and `ms` lies within that of `outer_at` and
+/// `outer_ms`, give or take float rounding; both must have a start.
+fn within(at: Option<f64>, ms: f64, outer_at: Option<f64>, outer_ms: f64) -> bool {
+    let (at, outer_at) = (at.unwrap(), outer_at.unwrap());
+    outer_at <= at + 1e-6 && at + ms <= outer_at + outer_ms + 1e-6
+}
+
+/// Checks on the clock that step `inner` ran within step `outer`, and the
+/// test's cleanup after `outer`.
+fn nested_in_time(events: &[Event], inner: StepId, outer: StepId) {
+    let span = |id| {
+        events.iter().find_map(|e| match e {
+            Event::StepFinished {
+                step, at_ms, ms, ..
+            } if *step == id => Some((*at_ms, *ms)),
+            _ => None,
+        })
+    };
+    let ((inner_at, inner_ms), (outer_at, outer_ms)) = (span(inner).unwrap(), span(outer).unwrap());
+    assert!(within(inner_at, inner_ms, outer_at, outer_ms));
+    let cleanup_at = events.iter().find_map(|e| match e {
+        Event::CleanupFinished { at_ms, .. } => *at_ms,
+        _ => None,
+    });
+    assert!(cleanup_at.unwrap() >= outer_at.unwrap() + outer_ms);
 }
 
 /// A suite with nested steps, a request in the inner one, a log line, a
@@ -203,6 +235,7 @@ async fn steps_nest_and_secrets_stay_out() {
     let (inner, outer) = (&steps[0], &steps[1]);
     assert_eq!(inner.parent, outer.id);
     assert!(outer.parent.is_none());
+    nested_in_time(&events, inner.id.unwrap(), outer.id.unwrap());
     let request = events.iter().find_map(|e| match e {
         Event::Request(r) => Some(r),
         _ => None,
@@ -353,4 +386,15 @@ async fn a_runner_panic_ends_the_stream_as_crashed_and_is_raised_again() {
         events.last(),
         Some(Event::RunFinished { outcome: RunOutcome::Crashed { message }, .. }) if message == "boom"
     ));
+}
+
+/// A stream written before events had start offsets still reads, without
+/// them.
+#[test]
+fn events_without_a_start_offset_still_read() {
+    let step: Event = serde_json::from_str(
+        r#"{"event":"step_finished","test":"t","step":1,"ms":2.0,"error":null}"#,
+    )
+    .unwrap();
+    assert!(matches!(step, Event::StepFinished { at_ms: None, .. }));
 }

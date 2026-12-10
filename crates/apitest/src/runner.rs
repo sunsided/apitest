@@ -349,6 +349,12 @@ impl RunConfig {
             sink.emit(event(), &self.redactor);
         }
     }
+
+    /// Milliseconds from the run's start to `at`, the `at_ms` of an event
+    /// with a duration; `None` without a sink.
+    pub(crate) fn since_run(&self, at: Instant) -> Option<f64> {
+        self.events.as_ref().map(|s| s.offset_ms(at))
+    }
 }
 
 /// Builds the state shared by every context of one run: HTTP client, effective

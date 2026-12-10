@@ -21,6 +21,7 @@ mod run_tab;
 #[cfg(test)]
 mod sample;
 mod terminal;
+mod timings;
 mod tree;
 mod ui;
 
@@ -386,6 +387,32 @@ mod tests {
         assert!(app.done());
         assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
         assert!(console.showed("quitting once the run finished"));
+    }
+
+    /// `t` cycles the right pane through the timing views of a real run:
+    /// the selected test's steps and cleanup on the waterfall, then the
+    /// run's slowest steps, then percentiles.
+    #[tokio::test]
+    async fn t_shows_the_timing_views_of_a_run() {
+        let mut console = Scripted::new(&[
+            ("run #1 · failed", key('j')),
+            ("", key('t')),
+            ("Waterfall · s::ok", key('t')),
+            ("Slowest", key('t')),
+            ("Percentiles", key('q')),
+        ]);
+        let (_, result) = drive(&mut console, options(suites())).await;
+        result.unwrap();
+
+        for shown in [
+            "outer  ",
+            "  inner  ",
+            "cleanup drop",
+            "step     outer  s::ok",
+            "no requests yet",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
     }
 
     /// Without more keys the loop stops with an error instead of spinning.

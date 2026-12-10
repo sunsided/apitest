@@ -12,6 +12,7 @@ use apitest::runner::Selection;
 use crate::driver::RunResult;
 use crate::model::RunInfo;
 use crate::run_tab::{Request, RunTab};
+use crate::timings::Timings;
 use crate::tree::Tree;
 
 /// What the event loop does after a key.
@@ -34,6 +35,8 @@ pub(crate) struct App {
     pub(crate) run: RunInfo,
     /// Every suite and test seen, as of its latest run.
     pub(crate) tree: Tree,
+    /// The current or last run's step and request timings.
+    pub(crate) timings: Timings,
     /// The Run tab's selection, focus and filter.
     pub(crate) tab: RunTab,
     /// The file each suite was loaded from, by name; names that several
@@ -57,6 +60,7 @@ impl App {
             base,
             run: RunInfo::default(),
             tree: Tree::default(),
+            timings: Timings::default(),
             tab: RunTab::default(),
             files,
             help: false,
@@ -135,6 +139,7 @@ impl App {
     pub(crate) fn run_started(&mut self, at: Instant) {
         self.run.start(at);
         self.tree.start(at);
+        self.timings = Timings::default();
         self.notice = None;
     }
 
@@ -142,6 +147,7 @@ impl App {
     pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
         self.run.on_event(event, at);
         self.tree.on_event(event, at);
+        self.timings.on_event(event);
         if let Event::RunFinished { outcome, .. } = event {
             self.tree.end();
             if let RunOutcome::Crashed { message } = outcome {

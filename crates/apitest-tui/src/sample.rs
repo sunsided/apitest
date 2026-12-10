@@ -37,20 +37,37 @@ pub(crate) fn events() -> Vec<(u64, Event)> {
         (0, run_started()),
         (0, Event::TestStarted { id: id(TESTS[0]) }),
         (10, step(1, None, "list")),
-        (12, request(TESTS[0], 1, "GET", "/invoices", 200, 180.0)),
-        (200, step_done(1, 190.0, None)),
+        (
+            192,
+            request(TESTS[0], 1, "GET", "/invoices", 200, 12.0, 180.0),
+        ),
+        (200, step_done(1, 10.0, 190.0, None)),
         (212, finished(TESTS[0], 212.0, Outcome::Passed)),
         (300, Event::TestStarted { id: id(TESTS[1]) }),
         (310, step(2, None, "create draft")),
-        (550, step_done(2, 240.0, None)),
+        (550, step_done(2, 310.0, 240.0, None)),
         (560, step(3, None, "finalize")),
         (570, step(4, Some(3), "post")),
         (
             2000,
-            request(TESTS[1], 4, "POST", "/invoices/{id}/finalize", 500, 1430.0),
+            request(
+                TESTS[1],
+                4,
+                "POST",
+                "/invoices/{id}/finalize",
+                500,
+                575.0,
+                1430.0,
+            ),
         ),
-        (2010, step_done(4, 1440.0, Some("expected 201, got 500"))),
-        (2050, step_done(3, 1490.0, Some("expected 201, got 500"))),
+        (
+            2010,
+            step_done(4, 570.0, 1440.0, Some("expected 201, got 500")),
+        ),
+        (
+            2050,
+            step_done(3, 560.0, 1490.0, Some("expected 201, got 500")),
+        ),
         (2220, failed(TESTS[1])),
         (2250, Event::TestStarted { id: id(TESTS[2]) }),
         (
@@ -96,18 +113,27 @@ fn step(step: u64, parent: Option<u64>, name: &str) -> Event {
     }
 }
 
-/// `StepFinished` of `step`.
-fn step_done(step: u64, ms: f64, error: Option<&str>) -> Event {
+/// `StepFinished` of `step`, begun `at` ms into the run.
+fn step_done(step: u64, at: f64, ms: f64, error: Option<&str>) -> Event {
     Event::StepFinished {
         test: id(if step == 1 { TESTS[0] } else { TESTS[1] }),
         step: StepId(step),
         ms,
+        at_ms: Some(at),
         error: error.map(Into::into),
     }
 }
 
-/// A request of `test` in `step`.
-fn request(test: &str, step: u64, method: &str, path: &str, status: u16, ms: f64) -> Event {
+/// A request of `test` in `step`, sent `at` ms into the run.
+fn request(
+    test: &str,
+    step: u64,
+    method: &str,
+    path: &str,
+    status: u16,
+    at: f64,
+    ms: f64,
+) -> Event {
     Event::Request(RequestEvent {
         test: Some(id(test)),
         step: Some(StepId(step)),
@@ -116,6 +142,7 @@ fn request(test: &str, step: u64, method: &str, path: &str, status: u16, ms: f64
         operation: None,
         status: Some(status),
         ms,
+        at_ms: Some(at),
         trace_id: None,
         validation: Validation::NotValidated,
         capture: None,

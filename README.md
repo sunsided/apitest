@@ -1131,7 +1131,7 @@ The CLI uses it for suite output and for its own errors. `--color auto|always|ne
 
 ### Live progress: `--events ndjson`
 
-`apitest run --events ndjson` streams what the run does as newline-delimited JSON on stderr, one event per line: `run_started`, `suite_started`, `drift_checked`, `scope_started`/`scope_finished` (fixtures, hooks, test setup and teardown), `test_waiting`, `test_started`, `step_started`/`step_finished`, `request`, `log`, `cleanup_finished`, `test_finished`, `suite_finished`, `dropped`, `truncated` and `run_finished`. `--events ndjson=PATH` writes them to a file instead. Stdout keeps the usual report, and JUnit and JSON reports don't change, except that steps in the JSON report gain `id` and `parent` while events are on.
+`apitest run --events ndjson` streams what the run does as newline-delimited JSON on stderr, one event per line: `run_started`, `suite_started`, `drift_checked`, `scope_started`/`scope_finished` (fixtures, hooks, test setup and teardown), `test_waiting`, `test_started`, `step_started`/`step_finished`, `request`, `log`, `cleanup_finished`, `test_finished`, `suite_finished`, `dropped`, `truncated` and `run_finished`. `--events ndjson=PATH` writes them to a file instead. Stdout keeps the usual report, and JUnit and JSON reports don't change, except that steps in the JSON report gain `id` and `parent` while events are on. Events with a duration (`step_finished`, `scope_finished`, `cleanup_finished`, `request`) also say when the thing began, as `at_ms` since `run_started`.
 
 ```bash
 cd demo && cargo run -p apitest-cli -- run --events ndjson=../target/apitest/events.ndjson
@@ -1158,18 +1158,21 @@ It takes the files, config, variable, drift and `--only`/`--tags` flags of `apit
 
 The Run tab shows the suites as a live tree (queued, waiting, running with its elapsed time, passed, failed, skipped), with `[contract]` and `[teardown]` lines under each suite, and below it a timeline of the selected suite: each test as a bar on a shared time axis, `▒` while it waits for locks. The right pane shows the selected test's step trail with timings, its failure as the console renders it, its requests (method, path template, status, duration, operation, validation, trace id) and its log lines, or the selected suite's setup failure.
 
+`t` cycles the right pane through three timing views and back. The **waterfall** puts the selected test's steps, the requests inside them, its fixture setups, hooks and cleanups on one time axis. **Slowest** lists the run's 20 slowest steps and requests. **Percentiles** shows count, p50, p90, p99 and max per `contract:operationId`, or per `METHOD path-template` for requests without a contract, never per sent URL. All of them use the durations and start offsets the runner measured, the same numbers as the JSON and JUnit reports.
+
 | Key | Action |
 |---|---|
 | `r` | Rerun the selected test, or the shown tests of the selected suite |
 | `f` | Rerun the tests that failed in their latest run |
 | `a` | Run everything again |
 | `/` | Filter the tree by test name, like `--only` (Enter keeps it, Esc clears it) |
+| `t` | Cycle the right pane: detail, waterfall, slowest, percentiles per operation |
 | `e` | Open the selected suite's file in `$VISUAL` or `$EDITOR` |
 | `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or scroll the detail pane, switch panes, fold suites |
 | `?` | Help |
 | `q` | Quit; during a run it waits for the run to finish |
 
-A rerun is a fresh run of exactly the chosen tests (by harness id, so `create` doesn't also rerun `create_invoice_twice`), with suite fixtures, hooks and the drift check run again, as `apitest run` would. Not built yet: a stop key, history and baselines, timing views and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
+A rerun is a fresh run of exactly the chosen tests (by harness id, so `create` doesn't also rerun `create_invoice_twice`), with suite fixtures, hooks and the drift check run again, as `apitest run` would. Not built yet: a stop key, history and baselines (so no baseline deltas in the timing views) and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
 
 ### One-off requests: `apitest call`
 
@@ -1272,7 +1275,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** `apitest tui` is a prototype with the Run tab (see above). Still to come: stopping a run (needs a cancellation token in the runner), timing views, history with baselines, watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). Still to come: stopping a run (needs a cancellation token in the runner), history with baselines, watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License

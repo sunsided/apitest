@@ -839,6 +839,7 @@ impl Ctx {
             operation: operation(),
             status,
             ms: elapsed_ms,
+            at_ms: self.shared.config.since_run(started),
             trace_id: trace.map(|t| t.trace_id.clone()),
             validation,
             capture: None,
@@ -869,11 +870,7 @@ impl Ctx {
             self.record_usage(c, OpUsage::of_status(id, status));
             validate.then(|| c.validate_response(id, status, &response.body))
         });
-        let validation = match &check {
-            None => Validation::NotValidated,
-            Some(Ok(())) => Validation::Ok,
-            Some(Err(e)) => Validation::Violation(format!("{e:#}")),
-        };
+        let validation = validation(check.as_ref());
         self.request_event(|| event(Some(status), validation, response.trace.as_ref()));
         check.transpose()?;
 
@@ -1071,6 +1068,16 @@ impl Ctx {
             };
             m.record_http(elapsed, failed);
         }
+    }
+}
+
+/// The `Validation` of a request event for the contract check `check`:
+/// `None` when the call was not validated.
+fn validation(check: Option<&Result<()>>) -> Validation {
+    match check {
+        None => Validation::NotValidated,
+        Some(Ok(())) => Validation::Ok,
+        Some(Err(e)) => Validation::Violation(format!("{e:#}")),
     }
 }
 

@@ -138,6 +138,10 @@ pub struct RequestEvent {
     pub status: Option<u16>,
     /// Time until the whole body arrived, as in [`crate::Response::elapsed_ms`].
     pub ms: f64,
+    /// When it was sent, in ms since `RunStarted`; `None` from a stream
+    /// written before the field existed.
+    #[serde(default)]
+    pub at_ms: Option<f64>,
     /// Trace id the request was sent with.
     pub trace_id: Option<String>,
     /// Contract validation result.
@@ -228,6 +232,10 @@ pub enum Event {
         kind: ScopeEvent,
         /// How long it took.
         ms: f64,
+        /// When it began, in ms since `RunStarted`; `None` from a stream
+        /// written before the field existed.
+        #[serde(default)]
+        at_ms: Option<f64>,
         /// Its error, if it failed.
         error: Option<String>,
     },
@@ -262,6 +270,10 @@ pub enum Event {
         step: StepId,
         /// How long it took, as in [`crate::report::StepReport::duration_ms`].
         ms: f64,
+        /// When it began, in ms since `RunStarted`; `None` from a stream
+        /// written before the field existed.
+        #[serde(default)]
+        at_ms: Option<f64>,
         /// Its error, if it failed.
         error: Option<String>,
     },
@@ -282,6 +294,10 @@ pub enum Event {
         label: String,
         /// How long it took.
         ms: f64,
+        /// When it began, in ms since `RunStarted`; `None` from a stream
+        /// written before the field existed.
+        #[serde(default)]
+        at_ms: Option<f64>,
         /// Its error, if it failed.
         error: Option<String>,
     },

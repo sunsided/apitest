@@ -15,6 +15,7 @@ publish = false
 [dependencies]
 apitest = { workspace = true, features = ["diagnostics"] }
 anyhow.workspace = true
+hdrhistogram = { version = "7.6", default-features = false }
 tokio.workspace = true
 ratatui = "0.30"
 unicode-width = "0.2"
