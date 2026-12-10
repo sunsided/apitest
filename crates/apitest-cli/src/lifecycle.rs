@@ -274,6 +274,10 @@ impl Session<'_> {
 /// The error of a setup with a `pause:` step in `steps` when the run does
 /// not ask: [`SetupSkipped`] under `skip`, a plain error under `fail`.
 /// `None` when the run asks or no step pauses.
+///
+/// Call it only for a setup this run owns (after the `owns` check of
+/// [`Session::setup`]): a reused setup runs no step, so it must neither ask
+/// nor count as skipped.
 fn unasked(steps: &[RunStep], cfg: &RunConfig) -> Option<anyhow::Error> {
     let policy = cfg.interactive;
     if policy == InteractivePolicy::Ask {
