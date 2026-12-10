@@ -161,6 +161,8 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 | Wait, in milliseconds | `cx.sleep(ms)` or `sleep(ms)` | `cx.sleep(ms)` or `sleep(ms)` | `apitest.sleep(seconds)` |
 | Current TOTP code (RFC 6238) for a base32 secret | `cx.totp(secret)` or `cx.totp(secret, #{ digits: 8, period: 60, algorithm: "SHA256", time: 59 })` | `cx.totp(secret, { digits: 8 })` | `cx.totp(secret, digits=8, period=None, algorithm=None, time=None)` |
 | TOTP code from an `otpauth://totp/..` URI | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
+| Wait for a person to continue (interactive tests; see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)) | `cx.pause(msg)` or `cx.pause(msg, #{ timeout_ms: 60000 })` | `cx.pause(msg)` or `cx.pause(msg, { timeoutMs: 60000 })` | `cx.pause(msg, timeout_ms=None)` |
+| Ask a person yes/no; no fails the test with their note | `cx.confirm(question)`, options as for `pause` | `cx.confirm(question, opts)` | `cx.confirm(question, timeout_ms=None)` |
 | Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
 
 `cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.

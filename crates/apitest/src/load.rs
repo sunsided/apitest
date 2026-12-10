@@ -968,9 +968,10 @@ async fn vu_loop(
     let test: &TestCase = &shared.suite.tests[shared.test_idx];
     while may_start_iteration(&stop, deadline, shared.budget.as_deref()) {
         let started = Instant::now();
-        let (result, cleanup, _steps) = run_test(&shared.suite, &vu, test).await;
+        let (result, cleanup, _steps, _paused) = run_test(&shared.suite, &vu, test).await;
         let err = match (result, cleanup.is_empty()) {
-            (Err(e), _) => Some(format!("{e:#}")),
+            (Err(crate::report::Outcome::Failed { message, .. }), _) => Some(message),
+            (Err(crate::report::Outcome::Skipped { reason }), _) => Some(reason),
             (Ok(()), false) => Some(cleanup.join("; ")),
             _ => None,
         };

@@ -264,6 +264,19 @@ def test_interactive_tests_follow_the_policy():
         s.test(lambda cx: None, name="both", parallel=True, interactive=True)
 
 
+def test_pause_outside_an_asking_run_fails():
+    s = apitest.Suite("undeclared")
+
+    @s.test
+    def looks(cx):
+        cx.pause("check the inbox")
+
+    report = s.run("http://127.0.0.1:9", quiet=True, interactive="skip")
+    outcome = report["tests"][0]["outcome"]
+    assert outcome["status"] == "failed", report
+    assert "mark the test interactive" in outcome["message"]
+
+
 def test_signing_keys_come_from_a_jwks():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Signed)
     threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -752,6 +752,7 @@ mod tests {
             id: "s::t".into(),
             outcome: Outcome::failed(&e),
             duration_ms: 1.0,
+            paused_ms: 0.0,
             teardown_errors: vec!["defer 'x': gone".into()],
             steps: vec![StepReport {
                 name: "sign in".into(),
@@ -759,6 +760,7 @@ mod tests {
                 error: Some("login as 'mallory' failed: status 401".into()),
                 id: None,
                 parent: None,
+                verdict: None,
             }],
         };
 
