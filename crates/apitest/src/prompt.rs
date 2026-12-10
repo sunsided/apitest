@@ -108,12 +108,14 @@ where
 {
     write!(out, "{}", render(prompt))?;
     loop {
+        out.flush()?;
         let Some(line) = next_line().await else {
             bail!("no answer: end of input");
         };
         match key(&line) {
             Key::Answer(Verdict::Fail(_)) => {
                 write!(out, "   note (optional): ")?;
+                out.flush()?;
                 let note = next_line().await.unwrap_or_default();
                 let note = note.trim();
                 return Ok(Verdict::Fail((!note.is_empty()).then(|| note.to_string())));
