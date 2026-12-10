@@ -74,8 +74,10 @@ pub struct StepReport {
     /// active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<crate::events::StepId>,
-    /// How a person answered, for a `pause:` or `confirm:` step: `continue`,
-    /// `fail: <note>`, `skip`, `abort` or `timeout`.
+    /// How a person answered, for a `pause:`, `confirm:`, `ask:` or
+    /// `ask_secret:` step: `continue`, `answer: <text>` (an ask, redacted),
+    /// `provided` (an `ask_secret`, whose answer is never recorded),
+    /// `fail: <note>`, `skip`, `abort`, `timeout` or `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
 }

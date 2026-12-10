@@ -124,7 +124,8 @@ pub struct RunConfig {
     /// Receives run events as they happen (see [`crate::events`]). `None`
     /// (the default) costs nothing.
     pub events: Option<crate::events::EventSink>,
-    /// Asks a person at `cx.pause` and `cx.confirm` (default: the plain
+    /// Asks a person at `cx.pause`, `cx.confirm`, `cx.ask` and
+    /// `cx.ask_secret` (default: the plain
     /// terminal, [`crate::prompt::TerminalPrompter`]). A UI plugs in its own.
     pub prompter: Arc<dyn crate::prompt::Prompter>,
     /// Cancels the run when [`Cancel::cancel`] is called on it or a clone.

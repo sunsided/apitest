@@ -275,10 +275,12 @@ impl SyncCtx {
         self.rt.block_on(f)
     }
 
-    /// `cx.pause` / `cx.confirm` of the scripts ([`Ctx::prompt`]), with
-    /// options `{ timeout_ms }` (`timeoutMs` is an alias). The prompt runs on
-    /// the runtime; this thread only waits for it and gives up as soon as the
-    /// callback is stopped, so it never reads stdin itself.
+    /// `cx.pause` / `cx.confirm` / `cx.ask` / `cx.ask_secret` of the scripts
+    /// ([`Ctx::prompt`]), with options `{ timeout_ms }` (`timeoutMs` is an
+    /// alias). Returns the typed answer of an ask, an empty string
+    /// otherwise. The prompt runs on the runtime; this thread only waits for
+    /// it and gives up as soon as the callback is stopped, so it never reads
+    /// stdin itself.
     ///
     /// # Errors
     ///
@@ -289,7 +291,7 @@ impl SyncCtx {
         kind: crate::prompt::PromptKind,
         message: &str,
         opts: &Value,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let mut timeout = None;
         for (key, value) in opts.as_object().into_iter().flatten() {
             match key.as_str() {

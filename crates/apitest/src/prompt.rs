@@ -1,4 +1,5 @@
-//! Pauses for a person: `cx.pause(..)` and `cx.confirm(..)`.
+//! Pauses for a person: `cx.pause(..)`, `cx.confirm(..)`, `cx.ask(..)` and
+//! `cx.ask_secret(..)`.
 //!
 //! A pause asks the run's [`Prompter`] ([`RunConfig::prompter`]), one prompt
 //! at a time across the process. The plain [`TerminalPrompter`] writes to
@@ -6,6 +7,9 @@
 //! is given up on never leaves a read behind. Time spent paused extends the
 //! deadline of the fixture, hook, test or cleanup that paused and is
 //! reported as [`TestReport::paused_ms`].
+//!
+//! An `ask_secret` answer is registered with the run's redactor as soon as it
+//! arrives and is recorded only as `provided`, never as the value.
 //!
 //! [`RunConfig::prompter`]: crate::RunConfig::prompter
 //! [`TestReport::paused_ms`]: crate::report::TestReport::paused_ms
@@ -16,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 use crate::context::Ctx;
 use crate::interactive::InteractivePolicy;
@@ -30,6 +34,19 @@ pub enum PromptKind {
     Pause,
     /// A yes/no question; no fails the test (`cx.confirm`).
     Confirm,
+    /// A question whose typed answer is returned (`cx.ask`).
+    Ask,
+    /// As [`PromptKind::Ask`], read without echo; the answer is a secret of
+    /// the run (`cx.ask_secret`).
+    AskSecret,
+}
+
+impl PromptKind {
+    /// Whether the person types an answer ([`Verdict::Answer`]).
+    #[must_use]
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Ask | Self::AskSecret)
+    }
 }
 
 impl std::fmt::Display for PromptKind {
@@ -37,6 +54,8 @@ impl std::fmt::Display for PromptKind {
         f.write_str(match self {
             Self::Pause => "pause",
             Self::Confirm => "confirm",
+            Self::Ask => "ask",
+            Self::AskSecret => "ask_secret",
         })
     }
 }
@@ -44,7 +63,7 @@ impl std::fmt::Display for PromptKind {
 /// One question to a person. Every text is already redacted.
 #[derive(Debug, Clone)]
 pub struct Prompt {
-    /// Pause or confirm.
+    /// Pause, confirm or ask.
     pub kind: PromptKind,
     /// The harness id of the test (or the scope path outside a test).
     pub test: String,
@@ -61,6 +80,10 @@ pub struct Prompt {
 pub enum Verdict {
     /// Go on (for a confirm: yes).
     Continue,
+    /// The text typed at an ask ([`PromptKind::asks`]); a prompter answers
+    /// an ask with this, or with one of the other verdicts. At a pause or
+    /// confirm it counts as [`Verdict::Continue`].
+    Answer(String),
     /// Fail the test, with an optional note (for a confirm: no).
     Fail(Option<String>),
     /// End the test as skipped.
@@ -76,7 +99,9 @@ pub enum Verdict {
 /// plug in its own through [`RunConfig::prompter`](crate::RunConfig::prompter).
 ///
 /// Re-asking and showing the last response are the prompter's business; it
-/// returns once the person decided. Only one prompt runs at a time.
+/// returns once the person decided. Only one prompt runs at a time. An ask
+/// resolves to [`Verdict::Answer`] unless the person skips, fails or aborts;
+/// a [`PromptKind::AskSecret`] answer must not be shown or written anywhere.
 pub trait Prompter: Send + Sync + std::fmt::Debug {
     /// Shows `prompt` and resolves to the person's verdict.
     fn ask(&self, prompt: Prompt) -> BoxFut<Verdict>;
@@ -86,20 +111,34 @@ pub trait Prompter: Send + Sync + std::fmt::Debug {
 /// with `--quiet`. End of input is an error, which fails the test, and so
 /// does every prompt after it. End of input in place of a fail note fails
 /// the test as the person chose, without a note.
+///
+/// At an ask, a non-empty line is the answer and an empty line opens the
+/// menu of keys; an `ask_secret` answer is read with the terminal's echo
+/// off.
 #[derive(Debug, Default)]
 pub struct TerminalPrompter;
 
 impl Prompter for TerminalPrompter {
     fn ask(&self, prompt: Prompt) -> BoxFut<Verdict> {
         Box::pin(async move {
+            if prompt.kind == PromptKind::AskSecret {
+                // Refuse rather than show the secret as it is typed.
+                drop(EchoOff::new().context("cannot hide the answer: no echo control")?);
+            }
+
             drain_typed_ahead().await;
-            answer(&prompt, read_line, &mut std::io::stderr()).await
+            let next_line = |hidden: bool| async move {
+                let _echo = if hidden { EchoOff::new().ok() } else { None };
+                read_line().await
+            };
+            answer(&prompt, next_line, &mut std::io::stderr()).await
         })
     }
 }
 
 /// Shows `prompt` on `out` and reads answers from `next_line` (`None` at the
 /// end of input) until the person decided: the terminal prompt's loop.
+/// `next_line(true)` reads without echo: only the answer of an `ask_secret`.
 ///
 /// # Errors
 ///
@@ -107,31 +146,62 @@ impl Prompter for TerminalPrompter {
 /// written.
 async fn answer<F, Fut>(prompt: &Prompt, mut next_line: F, out: &mut impl Write) -> Result<Verdict>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(bool) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
+    let hidden = prompt.kind == PromptKind::AskSecret;
+    // An ask reads its answer until an empty line opens the menu.
+    let mut at_menu = !prompt.kind.asks();
+    let keys = |at_menu: bool| {
+        if at_menu && prompt.kind.asks() {
+            ASK_MENU
+        } else {
+            menu(prompt.kind)
+        }
+    };
+
     write!(out, "{}", render(prompt))?;
     loop {
         out.flush()?;
-        let Some(line) = next_line().await else {
+        let Some(line) = next_line(hidden && !at_menu).await else {
             bail!("no answer: end of input");
         };
+        if !at_menu {
+            if hidden {
+                // The person's Enter was not echoed either.
+                writeln!(out)?;
+            }
+            if !line.trim().is_empty() {
+                return Ok(Verdict::Answer(line));
+            }
+            at_menu = true;
+            write!(out, "{ASK_MENU}")?;
+            continue;
+        }
+
         match key(&line) {
             Key::Answer(Verdict::Fail(_)) => {
                 write!(out, "   note (optional): ")?;
                 out.flush()?;
-                let note = next_line().await.unwrap_or_default();
+                let note = next_line(false).await.unwrap_or_default();
                 let note = note.trim();
                 return Ok(Verdict::Fail((!note.is_empty()).then(|| note.to_string())));
             }
+            Key::Answer(Verdict::Continue) if prompt.kind.asks() => {
+                at_menu = false;
+                write!(out, "{}", menu(prompt.kind))?;
+            }
             Key::Answer(verdict) => return Ok(verdict),
-            Key::Reask => write!(out, "{}", render(prompt))?,
+            Key::Reask => {
+                at_menu = !prompt.kind.asks();
+                write!(out, "{}", render(prompt))?;
+            }
             Key::LastResponse => {
                 let last = prompt.last_response.as_deref();
                 writeln!(out, "{}", last.unwrap_or("   (no response yet)"))?;
-                write!(out, "{}", menu(prompt.kind))?;
+                write!(out, "{}", keys(at_menu))?;
             }
-            Key::Unknown => write!(out, "{}", menu(prompt.kind))?,
+            Key::Unknown => write!(out, "{}", keys(at_menu))?,
         }
     }
 }
@@ -189,8 +259,114 @@ fn menu(kind: PromptKind) -> &'static str {
         PromptKind::Confirm => {
             "   [Enter/y] yes  [n] no…  [s] skip  [r] re-ask  [l] last response  [a] abort run\n   > "
         }
+        PromptKind::Ask => "   type the answer, then Enter (an empty line shows the keys)\n   > ",
+        PromptKind::AskSecret => {
+            "   type the answer (hidden), then Enter (an empty line shows the keys)\n   > "
+        }
     }
 }
+
+/// The keys of an ask, shown after an empty line.
+const ASK_MENU: &str = "   [Enter] back to the answer  [f] fail…  [s] skip  [r] re-ask  [l] last response  [a] abort run\n   > ";
+
+/// The terminal's echo, switched off while this lives and restored when it
+/// is dropped, also when the prompt is given up on. A no-op when stdin is
+/// not a terminal, since then nothing is echoed.
+struct EchoOff(Option<EchoMode>);
+
+/// The terminal mode to restore.
+#[cfg(unix)]
+type EchoMode = rustix::termios::Termios;
+/// The console mode to restore.
+#[cfg(windows)]
+type EchoMode = u32;
+/// Nothing to restore: no echo control on this platform.
+#[cfg(not(any(unix, windows)))]
+type EchoMode = ();
+
+impl EchoOff {
+    /// Switches the echo of the terminal on stdin off.
+    ///
+    /// # Errors
+    ///
+    /// Fails when stdin is a terminal whose echo cannot be switched off.
+    fn new() -> std::io::Result<Self> {
+        use std::io::IsTerminal as _;
+
+        if !std::io::stdin().is_terminal() {
+            return Ok(Self(None));
+        }
+        let saved = get_mode()?;
+        set_mode(&without_echo(&saved))?;
+        Ok(Self(Some(saved)))
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            let _ = set_mode(&saved);
+        }
+    }
+}
+
+/// The terminal mode of stdin.
+#[cfg(unix)]
+fn get_mode() -> std::io::Result<EchoMode> {
+    Ok(rustix::termios::tcgetattr(std::io::stdin())?)
+}
+
+/// Sets the terminal mode of stdin.
+#[cfg(unix)]
+fn set_mode(mode: &EchoMode) -> std::io::Result<()> {
+    use rustix::termios::{OptionalActions, tcsetattr};
+    Ok(tcsetattr(std::io::stdin(), OptionalActions::Now, mode)?)
+}
+
+/// `mode` with echo off; line editing stays on.
+#[cfg(unix)]
+fn without_echo(mode: &EchoMode) -> EchoMode {
+    let mut quiet = mode.clone();
+    quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
+    quiet
+}
+
+/// The console mode of stdin.
+#[cfg(windows)]
+fn get_mode() -> std::io::Result<EchoMode> {
+    crossterm_winapi::ConsoleMode::from(crossterm_winapi::Handle::current_in_handle()?).mode()
+}
+
+/// Sets the console mode of stdin.
+#[cfg(windows)]
+fn set_mode(mode: &EchoMode) -> std::io::Result<()> {
+    crossterm_winapi::ConsoleMode::from(crossterm_winapi::Handle::current_in_handle()?)
+        .set_mode(*mode)
+}
+
+/// `mode` with echo off; line input stays on.
+#[cfg(windows)]
+fn without_echo(mode: &EchoMode) -> EchoMode {
+    /// `ENABLE_ECHO_INPUT` of the Windows console API.
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    mode & !ENABLE_ECHO_INPUT
+}
+
+/// Fails: no echo control on this platform.
+#[cfg(not(any(unix, windows)))]
+fn get_mode() -> std::io::Result<EchoMode> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Never called: [`get_mode`] fails first.
+#[cfg(not(any(unix, windows)))]
+fn set_mode(_: &EchoMode) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Never called: [`get_mode`] fails first.
+#[cfg(not(any(unix, windows)))]
+fn without_echo(_: &EchoMode) -> EchoMode {}
 
 /// Lines read from stdin and not yet taken by a prompt.
 type Lines = tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>;
@@ -371,7 +547,9 @@ impl Ctx {
     /// way, even if the error is caught; an abort also cancels the run), or
     /// when the run does not ask (mark the test interactive).
     pub async fn pause(&self, message: impl Into<String>) -> Result<()> {
-        self.prompt(PromptKind::Pause, message.into(), None).await
+        self.prompt(PromptKind::Pause, message.into(), None)
+            .await
+            .map(drop)
     }
 
     /// Asks a person `question`; yes returns, no fails the test with the
@@ -383,11 +561,39 @@ impl Ctx {
     pub async fn confirm(&self, question: impl Into<String>) -> Result<()> {
         self.prompt(PromptKind::Confirm, question.into(), None)
             .await
+            .map(drop)
     }
 
-    /// [`Ctx::pause`] or [`Ctx::confirm`] with an optional `timeout`: without
-    /// an answer by then, the test fails. Prompt texts are redacted; the
-    /// pause is recorded as a step `pause: <message>` with its verdict.
+    /// Asks a person `question` and returns the text they typed. The answer
+    /// is recorded, redacted, as the step's verdict `answer: <text>`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ctx::pause`].
+    pub async fn ask(&self, question: impl Into<String>) -> Result<String> {
+        self.prompt(PromptKind::Ask, question.into(), None).await
+    }
+
+    /// As [`Ctx::ask`], but the answer is read without echo and registered
+    /// with the run's redactor as a secret. It is recorded only as
+    /// `provided`; a value under [`MIN_SECRET_LEN`] characters is not masked
+    /// where the test itself writes it.
+    ///
+    /// [`MIN_SECRET_LEN`]: crate::redact::MIN_SECRET_LEN
+    ///
+    /// # Errors
+    ///
+    /// As [`Ctx::pause`].
+    pub async fn ask_secret(&self, question: impl Into<String>) -> Result<String> {
+        self.prompt(PromptKind::AskSecret, question.into(), None)
+            .await
+    }
+
+    /// [`Ctx::pause`], [`Ctx::confirm`], [`Ctx::ask`] or
+    /// [`Ctx::ask_secret`] with an optional `timeout`: without an answer by
+    /// then, the test fails. Returns the typed answer of an ask, an empty
+    /// string otherwise. Prompt texts are redacted; the pause is recorded as
+    /// a step `<kind>: <message>` with its verdict.
     ///
     /// # Errors
     ///
@@ -401,7 +607,7 @@ impl Ctx {
         kind: PromptKind,
         message: String,
         timeout: Option<Duration>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let cfg = self.config();
         if cfg.interactive != InteractivePolicy::Ask {
             bail!(
@@ -436,13 +642,7 @@ impl Ctx {
         let paused_ms = pausing.started.elapsed().as_secs_f64() * 1000.0;
         drop(pausing);
 
-        // The note is typed by a person and may hold a secret of the run.
-        let verdict = verdict.map(|v| {
-            v.map(|v| match v {
-                Verdict::Fail(Some(note)) => Verdict::Fail(Some(redactor.redact(&note))),
-                other => other,
-            })
-        });
+        let verdict = screen(kind, verdict, redactor);
         let (label, result) = conclude(kind, verdict.transpose(), timeout);
         if let Err(e) = &result
             && let Some(outcome) = ending(e, &label)
@@ -475,13 +675,34 @@ impl Ctx {
     }
 }
 
-/// The verdict as a step label (`continue`, `fail: <note>`, `skip`, `abort`,
-/// `timeout`) and what the pause returns. `verdict` is `None` on timeout.
+/// Registers the answer of an `ask_secret` with `redactor`, before anything
+/// is recorded (a value too short to mask is never written), and redacts a
+/// fail note, which a person typed and may hold a secret of the run.
+fn screen(
+    kind: PromptKind,
+    verdict: Option<Result<Verdict>>,
+    redactor: &crate::redact::Redactor,
+) -> Option<Result<Verdict>> {
+    verdict.map(|v| {
+        v.map(|v| match v {
+            Verdict::Answer(secret) if kind == PromptKind::AskSecret => {
+                redactor.secret(&secret);
+                Verdict::Answer(secret)
+            }
+            Verdict::Fail(Some(note)) => Verdict::Fail(Some(redactor.redact(&note))),
+            other => other,
+        })
+    })
+}
+
+/// The verdict as a step label (`continue`, `answer: <text>`, `provided`,
+/// `fail: <note>`, `skip`, `abort`, `timeout`) and what the pause returns.
+/// `verdict` is `None` on timeout.
 fn conclude(
     kind: PromptKind,
     verdict: Result<Option<Verdict>>,
     timeout: Option<Duration>,
-) -> (String, Result<()>) {
+) -> (String, Result<String>) {
     match verdict {
         Err(e) => ("error".into(), Err(e.context(format!("{kind} prompt")))),
         Ok(None) => {
@@ -491,7 +712,13 @@ fn conclude(
                 Err(anyhow::anyhow!("no answer to the {kind} within {t:?}")),
             )
         }
-        Ok(Some(Verdict::Continue)) => ("continue".into(), Ok(())),
+        Ok(Some(Verdict::Answer(text))) if kind == PromptKind::AskSecret => {
+            ("provided".into(), Ok(text))
+        }
+        Ok(Some(Verdict::Answer(text))) if kind == PromptKind::Ask => {
+            (format!("answer: {text}"), Ok(text))
+        }
+        Ok(Some(Verdict::Continue | Verdict::Answer(_))) => ("continue".into(), Ok(String::new())),
         Ok(Some(Verdict::Fail(note))) => {
             let why = if kind == PromptKind::Confirm {
                 "answered no"
@@ -546,9 +773,16 @@ mod tests {
     /// Runs the answer loop for `prompt` on the typed `lines`, then end of
     /// input; returns the result and what was written.
     fn answer_lines(prompt: &Prompt, lines: &[&str]) -> (Result<Verdict>, String) {
+        let (verdict, out, _) = answer_hidden(prompt, lines);
+        (verdict, out)
+    }
+
+    /// As [`answer_lines`], and whether each line was read without echo.
+    fn answer_hidden(prompt: &Prompt, lines: &[&str]) -> (Result<Verdict>, String, Vec<bool>) {
         let mut lines: VecDeque<String> = lines.iter().map(|l| (*l).to_string()).collect();
-        let mut out = Vec::new();
-        let next_line = || {
+        let (mut out, mut hidden) = (Vec::new(), Vec::new());
+        let next_line = |h| {
+            hidden.push(h);
             let line = lines.pop_front();
             async move { line }
         };
@@ -556,7 +790,98 @@ mod tests {
             .build()
             .unwrap();
         let verdict = rt.block_on(answer(prompt, next_line, &mut out));
-        (verdict, String::from_utf8(out).unwrap())
+        (verdict, String::from_utf8(out).unwrap(), hidden)
+    }
+
+    /// A prompt of `kind`, otherwise as [`pause`].
+    fn of(kind: PromptKind) -> Prompt {
+        Prompt {
+            kind,
+            ..pause(None)
+        }
+    }
+
+    /// At an ask, a non-empty line is the answer, kept as typed.
+    #[test]
+    fn an_ask_returns_the_typed_line() {
+        let (verdict, out, hidden) = answer_hidden(&of(PromptKind::Ask), &["  the code ", "x"]);
+        assert_eq!(verdict.unwrap(), Verdict::Answer("  the code ".into()));
+        assert!(
+            out.ends_with("an empty line shows the keys)\n   > "),
+            "{out}"
+        );
+        assert_eq!(hidden, [false]);
+    }
+
+    /// An empty line shows the keys; Enter goes back to the answer, and the
+    /// keys skip, abort, fail with a note, re-ask or show the last response.
+    #[test]
+    fn an_empty_line_at_an_ask_shows_the_keys() {
+        let ask = of(PromptKind::Ask);
+        let (verdict, out) = answer_lines(&ask, &["", "", "42"]);
+        assert_eq!(verdict.unwrap(), Verdict::Answer("42".into()));
+        assert_eq!(
+            out.matches("[Enter] back to the answer").count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("type the answer, then Enter").count(),
+            2,
+            "{out}"
+        );
+
+        for (lines, expected) in [
+            (&["", "s"][..], Verdict::Skip),
+            (&["", "a"][..], Verdict::Abort),
+            (
+                &["", "f", "wrong code"][..],
+                Verdict::Fail(Some("wrong code".into())),
+            ),
+            (&["", "r", "7"][..], Verdict::Answer("7".into())),
+            (&["", "l", "?", "c", "8"][..], Verdict::Answer("8".into())),
+        ] {
+            let (verdict, _) = answer_lines(&ask, lines);
+            assert_eq!(verdict.unwrap(), expected, "{lines:?}");
+        }
+
+        let (_, out) = answer_lines(&ask, &["", "l", "?"]);
+        assert!(
+            out.contains("(no response yet)\n   [Enter] back to the answer"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("[Enter] back to the answer").count(),
+            3,
+            "{out}"
+        );
+    }
+
+    /// An `ask_secret` reads only its answer without echo, never writes it,
+    /// and ends each hidden line itself; keys and the note are echoed.
+    #[test]
+    fn secret_answers_are_read_hidden_and_never_written() {
+        let secret = of(PromptKind::AskSecret);
+        let (verdict, out, hidden) = answer_hidden(&secret, &["", "?", "", "hunter2"]);
+        assert_eq!(verdict.unwrap(), Verdict::Answer("hunter2".into()));
+        assert_eq!(hidden, [true, false, false, true]);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(
+            out.ends_with("(hidden), then Enter (an empty line shows the keys)\n   > \n"),
+            "{out}"
+        );
+
+        let (verdict, _, hidden) = answer_hidden(&secret, &["", "f", "no code"]);
+        assert_eq!(verdict.unwrap(), Verdict::Fail(Some("no code".into())));
+        assert_eq!(hidden, [true, false, false]);
+    }
+
+    /// Without a terminal on stdin there is no echo to switch off.
+    #[test]
+    fn echo_off_is_a_no_op_without_a_terminal() {
+        if !std::io::stdin().is_terminal() {
+            assert!(EchoOff::new().unwrap().0.is_none());
+        }
     }
 
     /// Enter, `s` and `a` decide at once, after the prompt was shown.
@@ -651,8 +976,8 @@ mod tests {
             return;
         }
 
-        for _ in 0..2 {
-            let e = TerminalPrompter.ask(pause(None)).await.unwrap_err();
+        for kind in [PromptKind::Pause, PromptKind::AskSecret] {
+            let e = TerminalPrompter.ask(of(kind)).await.unwrap_err();
             assert!(e.to_string().contains("end of input"), "{e}");
         }
     }
@@ -694,6 +1019,16 @@ mod tests {
         let (label, r) = c(Verdict::Fail(Some("wrong total".into())));
         assert_eq!(label, "fail: wrong total");
         assert_eq!(r.unwrap_err().to_string(), "answered no: wrong total");
+        let answer = |kind| conclude(kind, Ok(Some(Verdict::Answer("1234".into()))), None);
+        let (label, r) = answer(PromptKind::Ask);
+        assert_eq!(
+            (label.as_str(), r.unwrap().as_str()),
+            ("answer: 1234", "1234")
+        );
+        let (label, r) = answer(PromptKind::AskSecret);
+        assert_eq!((label.as_str(), r.unwrap().as_str()), ("provided", "1234"));
+        let (label, r) = answer(PromptKind::Pause);
+        assert_eq!((label.as_str(), r.unwrap().as_str()), ("continue", ""));
         let (label, r) = conclude(PromptKind::Pause, Ok(None), Some(Duration::from_secs(1)));
         assert_eq!(label, "timeout");
         assert!(ending(&r.unwrap_err(), &label).is_none());
