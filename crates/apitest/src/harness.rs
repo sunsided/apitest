@@ -263,7 +263,11 @@ where
         .build()
         .expect("tokio runtime");
 
-    let mut plan = match rt.block_on(setup()).and_then(with_interactive_policy) {
+    let mut plan = match rt
+        .block_on(setup())
+        .and_then(unique_names)
+        .and_then(with_interactive_policy)
+    {
         Ok(p) => p,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -310,6 +314,26 @@ where
     };
 
     libtest_mimic::run(&args, trials).exit()
+}
+
+/// `plan`, unless two of its suites share a name. Suites are known by name
+/// alone (reports, `JUnit`, harness ids `suite::test`), so two of one name,
+/// say a [`Plan::suite`] added next to a registered suite of the same
+/// module, would be mixed up.
+///
+/// # Errors
+///
+/// Names the first name two suites share.
+fn unique_names(plan: Plan) -> Result<Plan> {
+    let mut seen = std::collections::HashSet::new();
+    if let Some(s) = plan.suites.iter().find(|s| !seen.insert(s.name.as_str())) {
+        anyhow::bail!(
+            "two suites of the plan are named '{}'; suites are told apart by name, so rename one",
+            s.name
+        );
+    }
+
+    Ok(plan)
 }
 
 /// `plan` with its run's [`InteractivePolicy`] resolved from the process:
@@ -810,6 +834,25 @@ mod tests {
         for glyph in ["×", "─▶", "\x1b["] {
             assert!(!msg.contains(glyph), "{msg}");
         }
+    }
+
+    /// A plan with two suites of one name fails before anything runs.
+    #[test]
+    fn a_plan_with_two_suites_of_one_name_is_rejected() {
+        let plan = |names: &[&str]| {
+            super::Plan::new(crate::runner::RunConfig::default())
+                .suites(names.iter().map(|&n| Suite::new(n)))
+        };
+
+        assert!(super::unique_names(plan(&["billing", "health"])).is_ok());
+        let e = super::unique_names(plan(&["billing", "health", "billing"]))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains("two suites of the plan are named 'billing'"),
+            "{e}"
+        );
     }
 
     /// A failed run fixture skips the suites but not the `finally` checks.

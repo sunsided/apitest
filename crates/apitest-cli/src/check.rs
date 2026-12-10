@@ -9,9 +9,9 @@ use apitest::contract::{Lockfile, Spec};
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
 
-/// `apitest check`: loads every suite file, resolves the literal contract
-/// calls of script suites against the pinned specs, and compares the
-/// lockfile's recorded usage with them. Prints one line per problem.
+/// `apitest check`: loads every suite file, reports suites that share a name,
+/// resolves the literal contract calls of script suites against the pinned
+/// specs, and compares the lockfile's recorded usage with them. Prints one line per problem.
 ///
 /// Returns whether nothing was found.
 ///
@@ -20,17 +20,23 @@ use apitest::suite::Suite;
 /// Fails when the lockfile exists but cannot be read.
 pub(crate) fn check(files: &[PathBuf], lockfile: Option<&Path>) -> Result<bool> {
     let mut problems = vec![];
-    let mut suites = vec![];
+    let mut loaded = vec![];
     for file in files {
         match load_suites(file, &LoadOptions::default()) {
-            Ok(loaded) => {
-                problems.extend(unknown_operations(file, &loaded));
-                suites.extend(loaded);
+            Ok(suites) => {
+                problems.extend(unknown_operations(file, &suites));
+                loaded.push((file.clone(), suites));
             }
             Err(e) => problems.push(format!("{}  {e:#}", file.display())),
         }
     }
 
+    // Only files that loaded have names to compare; the others are reported above.
+    if let Err(e) = crate::unique_names(crate::paired(&loaded)) {
+        problems.push(e.to_string());
+    }
+
+    let suites: Vec<Suite> = loaded.into_iter().flat_map(|(_, s)| s).collect();
     if let Some(path) = lockfile
         && let Some(lock) = Lockfile::load(path).with_context(|| format!("{}", path.display()))?
     {
@@ -275,6 +281,30 @@ pub(crate) fn pin(lockfile: &Path, contract: Option<&str>, prune: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two suites of one name in one file are a problem of `check`, not a
+    /// load error that stops it.
+    #[test]
+    fn suites_of_one_name_in_one_file_are_a_problem() {
+        let dir = std::env::temp_dir().join(format!("apitest-check-dupes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("twice.rhai");
+        std::fs::write(
+            &file,
+            "let a = suite(\"x\");\nlet b = suite(\"x\");\n[a, b]\n",
+        )
+        .unwrap();
+
+        let suites = load_suites(&file, &LoadOptions::default());
+        let clean = check(std::slice::from_ref(&file), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            suites.unwrap().len(),
+            2,
+            "the file loads, so only the names fail"
+        );
+        assert!(!clean.unwrap());
+    }
 
     #[test]
     fn literal_calls_are_found_and_computed_ones_left_alone() {
