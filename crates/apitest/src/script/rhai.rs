@@ -242,33 +242,45 @@ fn register_hook_api(engine: &mut Engine) {
         });
 }
 
-/// Registers `cx.pause(msg[, opts])` and `cx.confirm(question[, opts])`.
+/// Registers `cx.pause(msg[, opts])`, `cx.confirm(question[, opts])`, and
+/// `cx.ask(question[, opts])` / `cx.ask_secret(question[, opts])`, which
+/// return the typed answer.
 fn register_prompt_api(engine: &mut Engine) {
-    engine
-        .register_fn("pause", |cx: &mut RCx, msg: &str| -> RResult<()> {
-            cx.sync
-                .prompt(PromptKind::Pause, msg, &Value::Null)
-                .map_err(err)
-        })
-        .register_fn(
-            "pause",
-            |cx: &mut RCx, msg: &str, opts: Map| -> RResult<()> {
-                let opts = from_dyn(&Dynamic::from_map(opts))?;
-                cx.sync.prompt(PromptKind::Pause, msg, &opts).map_err(err)
-            },
-        )
-        .register_fn("confirm", |cx: &mut RCx, msg: &str| -> RResult<()> {
-            cx.sync
-                .prompt(PromptKind::Confirm, msg, &Value::Null)
-                .map_err(err)
-        })
-        .register_fn(
-            "confirm",
-            |cx: &mut RCx, msg: &str, opts: Map| -> RResult<()> {
-                let opts = from_dyn(&Dynamic::from_map(opts))?;
-                cx.sync.prompt(PromptKind::Confirm, msg, &opts).map_err(err)
-            },
-        );
+    for (name, kind) in [
+        ("pause", PromptKind::Pause),
+        ("confirm", PromptKind::Confirm),
+    ] {
+        engine
+            .register_fn(name, move |cx: &mut RCx, msg: &str| -> RResult<()> {
+                cx.sync
+                    .prompt(kind, msg, &Value::Null)
+                    .map(drop)
+                    .map_err(err)
+            })
+            .register_fn(
+                name,
+                move |cx: &mut RCx, msg: &str, opts: Map| -> RResult<()> {
+                    let opts = from_dyn(&Dynamic::from_map(opts))?;
+                    cx.sync.prompt(kind, msg, &opts).map(drop).map_err(err)
+                },
+            );
+    }
+    for (name, kind) in [
+        ("ask", PromptKind::Ask),
+        ("ask_secret", PromptKind::AskSecret),
+    ] {
+        engine
+            .register_fn(name, move |cx: &mut RCx, msg: &str| -> RResult<String> {
+                cx.sync.prompt(kind, msg, &Value::Null).map_err(err)
+            })
+            .register_fn(
+                name,
+                move |cx: &mut RCx, msg: &str, opts: Map| -> RResult<String> {
+                    let opts = from_dyn(&Dynamic::from_map(opts))?;
+                    cx.sync.prompt(kind, msg, &opts).map_err(err)
+                },
+            );
+    }
 }
 
 /// Registers the `Ctx` type and its scope, variable, logging and auth methods.

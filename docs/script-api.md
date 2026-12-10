@@ -163,11 +163,13 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 | TOTP code from an `otpauth://totp/..` URI | `cx.totp_uri(uri)` | `cx.totpUri(uri)` | `cx.totp_uri(uri)` |
 | Wait for a person to continue (interactive tests; see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)) | `cx.pause(msg)` or `cx.pause(msg, #{ timeout_ms: 60000 })` | `cx.pause(msg)` or `cx.pause(msg, { timeoutMs: 60000 })` | `cx.pause(msg, timeout_ms=None)` |
 | Ask a person yes/no; no fails the test with their note | `cx.confirm(question)`, options as for `pause` | `cx.confirm(question, opts)` | `cx.confirm(question, timeout_ms=None)` |
+| Ask a person for text; returns what they typed | `cx.ask(question)`, options as for `pause` | `cx.ask(question, opts)` | `cx.ask(question, timeout_ms=None)` |
+| Ask a person for a secret, read without echo; returns what they typed | `cx.ask_secret(question)`, options as for `pause` | `cx.askSecret(question, opts)` | `cx.ask_secret(question, timeout_ms=None)` |
 | Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
 
 `cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.
 
-Secrets are masked in `cx.log` output. The secret passed to `cx.totp` is registered as a secret too; the code itself is not masked.
+Secrets are masked in `cx.log` output. The secret passed to `cx.totp` is registered as a secret too; the code itself is not masked. An `ask_secret` answer is registered as a secret and recorded only as `provided`; an answer under 4 characters is too short to mask, so do not log or send it where it would be written.
 
 ## Request options
 

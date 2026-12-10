@@ -1,6 +1,6 @@
-//! `cx.pause` and `cx.confirm` driven by a scripted prompter: each verdict,
-//! paused time and the deadline it extends, timeouts, redaction and the
-//! script frontends.
+//! `cx.pause`, `cx.confirm`, `cx.ask` and `cx.ask_secret` driven by a
+//! scripted prompter: each verdict, paused time and the deadline it extends,
+//! timeouts, redaction, secret answers and the script frontends.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use apitest::events::{Event, EventSink, RunOutcome, observe_run};
 use apitest::interactive::InteractivePolicy;
-use apitest::prompt::{Prompt, Prompter, Verdict};
+use apitest::prompt::{Prompt, PromptKind, Prompter, Verdict};
 use apitest::suite::{BoxFut, Suite, TestOpts};
 use apitest::{Outcome, RunConfig, SuiteReport, TestReport, run_suite};
 
@@ -216,6 +216,7 @@ async fn a_pause_timeout_fails_the_test() {
         let kind = apitest::prompt::PromptKind::Pause;
         cx.prompt(kind, "anyone?".into(), Some(Duration::from_millis(100)))
             .await
+            .map(drop)
     });
     let report = run_suite(&suite, &cfg).await;
     let t = only(&report);
@@ -457,4 +458,160 @@ async fn load_iterations_cannot_pause() {
     let errors = report.scenarios[0].sample_errors.join("\n");
     assert!(errors.contains("load runs cannot pause"), "{report:?}");
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// `cx.ask` returns the typed text as is and records it redacted.
+#[tokio::test]
+async fn ask_returns_the_answer_and_records_it_redacted() {
+    let (cfg, seen) = cfg_with(vec![Verdict::Answer("otp hunter2-token".into())]);
+    cfg.redactor.secret("hunter2-token");
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        let answer = cx.ask("code for hunter2-token?").await?;
+        anyhow::ensure!(answer == "otp hunter2-token", "got {answer}");
+        Ok(())
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    assert_eq!(seen.lock().unwrap()[0].message, "code for ***?");
+    assert_eq!(t.steps[0].name, "ask: code for ***?");
+    assert_eq!(t.steps[0].verdict.as_deref(), Some("answer: otp ***"));
+    assert!(!format!("{report:?}").contains("hunter2"));
+}
+
+/// An `ask_secret` answer, long or too short to mask, appears in no report,
+/// `JUnit` file or event; it is recorded as `provided`, and the long one is
+/// registered as a secret of the run.
+#[tokio::test]
+async fn secret_answers_appear_nowhere() {
+    let (long, short) = ("Zebra-Quokka-77", "q7Z");
+    let (sink, mut rx) = EventSink::new();
+    let (cfg, _) = cfg_with(vec![
+        Verdict::Answer(long.into()),
+        Verdict::Answer(short.into()),
+    ]);
+    let cfg = cfg.events(sink);
+    let suite =
+        Suite::new("people").test_with("check", TestOpts::interactive(), move |cx| async move {
+            let password = cx.ask_secret("password?").await?;
+            let pin = cx.ask_secret("pin?").await?;
+            anyhow::ensure!(password == long && pin == short, "wrong answers");
+            Ok(())
+        });
+    let report = observe_run(std::slice::from_ref(&suite), &cfg, {
+        let (suite, cfg) = (suite.clone(), cfg.clone());
+        async move {
+            let report = Box::pin(run_suite(&suite, &cfg)).await;
+            let passed = report.passed();
+            (report, passed)
+        }
+    })
+    .await;
+
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    let verdicts: Vec<_> = t
+        .steps
+        .iter()
+        .filter_map(|s| s.verdict.as_deref())
+        .collect();
+    assert_eq!(verdicts, ["provided", "provided"]);
+    let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
+    let written = [
+        serde_json::to_string(&report).unwrap(),
+        apitest::report::junit_xml(std::slice::from_ref(&report)),
+        serde_json::to_string(&events).unwrap(),
+        format!("{report:?}{events:?}"),
+    ];
+    for text in written {
+        assert!(!text.contains(long) && !text.contains(short), "{text}");
+    }
+    assert_eq!(cfg.redactor.redact(long), "***");
+}
+
+/// Skip, fail and abort end an ask as they end a pause.
+#[tokio::test]
+async fn an_ask_can_be_skipped_or_failed() {
+    for (verdict, expected) in [
+        (Verdict::Skip, "skipped at a pause"),
+        (
+            Verdict::Fail(Some("no sms".into())),
+            "failed at a pause: no sms",
+        ),
+        (Verdict::Abort, "the run was aborted at a pause"),
+    ] {
+        let (cfg, _) = cfg_with(vec![verdict.clone()]);
+        let suite =
+            Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+                let _ = cx.ask_secret("pin?").await;
+                Ok(())
+            });
+        let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
+        assert!(outcome.contains(expected), "{verdict:?}: {outcome}");
+    }
+}
+
+/// A run that does not ask fails an ask like a pause, without asking.
+#[tokio::test]
+async fn an_ask_fails_in_a_run_that_does_not_ask() {
+    let (mut cfg, seen) = cfg_with(vec![]);
+    cfg.interactive = InteractivePolicy::Fail;
+    let suite = Suite::new("people").test("check", |cx| async move {
+        cx.ask_secret("pin?").await.map(drop)
+    });
+    let outcome = format!("{:?}", only(&run_suite(&suite, &cfg).await).outcome);
+    assert!(
+        outcome.contains("cx.ask_secret needs a person")
+            && outcome.contains("mark the test interactive"),
+        "{outcome}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Rhai's `cx.ask` / `cx.ask_secret` and JavaScript's `cx.ask` /
+/// `cx.askSecret` return the answers; options work as for a pause.
+#[tokio::test]
+async fn scripts_ask() {
+    let answers = || {
+        vec![
+            Verdict::Answer("c-42".into()),
+            Verdict::Answer("Zebra-Quokka-77".into()),
+        ]
+    };
+    let (cfg, seen) = cfg_with(answers());
+    let src = r#"
+        let s = suite("people");
+        s.test("check", #{ interactive: true }, |cx| {
+            let code = cx.ask("code?");
+            let pin = cx.ask_secret("pin?", #{ timeout_ms: 5000 });
+            assert_eq(code + "/" + pin, "c-42/Zebra-Quokka-77");
+        });
+        s
+    "#;
+    let suites = apitest::script::rhai::load_str(src, Path::new(".")).unwrap();
+    let report = run_suite(&suites[0], &cfg).await;
+    assert_eq!(only(&report).outcome, Outcome::Passed, "{report:?}");
+    let kinds: Vec<_> = seen.lock().unwrap().iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, [PromptKind::Ask, PromptKind::AskSecret]);
+
+    let js = r#"
+        const s = suite("people");
+        s.test("check", { interactive: true }, (cx) => {
+            const code = cx.ask("code?", { timeoutMs: 5000 });
+            const pin = cx.askSecret("pin?");
+            assertEq(`${code}/${pin}`, "c-42/Zebra-Quokka-77");
+            assertEq(cx.pause("look"), undefined);
+        });
+    "#;
+    let mut js_answers = answers();
+    js_answers.push(Verdict::Continue);
+    let (cfg, seen) = cfg_with(js_answers);
+    let suites = apitest::script::js::load_str(js, Path::new("."), 1).unwrap();
+    let report = run_suite(&suites[0], &cfg).await;
+    assert_eq!(only(&report).outcome, Outcome::Passed, "{report:?}");
+    let kinds: Vec<_> = seen.lock().unwrap().iter().map(|p| p.kind).collect();
+    assert_eq!(
+        kinds,
+        [PromptKind::Ask, PromptKind::AskSecret, PromptKind::Pause]
+    );
 }

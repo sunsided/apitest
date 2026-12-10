@@ -144,6 +144,10 @@ declare namespace apitest {
     pause(message: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
     /** Asks a person a yes/no question; no throws with their note. */
     confirm(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): void;
+    /** Asks a person `question` and returns the text they typed (recorded, redacted). At the terminal an empty line shows the keys to skip, fail or abort; throws like `pause`. */
+    ask(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): string;
+    /** Like `ask`, read without echo. The answer is masked as a secret and recorded only as "provided"; a value under 4 characters is not masked where the test itself writes it. */
+    askSecret(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): string;
     /** Any credentials for the rest of this scope. */
     auth(auth: Auth): void;
     /** Raw request. Relative paths are resolved against the base URL. */

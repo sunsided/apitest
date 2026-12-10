@@ -73,6 +73,13 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 # Structured field values (RFC 9651) for Signature-Input and Signature.
 sfv = "0.16"
 
+# Echo off while an `ask_secret` answer is typed; both already come with the TUI.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9"
+
 [dev-dependencies]
 axum = { version = "0.8", features = ["json", "form", "query"] }
 proptest = "1"

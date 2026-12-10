@@ -109,8 +109,10 @@ function __cx(n) {
     basic: (u, p) => n.basic(String(u), String(p)),
     totp: (secret, opts) => n.totp(String(secret), JSON.stringify(opts ?? null)),
     totpUri: (uri) => n.totpUri(String(uri)),
-    pause: (m, o) => n.prompt("pause", String(m), JSON.stringify(o ?? {})),
-    confirm: (m, o) => n.prompt("confirm", String(m), JSON.stringify(o ?? {})),
+    pause: (m, o) => { n.prompt("pause", String(m), JSON.stringify(o ?? {})); },
+    confirm: (m, o) => { n.prompt("confirm", String(m), JSON.stringify(o ?? {})); },
+    ask: (m, o) => n.prompt("ask", String(m), JSON.stringify(o ?? {})),
+    askSecret: (m, o) => n.prompt("ask_secret", String(m), JSON.stringify(o ?? {})),
     auth: (a) => n.auth(JSON.stringify(a)),
     http: (m, p, o) => __resp(n.http(m, p, JSON.stringify(o ?? {}))),
     call: (c, op, o) => __resp(n.call(c, op, JSON.stringify(o ?? {}))),
@@ -441,23 +443,7 @@ fn install_scope_natives<'js>(
     )?;
 
     install_totp_natives(ctx, n, sync)?;
-
-    let s = sync.clone();
-    n.set(
-        "prompt",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, kind: String, m: String, o: String| -> rquickjs::Result<()> {
-                let kind = if kind == "confirm" {
-                    PromptKind::Confirm
-                } else {
-                    PromptKind::Pause
-                };
-                let opts = parse_json(&ctx, &o)?;
-                s.prompt(kind, &m, &opts).map_err(|e| throw(&ctx, &e))
-            },
-        )?,
-    )?;
+    install_prompt_native(ctx, n, sync)?;
 
     let s = sync.clone();
     n.set(
@@ -467,6 +453,34 @@ fn install_scope_natives<'js>(
             move |ctx: Ctx<'js>, a: String| -> rquickjs::Result<()> {
                 let v = parse_json(&ctx, &a)?;
                 s.auth(v).map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )
+}
+
+/// Installs `prompt(kind, message, opts)` behind `pause`, `confirm`, `ask`
+/// and `askSecret`; `kind` is the [`PromptKind`]'s name, the result the
+/// typed answer of an ask.
+fn install_prompt_native<'js>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    sync: &SyncCtx,
+) -> rquickjs::Result<()> {
+    let s = sync.clone();
+    n.set(
+        "prompt",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, kind: String, m: String, o: String| -> rquickjs::Result<String> {
+                let kind = match kind.as_str() {
+                    "pause" => PromptKind::Pause,
+                    "confirm" => PromptKind::Confirm,
+                    "ask" => PromptKind::Ask,
+                    "ask_secret" => PromptKind::AskSecret,
+                    other => return Err(throw(&ctx, &anyhow::anyhow!("no prompt kind {other}"))),
+                };
+                let opts = parse_json(&ctx, &o)?;
+                s.prompt(kind, &m, &opts).map_err(|e| throw(&ctx, &e))
             },
         )?,
     )

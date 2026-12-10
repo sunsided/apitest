@@ -277,6 +277,23 @@ def test_pause_outside_an_asking_run_fails():
     assert "mark the test interactive" in outcome["message"]
 
 
+def test_ask_outside_an_asking_run_fails():
+    s = apitest.Suite("undeclared")
+
+    @s.test
+    def asks(cx):
+        cx.ask("code?")
+
+    @s.test
+    def asks_secret(cx):
+        cx.ask_secret("pin?", timeout_ms=1000)
+
+    report = s.run("http://127.0.0.1:9", quiet=True, interactive="fail")
+    messages = [t["outcome"]["message"] for t in report["tests"]]
+    assert "cx.ask needs a person" in messages[0], report
+    assert "cx.ask_secret needs a person" in messages[1], report
+
+
 def test_signing_keys_come_from_a_jwks():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Signed)
     threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -342,3 +342,128 @@ fn sigint_cancels_the_run_and_still_runs_cleanups() {
         "{err}"
     );
 }
+
+/// Typed answers to an asking run (`APITEST_INTERACTIVE=ask`) on stdin, each
+/// sent once its question shows on stderr: the terminal prompter drops
+/// lines typed before its prompt. Returns the exit code, stdout and stderr.
+///
+/// # Panics
+///
+/// Kills the child and panics if it is still running after a minute.
+fn run_answering(
+    dir: &Path,
+    args: &[&str],
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String, String) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(dir)
+        .arg("run")
+        .args(args)
+        .env("APITEST_INTERACTIVE", "ask")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let (mut stdin, mut err, mut answers) = (child.stdin.take(), String::new(), answers.iter());
+    let mut next = answers.next();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = match rx.recv_timeout(left) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("apitest did not exit within a minute\n{err}");
+            }
+        };
+        err.push_str(&line);
+        err.push('\n');
+        if let Some((question, answer)) = next
+            && line.contains(question)
+        {
+            let pipe = stdin.as_mut().unwrap();
+            writeln!(pipe, "{answer}").unwrap();
+            pipe.flush().unwrap();
+            next = answers.next();
+        }
+        if next.is_none() {
+            // Every answer given: end of input from here on.
+            stdin = None;
+        }
+    }
+
+    // Stderr closed: the child is exiting; its little stdout fits the pipe.
+    let o = child.wait_with_output().unwrap();
+    assert!(next.is_none(), "not every question was asked\n{err}");
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    (o.status.code(), out, err)
+}
+
+/// `ask_secret` answers, long and too short to mask, go through the terminal
+/// prompter and appear on no output, report, event stream or log; `ask`
+/// answers are recorded.
+#[test]
+fn secret_answers_appear_in_no_output_or_report() {
+    let (long, short) = ("Zebra-Quokka-77", "q7Z");
+    let p = project("ask");
+    std::fs::write(
+        p.0.join("leak.rhai"),
+        format!(
+            r#"
+            let s = suite("ask");
+            s.test("signs in", #{{ interactive: true }}, |cx| {{
+                let password = cx.ask_secret("password?");
+                let pin = cx.ask_secret("pin?");
+                let code = cx.ask("code?");
+                if password != "{long}" || pin != "{short}" {{ throw "wrong answers"; }}
+                cx.log("code " + code + ", password " + password);
+            }});
+            s
+            "#
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--var",
+        "KEY=k",
+        "--json",
+        "out/report.json",
+        "--junit",
+        "out/junit.xml",
+        "--events",
+        "ndjson=out/events.ndjson",
+    ];
+    let answers = [("password?", long), ("pin?", short), ("code?", "c-42")];
+    let (code, out, err) = run_answering(&p.0, &args, &answers);
+    assert_eq!(code, Some(0), "{err}");
+
+    let read = |f: &str| std::fs::read_to_string(p.0.join("out").join(f)).unwrap();
+    let events = read("events.ndjson");
+    assert!(events.contains("code c-42, password ***"), "{events}");
+    let report = read("report.json");
+    assert!(report.contains("\"provided\""), "{report}");
+    assert!(report.contains("answer: c-42"), "{report}");
+    for text in [out, err, report, read("junit.xml"), events] {
+        assert!(!text.contains(long) && !text.contains(short), "{text}");
+    }
+}

@@ -85,14 +85,15 @@ fn py_unit_fn(f: Py<PyAny>) -> CtxFn<()> {
 }
 
 impl PyCtx {
-    /// `pause` / `confirm` without the GIL, so other Python threads go on.
+    /// `pause` / `confirm` / `ask` / `ask_secret` without the GIL, so other
+    /// Python threads go on. Returns the typed answer of an ask.
     fn prompt(
         &self,
         py: Python<'_>,
         kind: PromptKind,
         message: &str,
         timeout_ms: Option<u64>,
-    ) -> PyResult<()> {
+    ) -> PyResult<String> {
         let opts = timeout_ms.map_or(Value::Null, |ms| serde_json::json!({ "timeout_ms": ms }));
         py.detach(|| self.sync.prompt(kind, message, &opts))
             .map_err(|e| rt_err(&e))
@@ -339,12 +340,36 @@ impl PyCtx {
     #[pyo3(signature = (message, *, timeout_ms=None))]
     fn pause(&self, py: Python<'_>, message: &str, timeout_ms: Option<u64>) -> PyResult<()> {
         self.prompt(py, PromptKind::Pause, message, timeout_ms)
+            .map(drop)
     }
 
     /// Asks a person `question`; no raises with their note.
     #[pyo3(signature = (question, *, timeout_ms=None))]
     fn confirm(&self, py: Python<'_>, question: &str, timeout_ms: Option<u64>) -> PyResult<()> {
         self.prompt(py, PromptKind::Confirm, question, timeout_ms)
+            .map(drop)
+    }
+
+    /// Asks a person `question` and returns the text they typed; at the
+    /// terminal an empty line shows the keys to skip, fail or abort. The
+    /// answer is recorded, redacted. Raises like `pause`.
+    #[pyo3(signature = (question, *, timeout_ms=None))]
+    fn ask(&self, py: Python<'_>, question: &str, timeout_ms: Option<u64>) -> PyResult<String> {
+        self.prompt(py, PromptKind::Ask, question, timeout_ms)
+    }
+
+    /// Like `ask`, but read without echo. The answer is masked as a secret
+    /// in the run's output and recorded only as "provided"; a value under 4
+    /// characters is not masked where the test itself writes it. Raises
+    /// like `pause`.
+    #[pyo3(signature = (question, *, timeout_ms=None))]
+    fn ask_secret(
+        &self,
+        py: Python<'_>,
+        question: &str,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<String> {
+        self.prompt(py, PromptKind::AskSecret, question, timeout_ms)
     }
 
     /// The current TOTP code for an `otpauth://totp/...` enrollment URI.
