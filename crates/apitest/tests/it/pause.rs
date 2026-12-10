@@ -1,6 +1,7 @@
 //! `cx.pause`, `cx.confirm`, `cx.ask` and `cx.ask_secret` driven by a
 //! scripted prompter: each verdict, paused time and the deadline it extends,
-//! timeouts, redaction, secret answers and the script frontends.
+//! timeouts, redaction, secret answers, the script frontends and the Gherkin
+//! steps.
 
 use std::collections::VecDeque;
 use std::path::Path;

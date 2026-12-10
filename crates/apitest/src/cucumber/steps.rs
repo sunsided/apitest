@@ -195,7 +195,8 @@ impl Steps {
     }
 
     /// The generic library: actors, contract and raw requests, cleanups,
-    /// remembered values and response checks (see `docs/design/cucumber.md`).
+    /// remembered values, pauses for a person and response checks (see
+    /// `docs/design/cucumber.md`).
     ///
     /// # Panics
     ///
