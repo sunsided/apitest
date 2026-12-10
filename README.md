@@ -1169,8 +1169,10 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 | `a` | Run everything again |
 | `/` | Filter the tree by test name, like `--only` (Enter keeps it, Esc clears it) |
 | `t` | Cycle the right pane: detail, waterfall, slowest, percentiles per operation |
+| `b` | Pin the shown run as the baseline (in the runs pane: the selected run); again unpins |
 | `e` | Open the selected suite's file in `$VISUAL` or `$EDITOR` |
-| `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or scroll the detail pane, switch panes, fold suites |
+| `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or the runs pane or scroll the detail pane, switch panes, fold suites; `Enter` in the runs pane opens a run |
+| `Esc` | Back from an opened run to the live one |
 | `?` | Help |
 | `q` | Quit; during a run it waits for the run to finish |
 
@@ -1178,7 +1180,21 @@ A rerun is a fresh run of exactly the chosen tests (by harness id, so `create` d
 
 Every finished run, cancelled ones included, is written to the history directory as one JSON file named for its UTC end time, such as `20261119T145306.123Z-3f9a0c1e.json`. The default directory is `.apitest/runs/` next to `apitest.nova` (or in the current directory without one); `--history-dir DIR` moves it and `--no-history` writes nothing. The first run says where the files go, and the directory belongs in `.gitignore`. A file holds what `--json` would write, already masked, the request timings without headers or bodies, the failures' cause chains, and what makes two runs comparable: the run's fingerprint (a SHA-256 over endpoints, pinned spec hashes, timeouts, parallelism, tracing and variables, with secret variables counted by name only) with its readable inputs, the host, the selection and the set of suite names. A run with `--tags` is recorded as narrowed. The 50 newest files are kept; the file named in `pinned` is never pruned.
 
-Not built yet: a stop key, baselines (so no baseline deltas in the timing views) and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
+**Baselines.** Durations are compared with earlier runs. By default a test's baseline is the median of its durations in the last 5 comparable runs where it passed, and steps and requests work the same way. A comparable run is a full run (every test of the same set of suite names, no `--only`, no `--tags`, no rerun of picked tests) that wasn't cancelled, didn't crash and has the same fingerprint and host. Reruns and narrowed runs are compared with baselines but never become one. `b` pins one run as the baseline instead. It refuses a run that can't be one and says why, and `b` on the pinned run unpins it. The header says what the shown run is compared with: `vs median of 5`, `vs #13` (with what differs, such as `max_parallel 8 → 4` or `host ci-3`), or why there is no baseline (`no baseline · suite set changed`). A change shows only when it is more than 20 % **and** more than 20 ms. Both limits can be set in `apitest.nova`:
+
+```yaml
+# apitest.nova
+tui:
+  regression:
+    percent: 20
+    ms: 20
+```
+
+A changed test is marked `▲` or `▼` in the tree. The detail pane shows the whole delta of the test, its steps and its requests, as does the slowest view: `▲ +1.10 s (n=5)`, where `n` is how many runs the baseline rests on. A test that failed or was skipped in the pinned run shows `— failed in #13` instead.
+
+The **runs pane** below the timeline lists the run files, newest first, with their number, time, outcome, selection, fingerprint and host. `●` marks the pinned run, and unreadable files are listed with their reason. `Enter` opens a run in place of the live one, with its tree, failures and timings, until `Esc`. The test detail ends with the test's **history**: its durations over the kept runs as a sparkline, with its outcomes below.
+
+Not built yet: a stop key and watch mode. It needs a terminal on stdin and stdout and refuses to start under a coding agent (`APITEST_AGENT` set): use `apitest run --events ndjson` there. Tests that need a person are skipped, since the UI owns the terminal.
 
 ### One-off requests: `apitest call`
 
@@ -1281,7 +1297,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It writes every run to a history directory. Still to come: stopping a run (needs a cancellation token in the runner), baselines and deltas against earlier runs, watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. Still to come: stopping a run (needs a cancellation token in the runner), watch mode, and views for `call`, contract drift, load and variables. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License

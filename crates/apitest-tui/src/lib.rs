@@ -14,6 +14,7 @@
 //! ```
 
 mod app;
+mod baseline;
 mod driver;
 mod history;
 mod keys;
@@ -33,14 +34,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use apitest::config::Regression;
 use apitest::events::Event;
 use apitest::interactive::{InteractivePolicy, under_agent};
 use apitest::runner::RunConfig;
 use apitest::suite::Suite;
 
 use app::{Action, App};
+use baseline::Thresholds;
 use driver::{ActiveRun, Runner};
-use history::History;
 use terminal::{Console, Screen};
 
 /// How often the screen redraws without an event, for spinners and
@@ -71,6 +73,9 @@ pub struct Options {
     /// The `--tags` expression the suites were loaded with: runs of a
     /// tag-filtered set are recorded as narrowed, never as full runs.
     pub tags: Option<String>,
+    /// When a duration counts as changed against its baseline
+    /// (`tui.regression` in `apitest.nova`).
+    pub regression: Regression,
 }
 
 /// Fails unless stdin and stdout are terminals and no coding agent runs
@@ -129,7 +134,11 @@ fn prepare(opts: Options) -> Result<(App, Runner)> {
     }
 
     let mut app = App::new(base, opts.files);
-    app.history = opts.history.map(|dir| History { dir });
+    if let Some(dir) = opts.history {
+        let basis = opts.suites.iter().map(|s| s.name.clone()).collect();
+        app.with_history(dir, basis, Thresholds::from(&opts.regression));
+    }
+
     app.tags = opts.tags;
     Ok((app, Runner::new(opts.suites, cfg)))
 }
@@ -314,6 +323,7 @@ mod tests {
             files: [("s".to_string(), PathBuf::from("s.rhai"))].into(),
             history: None,
             tags: None,
+            regression: Regression::default(),
         }
     }
 
@@ -463,6 +473,66 @@ mod tests {
             let run: history::RunFile = serde_json::from_str(&text).unwrap();
             assert_eq!(run.chains["s"].tests["s::leaks"], ["login", "refused ***"]);
             assert_eq!(run.outcome, RunOutcome::Failed);
+        }
+    }
+
+    /// With runs in the history: the runs pane lists them newest first,
+    /// an unreadable one with its reason; `b` pins the selected run and the
+    /// header compares with it, `Enter` opens a run until `Esc`, and a
+    /// second `b` unpins. Starting a run closes an opened one, so `q`
+    /// during it still waits for it.
+    #[tokio::test]
+    async fn the_runs_pane_pins_and_opens_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("runs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("20000101T000000.000Z-00000000.json"), "{").unwrap();
+        let suite = Suite::new("s").test("slow", |_cx| async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
+        });
+        let mut opts = options(vec![suite]);
+        opts.history = Some(dir.clone());
+        let tab = code(KeyCode::Tab);
+        let mut console = Scripted::new(&[
+            ("passed    all", key('a')),
+            ("#3   ", tab),
+            ("", tab),
+            ("", key('j')),
+            ("", key('j')),
+            ("", code(KeyCode::Enter)),
+            ("#1 is unreadable: not JSON", key('k')),
+            ("", key('b')),
+            ("pinned #2 as the baseline", code(KeyCode::Enter)),
+            ("opened, Esc returns", code(KeyCode::Esc)),
+            ("vs #2", key('b')),
+            ("unpinned #2", code(KeyCode::Enter)),
+            ("opened, Esc returns", key('a')),
+            ("running", key('q')),
+            // Never shown: the loop must end without this key.
+            ("never", key('x')),
+        ]);
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert!(app.done());
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
+        assert_eq!(app.run.number, 4);
+        assert_eq!(history::run_files(&dir).unwrap().len(), 4);
+        assert_eq!(history::pinned(&dir), None);
+        for shown in [
+            "no baseline · no earlier runs",
+            "vs median of 1",
+            "pinned #2 is this run",
+            "#1   01-01 00:00:00 unreadable: not JSON",
+            "#2   ",
+            "passed    all",
+            "● #2",
+            "▸ #2",
+            "run #2 · passed · 1/1",
+            "quitting once the run finished",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
         }
     }
 

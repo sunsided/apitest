@@ -8,6 +8,8 @@ use hdrhistogram::Histogram;
 
 use apitest::events::{Event, RequestEvent, StepId};
 
+use crate::baseline::{Counter, Key};
+
 /// What the right pane of the Run tab shows; `t` cycles through them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum View {
@@ -46,6 +48,8 @@ pub(crate) struct Timed {
     /// The test it ran in, or the scope path outside a test; empty when
     /// unknown.
     pub(crate) owner: String,
+    /// How many of the same kind and name ended before it in its owner.
+    pub(crate) nth: usize,
 }
 
 /// Latency statistics of one operation, in ms.
@@ -74,6 +78,8 @@ pub(crate) struct Timings {
     timed: Vec<Timed>,
     /// Request latencies in µs, by operation.
     ops: BTreeMap<String, Histogram<u64>>,
+    /// Counts `owner`, kind and name, for [`Timed::nth`].
+    nth: Counter,
 }
 
 impl Timings {
@@ -87,12 +93,7 @@ impl Timings {
             }
             Event::StepFinished { step, ms, .. } => {
                 if let Some((owner, name)) = self.started.remove(step) {
-                    self.timed.push(Timed {
-                        ms: *ms,
-                        kind: "step",
-                        name,
-                        owner,
-                    });
+                    self.push(*ms, "step", name, owner);
                 }
             }
             Event::Request(r) => self.request(r),
@@ -107,12 +108,28 @@ impl Timings {
         let h = self.ops.entry(key).or_insert_with(histogram);
         // Above the histogram's one-hour bound a latency is left out.
         let _ = h.record(micros(r.ms));
+        self.push(r.ms, "request", name, r.test.clone().unwrap_or_default());
+    }
+
+    /// Adds a finished step or request.
+    fn push(&mut self, ms: f64, kind: &'static str, name: String, owner: String) {
+        let nth = self.nth.next(&format!("{owner}\n{kind}\n{name}"));
         self.timed.push(Timed {
-            ms: r.ms,
-            kind: "request",
+            ms,
+            kind,
             name,
-            owner: r.test.clone().unwrap_or_default(),
+            owner,
+            nth,
         });
+    }
+
+    /// The baseline key of `t`.
+    pub(crate) fn key(t: &Timed) -> Key {
+        let (owner, name) = (t.owner.clone(), t.name.clone());
+        match t.kind {
+            "step" => Key::Step(owner, name, t.nth),
+            _ => Key::Request(owner, name, t.nth),
+        }
     }
 
     /// The `n` slowest steps and requests, slowest first.

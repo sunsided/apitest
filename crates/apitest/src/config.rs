@@ -18,6 +18,8 @@
 //!   - suites/billing.js
 //! user_agent: my-api-tests/1.0
 //! interactive: skip           # ask, skip or fail; the flags and APITEST_INTERACTIVE win
+//! tui:
+//!   regression: { percent: 20, ms: 20 }   # when `apitest tui` flags a duration change
 //! tracing:
 //!   formats: [w3c, xray]
 //!   scope: test
@@ -152,6 +154,27 @@ pub enum Stale {
     Fail,
 }
 
+/// Settings of `apitest tui` (`tui:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiConfig {
+    /// When a duration counts as changed against its baseline.
+    pub regression: Regression,
+}
+
+/// When `apitest tui` shows a duration as changed against its baseline
+/// (`tui.regression`): only if it differs by more than `percent` **and** by
+/// more than `ms`, so a 3 ms request that takes 5 ms isn't flagged. Unset
+/// fields keep the defaults, 20 % and 20 ms.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Regression {
+    /// The relative change, in percent of the baseline.
+    pub percent: Option<u32>,
+    /// The absolute change, in milliseconds.
+    pub ms: Option<u32>,
+}
+
 /// The contents of `apitest.nova`. Every field is optional; unset fields keep
 /// the [`RunConfig`] defaults when applied with [`ProjectConfig::apply`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,6 +236,8 @@ pub struct ProjectConfig {
     /// `run.interactive = InteractivePolicy::from_process(flag, project.interactive)?`
     /// (see [`InteractivePolicy::from_process`](crate::interactive::InteractivePolicy::from_process)).
     pub interactive: Option<crate::interactive::InteractivePolicy>,
+    /// Settings of `apitest tui`.
+    pub tui: TuiConfig,
     /// Directory the file was loaded from; relative paths resolve against it.
     #[serde(skip)]
     pub root: PathBuf,
@@ -691,10 +716,29 @@ auth:
         );
     }
 
+    /// `tui.regression` reads partly set; what is left out stays unset.
+    #[test]
+    fn tui_regression_thresholds() {
+        let cfg =
+            ProjectConfig::parse("tui:\n  regression:\n    ms: 50\n", "apitest.nova").unwrap();
+        assert_eq!(
+            cfg.tui.regression,
+            Regression {
+                percent: None,
+                ms: Some(50)
+            }
+        );
+        assert_eq!(ProjectConfig::default().tui, TuiConfig::default());
+        let err = ProjectConfig::parse("tui:\n  regression:\n    percent: -1\n", "apitest.nova")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tui.regression.percent"), "{err}");
+    }
+
     #[test]
     fn older_schema_versions_still_load() {
         for version in [
-            "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6",
+            "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7",
         ] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();

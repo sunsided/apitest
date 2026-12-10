@@ -26,6 +26,12 @@ pub(crate) struct RunInfo {
     pub(crate) skipped: usize,
     /// Ids of the tests counted in `finished`.
     seen: HashSet<String>,
+    /// The run's fingerprint, once it started.
+    pub(crate) fingerprint: Option<String>,
+    /// What went into the fingerprint, readable.
+    pub(crate) fingerprint_inputs: Vec<(String, String)>,
+    /// The host it runs on, once it started.
+    pub(crate) host: Option<String>,
 }
 
 impl RunInfo {
@@ -53,8 +59,17 @@ impl RunInfo {
     /// Folds `event`, received `at`, in.
     pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
         match event {
-            Event::RunStarted { suites, .. } => {
+            Event::RunStarted {
+                suites,
+                fingerprint,
+                fingerprint_inputs,
+                host,
+                ..
+            } => {
                 self.planned = suites.iter().map(|s| s.tests.len()).sum();
+                self.fingerprint = Some(fingerprint.clone());
+                self.fingerprint_inputs.clone_from(fingerprint_inputs);
+                self.host = Some(host.clone());
             }
             Event::TestFinished { report, .. } => self.count(report),
             // Tests skipped with their suite's setup have no `TestFinished`.

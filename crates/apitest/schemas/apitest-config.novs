@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.7
+@schema apitest-config@0.2.8
 @root Config
 
 record Config:
@@ -55,6 +55,17 @@ record Config:
   # Default: ask with a terminal and no CI or coding agent, else skip.
   # --interactive / --skip-interactive and APITEST_INTERACTIVE win.
   interactive?: Interactive
+  # Settings of `apitest tui`.
+  tui?: Tui
+
+record Tui:
+  # When a duration counts as changed against its baseline: by more than
+  # `percent` and by more than `ms`. Default: 20 % and 20 ms.
+  regression?: Regression
+
+record Regression:
+  percent?: u32
+  ms?: u32
 
 record SigningKey:
   # ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha512,

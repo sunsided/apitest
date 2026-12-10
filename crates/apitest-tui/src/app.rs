@@ -1,18 +1,19 @@
 //! The UI's state and what keys and events do to it, without a terminal.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use apitest::events::{Event, RunOutcome};
 use apitest::runner::Selection;
 
+use crate::baseline::{Baselines, Shown, Thresholds, unusable};
 use crate::driver::RunResult;
-use crate::history::{History, RecordedSelection, Recorder};
+use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::model::RunInfo;
-use crate::run_tab::{Request, RunTab};
+use crate::run_tab::{Focus, Request, RunTab};
 use crate::timings::Timings;
 use crate::tree::Tree;
 
@@ -40,6 +41,19 @@ pub(crate) struct App {
     pub(crate) tags: Option<String>,
     /// Builds the current run's file, while history is on.
     recorder: Option<Recorder>,
+    /// The history's run files; none while history is off.
+    pub(crate) runs: Runs,
+    /// The names of the loaded suites: a full run covers exactly these.
+    basis: BTreeSet<String>,
+    /// When a duration counts as changed.
+    pub(crate) thresholds: Thresholds,
+    /// What the shown run is compared with.
+    pub(crate) baselines: Baselines,
+    /// The run file of the live run, once it is written.
+    live_file: Option<String>,
+    /// The run file shown instead of the live run, and the live run's
+    /// state meanwhile.
+    opened: Option<(String, Box<Live>)>,
     /// The current or last run.
     pub(crate) run: RunInfo,
     /// Every suite and test seen, as of its latest run.
@@ -61,6 +75,17 @@ pub(crate) struct App {
     quit: bool,
 }
 
+/// The live run's state while an opened run replaces it on screen.
+#[derive(Debug)]
+struct Live {
+    /// Its status.
+    run: RunInfo,
+    /// Its suites and tests.
+    tree: Tree,
+    /// Its timings.
+    timings: Timings,
+}
+
 impl App {
     /// The state before the first run, which runs `base`, of suites
     /// loaded from `files`.
@@ -71,6 +96,12 @@ impl App {
             history: None,
             tags: None,
             recorder: None,
+            runs: Runs::default(),
+            basis: BTreeSet::new(),
+            thresholds: Thresholds::default(),
+            baselines: Baselines::default(),
+            live_file: None,
+            opened: None,
             run: RunInfo::default(),
             tree: Tree::default(),
             timings: Timings::default(),
@@ -81,6 +112,21 @@ impl App {
             notice: None,
             quit: false,
         }
+    }
+
+    /// Turns history on: runs are written to `dir` and compared with the
+    /// full runs there of the suites `basis`, by `thresholds`.
+    pub(crate) fn with_history(
+        &mut self,
+        dir: PathBuf,
+        basis: BTreeSet<String>,
+        thresholds: Thresholds,
+    ) {
+        self.runs = Runs::load(&dir);
+        self.history = Some(History { dir });
+        self.basis = basis;
+        self.thresholds = thresholds;
+        self.tab.runs_pane = true;
     }
 
     /// Whether the UI should close.
@@ -102,6 +148,10 @@ impl App {
             return Action::None;
         }
 
+        if self.tab.focus == Focus::Runs && !self.tab.typing && self.runs_key(key) {
+            return Action::None;
+        }
+
         match self.tab.on_key(key, &mut self.tree) {
             Request::None => {}
             Request::Run(select) => return self.rerun(select),
@@ -111,6 +161,8 @@ impl App {
                 KeyCode::Char('q') => self.request_quit(),
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Char('a') => return self.rerun(self.base.clone()),
+                KeyCode::Char('b') => self.pin(self.shown_file().as_deref()),
+                KeyCode::Esc => self.close(),
                 _ => {}
             },
         }
@@ -149,9 +201,15 @@ impl App {
         Action::Run(select)
     }
 
-    /// A run was started `at`.
+    /// A run was started `at`. An opened run makes room for it.
     pub(crate) fn run_started(&mut self, at: Instant) {
+        self.close();
         self.run.start(at);
+        if self.history.is_some() {
+            self.run.number = self.runs.next_number();
+        }
+
+        self.live_file = None;
         self.tree.start(at);
         self.timings = Timings::default();
         self.notice = None;
@@ -171,6 +229,10 @@ impl App {
         self.run.on_event(event, at);
         self.tree.on_event(event, at);
         self.timings.on_event(event);
+        if matches!(event, Event::RunStarted { .. }) {
+            self.compare();
+        }
+
         if let Event::RunFinished { outcome, .. } = event {
             self.tree.end();
             if let RunOutcome::Crashed { message } = outcome {
@@ -219,17 +281,196 @@ impl App {
         };
 
         let said = match history.record(file, SystemTime::now()) {
-            Ok(true) => format!(
-                "runs are kept in {} (--no-history turns this off)",
-                history.shown().display()
-            ),
-            Ok(false) => return,
+            Ok(w) => {
+                self.runs.refresh(&history.dir);
+                if let Some(e) = self.runs.get(&w.name) {
+                    self.run.number = e.number;
+                }
+
+                self.live_file = Some(w.name);
+                if !w.created {
+                    return;
+                }
+
+                format!(
+                    "runs are kept in {} (--no-history turns this off)",
+                    history.shown().display()
+                )
+            }
             Err(e) => format!("history not written: {e}"),
         };
         self.notice = Some(match self.notice.take() {
             Some(n) => format!("{n}; {said}"),
             None => said,
         });
+    }
+
+    /// A key in the runs pane: `↑` `↓` select a run, `Enter` opens it,
+    /// `b` pins or unpins it. Returns whether the key was one of these.
+    fn runs_key(&mut self, key: KeyEvent) -> bool {
+        let last = self.runs.entries.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.tab.run_row = self.tab.run_row.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.tab.run_row = (self.tab.run_row + 1).min(last);
+            }
+            KeyCode::Enter => {
+                if let Some(name) = self.run_at_row() {
+                    self.open(&name);
+                }
+            }
+            KeyCode::Char('b') => self.pin(self.run_at_row().as_deref()),
+            _ => return false,
+        }
+
+        true
+    }
+
+    /// The file of the runs pane's selected row; the pane lists the newest
+    /// first.
+    fn run_at_row(&self) -> Option<String> {
+        let e = self.runs.entries.iter().rev().nth(self.tab.run_row)?;
+        Some(e.name.clone())
+    }
+
+    /// The file of the shown run: the opened one, or the live run's once
+    /// it is written.
+    fn shown_file(&self) -> Option<String> {
+        match &self.opened {
+            Some((name, _)) => Some(name.clone()),
+            None => self.live_file.clone(),
+        }
+    }
+
+    /// `Enter` in the runs pane: shows run file `name` in place of the
+    /// live run, until `Esc`. Not during a run, and not an unreadable file.
+    fn open(&mut self, name: &str) {
+        if self.run.running() {
+            self.notice = Some("a run is in progress".into());
+            return;
+        }
+
+        let Some(Entry {
+            number, run: file, ..
+        }) = self.runs.get(name)
+        else {
+            return;
+        };
+        let file = match file {
+            Ok(f) => f,
+            Err(why) => {
+                self.notice = Some(format!("#{number} is unreadable: {why}"));
+                return;
+            }
+        };
+
+        let (mut run, mut tree, mut timings) =
+            (RunInfo::default(), Tree::default(), Timings::default());
+        let at = Instant::now();
+        run.start(at);
+        run.number = *number;
+        tree.start(at);
+        for e in file.events() {
+            // The header shows the run's duration.
+            let at = match &e {
+                Event::RunFinished { ms, .. } => at + Duration::from_secs_f64(ms.max(0.0) / 1000.0),
+                _ => at,
+            };
+            run.on_event(&e, at);
+            tree.on_event(&e, at);
+            timings.on_event(&e);
+        }
+        tree.end();
+
+        let live = Live {
+            run: std::mem::replace(&mut self.run, run),
+            tree: std::mem::replace(&mut self.tree, tree),
+            timings: std::mem::replace(&mut self.timings, timings),
+        };
+        // Opening another run keeps the live run stashed, not the first one.
+        let live = match self.opened.take() {
+            Some((_, first)) => first,
+            None => Box::new(live),
+        };
+        self.opened = Some((name.to_string(), live));
+        self.compare();
+    }
+
+    /// `Esc`: back from an opened run to the live one.
+    fn close(&mut self) {
+        if let Some((_, live)) = self.opened.take() {
+            let Live { run, tree, timings } = *live;
+            (self.run, self.tree, self.timings) = (run, tree, timings);
+            self.compare();
+        }
+    }
+
+    /// The name of the opened run file, if one is shown.
+    pub(crate) fn opened(&self) -> Option<&str> {
+        self.opened.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// `b`: pins run file `name` as the baseline, or unpins it if it is
+    /// pinned; refuses a run that can't be one and says why.
+    fn pin(&mut self, name: Option<&str>) {
+        let Some(history) = &self.history else {
+            self.notice = Some("history is off (--no-history)".into());
+            return;
+        };
+        let Some(Entry { number, run, .. }) = name.and_then(|n| self.runs.get(n)) else {
+            self.notice = Some("this run has no file yet".into());
+            return;
+        };
+
+        let number = *number;
+        let unpin = self.runs.pinned.as_deref() == name;
+        let refused = match run {
+            _ if unpin => None,
+            Err(why) => Some(format!("it is unreadable: {why}")),
+            Ok(run) => unusable(run, &self.basis),
+        };
+        if let Some(why) = refused {
+            self.notice = Some(format!("#{number} can't be the baseline: {why}"));
+            return;
+        }
+
+        let target = if unpin { None } else { name };
+        let said = match history::pin(&history.dir, target) {
+            Ok(()) if unpin => format!("unpinned #{number}"),
+            Ok(()) => format!("pinned #{number} as the baseline"),
+            Err(e) => format!("pin not changed: {e}"),
+        };
+        self.runs.refresh(&history.dir);
+        self.notice = Some(said);
+        self.compare();
+    }
+
+    /// Picks the shown run's baselines anew.
+    fn compare(&mut self) {
+        if self.history.is_none() {
+            return;
+        }
+
+        let opened = self.opened().and_then(|n| self.runs.get(n));
+        let shown = match opened {
+            Some(Entry {
+                name, run: Ok(f), ..
+            }) => Shown {
+                name: Some(name),
+                fingerprint: f.fingerprint.as_deref(),
+                inputs: &f.fingerprint_inputs,
+                host: f.host.as_deref(),
+            },
+            _ => Shown {
+                name: self.live_file.as_deref(),
+                fingerprint: self.run.fingerprint.as_deref(),
+                inputs: &self.run.fingerprint_inputs,
+                host: self.run.host.as_deref(),
+            },
+        };
+        self.baselines = Baselines::of(&self.runs, &self.basis, &shown);
     }
 }
 
@@ -311,6 +552,46 @@ pub(crate) mod tests {
             app.notice.as_deref(),
             Some("no test failed in its latest run")
         );
+    }
+
+    /// `b` without history, without a run file, and on a run that can't be
+    /// a baseline each leave a notice and pin nothing.
+    #[test]
+    fn b_refuses_what_it_cannot_pin() {
+        let mut app = App::new(Selection::All, HashMap::new());
+        app.on_key(key('b'));
+        assert_eq!(app.notice.as_deref(), Some("history is off (--no-history)"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut partial = crate::baseline::tests::run("4", 1.0);
+        partial.selection = RecordedSelection::Exact(BTreeSet::new());
+        let history = History {
+            dir: tmp.path().to_path_buf(),
+        };
+        history.record(partial, SystemTime::now()).unwrap();
+        app.with_history(
+            history.dir,
+            crate::baseline::tests::basis(),
+            Thresholds::default(),
+        );
+        app.on_key(key('b'));
+        assert_eq!(app.notice.as_deref(), Some("this run has no file yet"));
+
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        app.on_key(key('b'));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("#1 can't be the baseline: not a full run: selected tests only")
+        );
+        assert_eq!(app.runs.pinned, None);
+
+        // Back to the tree; `Esc` without an opened run does nothing.
+        app.on_key(KeyEvent::from(KeyCode::BackTab));
+        app.on_key(KeyEvent::from(KeyCode::BackTab));
+        assert_eq!(app.tab.focus, Focus::Tree);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.opened(), None);
     }
 
     #[test]

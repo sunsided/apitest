@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::run::{duration, float, truncate};
+use crate::app::App;
 use crate::timings::Timings;
 use crate::tree::TestNode;
 
@@ -18,6 +19,9 @@ const LABEL: usize = 28;
 
 /// Width of a duration column: `1234 ms`, `12.34 s`.
 const DURATION: usize = 8;
+
+/// Width of the delta column: `▲ +1.10 s (n=5)`.
+const DELTA: usize = 16;
 
 /// One bar of the waterfall.
 struct Bar {
@@ -168,24 +172,35 @@ fn bar_line(b: &Bar, label: usize, axis: &Axis) -> Line<'static> {
     ])
 }
 
-/// The run's slowest steps and requests, slowest first: duration, kind,
-/// name and, where the pane `width` leaves room, the test it ran in.
-pub(super) fn slowest(t: &Timings, width: usize) -> Vec<Line<'static>> {
-    let rows = t.slowest(SLOWEST);
+/// The run's slowest steps and requests, slowest first: duration, with
+/// history on the delta to the baseline, kind, name and, where the pane
+/// `width` leaves room, the test it ran in.
+pub(super) fn slowest(app: &App, width: usize) -> Vec<Line<'static>> {
+    let rows = app.timings.slowest(SLOWEST);
     if rows.is_empty() {
         return vec![Line::from("no steps or requests yet").dim()];
     }
 
     rows.into_iter()
         .map(|r| {
-            let what = format!("{:>DURATION$}  {:<7}  {}", duration(r.ms), r.kind, r.name);
-            let room = width.saturating_sub(what.width() + 2);
+            let mut spans = vec![Span::raw(format!("{:>DURATION$}  ", duration(r.ms)))];
+            if app.history.is_some() {
+                let d = super::history::delta(app, &Timings::key(r), r.ms);
+                let d = d.unwrap_or_default();
+                let pad = DELTA.saturating_sub(d.width());
+                spans.extend([d, Span::raw(" ".repeat(pad + 2))]);
+            }
+
+            let what = format!("{:<7}  {}", r.kind, r.name);
+            let used: usize = spans.iter().map(Span::width).sum::<usize>() + what.width();
+            let room = width.saturating_sub(used + 2);
             let owner = if room > 1 {
                 truncate(&r.owner, room)
             } else {
                 String::new()
             };
-            Line::from(vec![Span::raw(what), Span::raw(format!("  {owner}")).dim()])
+            spans.extend([Span::raw(what), Span::raw(format!("  {owner}")).dim()]);
+            Line::from(spans)
         })
         .collect()
 }

@@ -16,6 +16,7 @@ use crate::app::App;
 use crate::keys;
 use crate::model::RunInfo;
 
+mod history;
 mod run;
 mod timings;
 
@@ -28,7 +29,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     ])
     .areas(f.area());
 
-    draw_header(f, header, &app.run, now);
+    draw_header(f, header, app, now);
     run::draw(f, body, app, now);
     draw_footer(f, footer, app);
     if app.help {
@@ -36,12 +37,21 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     }
 }
 
-/// The tab bar on the left, the run's status on the right.
-fn draw_header(f: &mut Frame, area: Rect, run: &RunInfo, now: Instant) {
+/// The tab bar on the left; on the right the shown run's status, what it
+/// is compared with, and whether it is an opened one.
+fn draw_header(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     let tabs = Line::from(vec![" apitest  ".bold(), "[Run]".reversed()]);
     f.render_widget(Paragraph::new(tabs), area);
-    let status = Line::from(run_status(run, now)).right_aligned();
-    f.render_widget(Paragraph::new(status), area);
+    let mut status = run_status(&app.run, now);
+    if !app.baselines.label.is_empty() {
+        status.push(Span::raw(format!("· {} ", app.baselines.label)).dim());
+    }
+
+    if app.opened().is_some() {
+        status.push(Span::raw("· opened, Esc returns ").yellow());
+    }
+
+    f.render_widget(Paragraph::new(Line::from(status).right_aligned()), area);
 }
 
 /// `run #2 · failed · 7/7 · 1 failed · 4.1 s`, coloured by how it ended.
@@ -139,12 +149,12 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lines[11],
-            " r rerun · f failed · a all · / filter · t timings · e edit · ? help · q quit"
+            " r rerun · f failed · a all · / filter · t timings · b baseline · e edit · ? help · q quit"
         );
 
         app.on_event(&finished(RunOutcome::Passed), later);
         app.on_key(key('?'));
-        let shown = screen(&app, later + Duration::from_secs(9), 100, 16);
+        let shown = screen(&app, later + Duration::from_secs(9), 100, 20);
         assert!(shown.contains("run #1 · passed · 0/0 · 1.2 s"), "{shown}");
         assert!(
             shown.contains("│q          Quit. During a run it waits for the run to finish"),
@@ -209,6 +219,6 @@ pub(crate) mod tests {
 │void_invoice                            ███││                                                     │
 │refund                                     ││                                                     │
 └───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
- r rerun · f failed · a all · / filter · t timings · e edit · ? help · q quit
+ r rerun · f failed · a all · / filter · t timings · b baseline · e edit · ? help · q quit
 ";
 }
