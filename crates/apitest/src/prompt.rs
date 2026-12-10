@@ -641,7 +641,7 @@ mod tests {
     /// waits for a person.
     #[tokio::test]
     async fn the_terminal_prompter_fails_when_stdin_is_closed() {
-        if std::env::var_os("NEXTEST").is_none() || std::io::stdin().is_terminal() {
+        if std::env::var_os("NEXTEST_RUN_ID").is_none() || std::io::stdin().is_terminal() {
             return;
         }
 
