@@ -11,6 +11,7 @@
 //! [`TestReport::paused_ms`]: crate::report::TestReport::paused_ms
 
 use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,29 +89,44 @@ impl Prompter for TerminalPrompter {
     fn ask(&self, prompt: Prompt) -> BoxFut<Verdict> {
         Box::pin(async move {
             drain_typed_ahead().await;
-            eprint!("{}", render(&prompt));
-            loop {
-                let Some(line) = read_line().await else {
-                    bail!("no answer: end of input");
-                };
-                match key(&line) {
-                    Key::Answer(Verdict::Fail(_)) => {
-                        eprint!("   note (optional): ");
-                        let note = read_line().await.unwrap_or_default();
-                        let note = note.trim();
-                        return Ok(Verdict::Fail((!note.is_empty()).then(|| note.to_string())));
-                    }
-                    Key::Answer(verdict) => return Ok(verdict),
-                    Key::Reask => eprint!("{}", render(&prompt)),
-                    Key::LastResponse => {
-                        let last = prompt.last_response.as_deref();
-                        eprintln!("{}", last.unwrap_or("   (no response yet)"));
-                        eprint!("{}", menu(prompt.kind));
-                    }
-                    Key::Unknown => eprint!("{}", menu(prompt.kind)),
-                }
-            }
+            answer(&prompt, read_line, &mut std::io::stderr()).await
         })
+    }
+}
+
+/// Shows `prompt` on `out` and reads answers from `next_line` (`None` at the
+/// end of input) until the person decided: the terminal prompt's loop.
+///
+/// # Errors
+///
+/// Fails at the end of input, before a decision, and when `out` cannot be
+/// written.
+async fn answer<F, Fut>(prompt: &Prompt, mut next_line: F, out: &mut impl Write) -> Result<Verdict>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    write!(out, "{}", render(prompt))?;
+    loop {
+        let Some(line) = next_line().await else {
+            bail!("no answer: end of input");
+        };
+        match key(&line) {
+            Key::Answer(Verdict::Fail(_)) => {
+                write!(out, "   note (optional): ")?;
+                let note = next_line().await.unwrap_or_default();
+                let note = note.trim();
+                return Ok(Verdict::Fail((!note.is_empty()).then(|| note.to_string())));
+            }
+            Key::Answer(verdict) => return Ok(verdict),
+            Key::Reask => write!(out, "{}", render(prompt))?,
+            Key::LastResponse => {
+                let last = prompt.last_response.as_deref();
+                writeln!(out, "{}", last.unwrap_or("   (no response yet)"))?;
+                write!(out, "{}", menu(prompt.kind))?;
+            }
+            Key::Unknown => write!(out, "{}", menu(prompt.kind))?,
+        }
     }
 }
 
@@ -505,6 +521,133 @@ fn ending(e: &anyhow::Error, label: &str) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::io::IsTerminal;
+
+    /// A pause in test `people::check` with `last_response`.
+    fn pause(last_response: Option<&str>) -> Prompt {
+        Prompt {
+            kind: PromptKind::Pause,
+            test: "people::check".into(),
+            step: None,
+            message: "Look.".into(),
+            last_response: last_response.map(Into::into),
+        }
+    }
+
+    /// Runs the answer loop for `prompt` on the typed `lines`, then end of
+    /// input; returns the result and what was written.
+    fn answer_lines(prompt: &Prompt, lines: &[&str]) -> (Result<Verdict>, String) {
+        let mut lines: VecDeque<String> = lines.iter().map(|l| (*l).to_string()).collect();
+        let mut out = Vec::new();
+        let next_line = || {
+            let line = lines.pop_front();
+            async move { line }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let verdict = rt.block_on(answer(prompt, next_line, &mut out));
+        (verdict, String::from_utf8(out).unwrap())
+    }
+
+    /// Enter, `s` and `a` decide at once, after the prompt was shown.
+    #[test]
+    fn keys_decide() {
+        for (line, expected) in [
+            ("", Verdict::Continue),
+            ("s", Verdict::Skip),
+            ("A", Verdict::Abort),
+        ] {
+            let (verdict, out) = answer_lines(&pause(None), &[line, "never read"]);
+            assert_eq!(verdict.unwrap(), expected, "{line:?}");
+            assert!(out.contains("people::check"), "{out}");
+            assert!(out.ends_with("[a] abort run\n   > "), "{out}");
+        }
+    }
+
+    /// A fail note is trimmed; a blank note or none at all is `None`.
+    #[test]
+    fn fail_notes_are_trimmed_and_blank_ones_dropped() {
+        let cases: [(&[&str], Option<&str>); 3] = [
+            (&["f", "  wrong total  "], Some("wrong total")),
+            (&["no", "   "], None),
+            (&["n"], None),
+        ];
+        for (lines, note) in cases {
+            let (verdict, out) = answer_lines(&pause(None), lines);
+            assert_eq!(
+                verdict.unwrap(),
+                Verdict::Fail(note.map(Into::into)),
+                "{lines:?}"
+            );
+            assert!(out.ends_with("   note (optional): "), "{out}");
+        }
+    }
+
+    /// `r` shows the prompt again, an unknown key the menu, and the loop
+    /// still takes the answer after them.
+    #[test]
+    fn reask_and_unknown_keys_keep_asking() {
+        let (verdict, out) = answer_lines(&pause(None), &["r", "what", "c"]);
+        assert_eq!(verdict.unwrap(), Verdict::Continue);
+        assert_eq!(out.matches("people::check").count(), 2, "{out}");
+        assert_eq!(out.matches("[Enter] continue").count(), 3, "{out}");
+    }
+
+    /// `l` shows the last response, or says there is none, then the menu.
+    #[test]
+    fn last_response_is_shown_on_request() {
+        let (verdict, out) = answer_lines(&pause(Some("   GET /echo → 200\nhi")), &["l", "y"]);
+        assert_eq!(verdict.unwrap(), Verdict::Continue);
+        assert!(
+            out.contains("   GET /echo → 200\nhi\n   [Enter] continue"),
+            "{out}"
+        );
+
+        let (_, out) = answer_lines(&pause(None), &["l", ""]);
+        assert!(
+            out.contains("   (no response yet)\n   [Enter] continue"),
+            "{out}"
+        );
+    }
+
+    /// End of input before a decision is an error.
+    #[test]
+    fn end_of_input_is_an_error() {
+        let (verdict, _) = answer_lines(&pause(None), &["x"]);
+        let e = verdict.unwrap_err();
+        assert!(e.to_string().contains("end of input"), "{e}");
+    }
+
+    /// A confirm shows its own mark and yes/no menu.
+    #[test]
+    fn confirms_ask_yes_or_no() {
+        let prompt = Prompt {
+            kind: PromptKind::Confirm,
+            ..pause(None)
+        };
+        let (verdict, out) = answer_lines(&prompt, &["?", "yes"]);
+        assert_eq!(verdict.unwrap(), Verdict::Continue);
+        assert!(out.starts_with("\n?  people::check\n"), "{out}");
+        assert_eq!(out.matches("[Enter/y] yes  [n] no…").count(), 2, "{out}");
+    }
+
+    /// The terminal prompter reads the process's stdin, which nextest
+    /// closes: the first prompt fails at end of input and so does the next,
+    /// at once. Only under nextest, so `cargo test` at a terminal never
+    /// waits for a person.
+    #[tokio::test]
+    async fn the_terminal_prompter_fails_when_stdin_is_closed() {
+        if std::env::var_os("NEXTEST").is_none() || std::io::stdin().is_terminal() {
+            return;
+        }
+
+        for _ in 0..2 {
+            let e = TerminalPrompter.ask(pause(None)).await.unwrap_err();
+            assert!(e.to_string().contains("end of input"), "{e}");
+        }
+    }
 
     #[test]
     fn keys() {

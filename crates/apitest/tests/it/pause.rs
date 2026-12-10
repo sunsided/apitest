@@ -296,3 +296,115 @@ async fn notes_and_last_responses_are_redacted() {
     assert!(outcome.contains("saw *** in the mail"), "{outcome}");
     assert!(!format!("{report:?}").contains("hunter2"));
 }
+
+/// Two pauses at once in one test both get asked, one after the other,
+/// and both are recorded.
+#[tokio::test]
+async fn concurrent_pauses_take_turns() {
+    let (cfg, seen) = cfg_with(vec![Verdict::Continue, Verdict::Continue]);
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        let (a, b) = tokio::join!(cx.pause("first"), cx.pause("second"));
+        a.and(b)
+    });
+    let report = run_suite(&suite, &cfg).await;
+    let t = only(&report);
+    assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let pauses = t.steps.iter().filter(|s| s.name.starts_with("pause: "));
+    assert_eq!(pauses.count(), 2, "{t:?}");
+}
+
+/// A long last response is cut, and the cut is marked.
+#[tokio::test]
+async fn long_last_responses_are_cut() {
+    let (cfg, seen) = cfg_with(vec![Verdict::Continue]);
+    let server = apitest::TestServer::axum(
+        axum::Router::new().route("/long", axum::routing::get(|| async { "x".repeat(3000) })),
+    )
+    .await
+    .unwrap();
+    let cfg = RunConfig {
+        base_url: server.base_url(),
+        ..cfg
+    };
+    let suite = Suite::new("people").test_with("check", TestOpts::interactive(), |cx| async move {
+        cx.request("GET", "/long").send().await?;
+        cx.pause("look").await
+    });
+    let report = run_suite(&suite, &cfg).await;
+    assert_eq!(only(&report).outcome, Outcome::Passed);
+    let last = seen.lock().unwrap()[0].last_response.clone().unwrap();
+    assert!(last.ends_with(&format!("{}…", "x".repeat(2000))), "{last}");
+}
+
+/// Bad prompt options fail the script's test before anyone is asked.
+#[tokio::test]
+async fn scripts_refuse_bad_prompt_options() {
+    let (cfg, seen) = cfg_with(vec![]);
+    let src = r#"
+        let s = suite("people");
+        s.test("check", #{ interactive: true }, |cx| cx.confirm("ok?", #{ soon: 1 }));
+        s
+    "#;
+    let suites = apitest::script::rhai::load_str(src, Path::new(".")).unwrap();
+    let outcome = format!("{:?}", only(&run_suite(&suites[0], &cfg).await).outcome);
+    assert!(
+        outcome.contains("confirm: unknown option 'soon'"),
+        "{outcome}"
+    );
+
+    let js = r#"
+        const s = suite("people");
+        s.test("check", { interactive: true }, (cx) => cx.confirm("ok?", { timeout_ms: "soon" }));
+    "#;
+    let suites = apitest::script::js::load_str(js, Path::new("."), 1).unwrap();
+    let outcome = format!("{:?}", only(&run_suite(&suites[0], &cfg).await).outcome);
+    assert!(outcome.contains("`timeout_ms` must be"), "{outcome}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Cancelling the run stops a script waiting at a pause; the test is
+/// cancelled rather than left waiting for the person.
+#[tokio::test]
+async fn a_cancel_stops_a_script_at_a_pause() {
+    let (cfg, _) = cfg(vec![Verdict::Continue], Duration::from_secs(30));
+    let cfg = RunConfig {
+        cancel_grace: Duration::from_millis(100),
+        ..cfg
+    };
+    let src = r#"
+        let s = suite("people");
+        s.test("check", #{ interactive: true }, |cx| cx.pause("look"));
+        s
+    "#;
+    let suites = apitest::script::rhai::load_str(src, Path::new(".")).unwrap();
+    let cancel = cfg.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+    });
+    let run = run_suite(&suites[0], &cfg);
+    let report = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the cancel stops the pause");
+    let outcome = format!("{:?}", only(&report).outcome);
+    assert!(outcome.contains("cancelled"), "{outcome}");
+}
+
+/// A load run never asks: a pause in a load test fails the iteration.
+#[tokio::test]
+async fn load_iterations_cannot_pause() {
+    use apitest::load::{Executor, LoadPlan, Scenario, run_load};
+
+    let (cfg, seen) = cfg_with(vec![Verdict::Continue]);
+    let suite = Suite::new("people").test("pauses", |cx| async move { cx.pause("look").await });
+    let executor = Executor::Iterations {
+        vus: 1,
+        iterations: 1,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("pauses", executor));
+    let report = run_load(&plan, &cfg).await;
+    let errors = report.scenarios[0].sample_errors.join("\n");
+    assert!(errors.contains("load runs cannot pause"), "{report:?}");
+    assert!(seen.lock().unwrap().is_empty());
+}
