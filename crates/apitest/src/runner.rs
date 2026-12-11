@@ -918,7 +918,7 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     match setup {
         Err(e) => {
             report.set_setup_error(&e);
-            report.tests = setup_skips(&suite, &selected, &report, "suite setup failed");
+            report.tests = setup_skips(&suite, &selected, &report, cfg, "suite setup failed");
         }
         Ok(()) => run_tests_in_vu(&suite, &scx, &selected, cfg, &mut report).await,
     }
@@ -1046,14 +1046,22 @@ fn skip_unstarted(
 /// `Skipped` reports for the selected tests of a suite whose setup failed,
 /// with the reason `what` (`suite setup failed`), `: ` and the first line of
 /// [`SuiteReport::setup_error`], so every report names the cause. The full
-/// error stays on the suite; masking the report masks the reasons with it.
+/// error stays on the suite.
+///
+/// The error is masked before it is cut: a secret spanning a line break
+/// would leave a fragment on the first line that no longer matches it.
 fn setup_skips(
     suite: &Suite,
     selected: &[usize],
     report: &SuiteReport,
+    cfg: &RunConfig,
     what: &str,
 ) -> Vec<TestReport> {
-    let reason = match report.setup_error.as_deref().and_then(|e| e.lines().next()) {
+    let masked = report
+        .setup_error
+        .as_deref()
+        .map(|e| cfg.redactor.redact(e));
+    let reason = match masked.as_deref().and_then(|e| e.lines().next()) {
         Some(first) if !first.trim().is_empty() => format!("{what}: {first}"),
         _ => what.into(),
     };
@@ -1173,7 +1181,7 @@ async fn run_tests_in_vu(
     match setup_fixtures(suite, &vu, Scope::Vu).await {
         Err(e) => {
             report.set_setup_error(&e);
-            report.tests = setup_skips(suite, selected, report, "vu setup failed");
+            report.tests = setup_skips(suite, selected, report, cfg, "vu setup failed");
         }
         Ok(()) => report.tests = schedule(suite, &vu, selected, cfg.max_parallel).await,
     }

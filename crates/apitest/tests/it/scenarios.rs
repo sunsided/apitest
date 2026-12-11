@@ -1681,8 +1681,7 @@ async fn run_fixtures_are_set_up_once_per_run() {
 }
 
 /// A suite fixture that reads an unset variable skips the suite's tests with
-/// a reason naming the variable, in the console summary, JSON and `JUnit` XML; a
-/// secret in the setup error is masked in the reason too.
+/// a reason naming the variable, in the console summary, JSON and `JUnit` XML.
 #[tokio::test(flavor = "multi_thread")]
 async fn tests_skipped_by_a_failed_suite_setup_name_the_cause() {
     let suite = Suite::new("unset")
@@ -1723,7 +1722,13 @@ async fn tests_skipped_by_a_failed_suite_setup_name_the_cause() {
             && xml.matches("APITEST_176_UNSET").count() >= 3,
         "{xml}"
     );
+}
 
+/// A secret in a failed suite setup is masked in the reason of the tests it
+/// skipped, also one that spans a line break, where the reason's first line
+/// would hold only part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_skip_reasons_mask_secrets() {
     let leaky = Suite::new("leaky")
         .fixture("login", Scope::Suite, |_cx: Ctx| async move {
             Err::<(), _>(anyhow::anyhow!(
@@ -1748,4 +1753,28 @@ async fn tests_skipped_by_a_failed_suite_setup_name_the_cause() {
         !setup.contains("tok-176-secret") && setup.contains("second line"),
         "{setup}"
     );
+    // A secret spanning a line break: cutting the error at its first line
+    // must not leave the secret's first half in clear.
+    let split = Suite::new("split")
+        .fixture("login", Scope::Suite, |_cx: Ctx| async move {
+            Err::<(), _>(anyhow::anyhow!(
+                "token pw-176-first\npw-176-second rejected"
+            ))
+        })
+        .test("only", |_cx| async { Ok(()) });
+    let cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    cfg.redactor.secret("pw-176-first\npw-176-second");
+    let report = run_suite(&split, &cfg).await;
+    let json = serde_json::to_string(&report).unwrap();
+    let xml = junit_xml(std::slice::from_ref(&report));
+    for out in [report.render(), json, xml] {
+        assert!(
+            !out.contains("pw-176-first") && !out.contains("pw-176-second"),
+            "{out}"
+        );
+    }
+    let Outcome::Skipped { reason } = &report.tests[0].outcome else {
+        panic!("{}", report.render());
+    };
+    assert!(reason.ends_with("token *** rejected"), "{reason}");
 }
