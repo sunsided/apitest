@@ -20,8 +20,8 @@ summary: One shared GitVersion version, crate metadata, deny policy, trusted pub
 - `apitest-cli` installs two binaries: `apitest`, and `cargo-apitest` (the `cargo apitest`
   subcommand, `required-features = ["tui"]`). The release archives ship both, each with its
   own SBOM and attestation; npm ships `apitest` only, since `cargo apitest` needs cargo.
-  `apitest-tui` keeps `publish = false` until it is folded into `apitest-cli` behind the
-  `tui` feature; until then a crates.io install has neither the TUI nor `cargo-apitest`.
+  A crates.io install of `apitest-cli` includes the TUI and `cargo-apitest` through the
+  default `tui` feature.
 - Adding or renaming an npm platform touches `npm/cli/platforms.json`, the
   `optionalDependencies` in `npm/cli/package.json` and the target matrix in
   `release-binaries.yml` together.
