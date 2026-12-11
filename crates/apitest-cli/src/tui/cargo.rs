@@ -609,7 +609,7 @@ async fn list(
             nextest_suites(suites, &mut listed);
         } else if let Some(rendered) = v.pointer("/message/rendered").and_then(Value::as_str) {
             output.push(rendered.trim_end().to_string());
-        } else if v["reason"] == "compiler-artifact" && v["profile"]["test"] == true {
+        } else if ok && v["reason"] == "compiler-artifact" && v["profile"]["test"] == true {
             let (Some(exe), Some(name)) = (v["executable"].as_str(), v["target"]["name"].as_str())
             else {
                 continue;
