@@ -110,7 +110,11 @@ fn suite_line(s: &SuiteNode, width: usize) -> Line<'static> {
         .iter()
         .filter(|t| t.status == Status::Passed)
         .count();
-    let mut right = format!("{passed}/{}", s.tests.len());
+    let mut right = if s.setup.is_some() {
+        "setup failed".to_string()
+    } else {
+        format!("{passed}/{}", s.tests.len())
+    };
     if let Some(ms) = s.ms {
         right.push_str("  ");
         right.push_str(&duration(ms));
@@ -281,8 +285,10 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
 fn detail(app: &App, row: Option<Row>, width: usize, now: Instant) -> (String, Vec<Line<'static>>) {
     match row {
         Some(Row::Test(s, t)) => {
-            let test = &app.tree.suites[s].tests[t];
-            (test.id.clone(), test_detail(app, test, width, now))
+            let suite = &app.tree.suites[s];
+            let test = &suite.tests[t];
+            let lines = test_detail(app, test, suite.setup.as_ref(), width, now);
+            (test.id.clone(), lines)
         }
         Some(Row::Suite(s)) => {
             let suite = &app.tree.suites[s];
@@ -294,13 +300,21 @@ fn detail(app: &App, row: Option<Row>, width: usize, now: Instant) -> (String, V
 
 /// The lines of a test's detail, in a pane `width` columns wide: its
 /// status with the delta to its baseline, steps, failure, cleanups,
-/// requests, logs and its history over the kept runs.
-fn test_detail(app: &App, t: &TestNode, width: usize, now: Instant) -> Vec<Line<'static>> {
+/// requests, logs and its history over the kept runs. A test skipped
+/// because its suite's setup failed (`setup`) shows that failure in full.
+fn test_detail(
+    app: &App,
+    t: &TestNode,
+    setup: Option<&Failure>,
+    width: usize,
+    now: Instant,
+) -> Vec<Line<'static>> {
     let mut first = test_line(app, t, 0, now);
     with_delta(&mut first, app, &Key::Test(t.id.clone()), ran(t));
     let mut lines = vec![first];
     if let Status::Skipped(reason) = &t.status {
         lines.push(Line::from(format!("skipped: {reason}")).dim());
+        lines.extend(setup_cause(reason, setup));
     }
 
     if !t.steps.is_empty() {
@@ -356,6 +370,24 @@ fn test_detail(app: &App, t: &TestNode, width: usize, now: Instant) -> Vec<Line<
 
     lines.extend(super::history::sparkline(app, &t.id, width));
     lines
+}
+
+/// The suite's setup failure under a test skipped with `reason`, if that
+/// failure was the cause (`suite setup failed: …`, `vu …`, `runner …`), not
+/// for a test the interactive policy held back.
+fn setup_cause(reason: &str, setup: Option<&Failure>) -> Vec<Line<'static>> {
+    let for_setup = reason
+        .split(':')
+        .next()
+        .is_some_and(|what| what.ends_with("setup failed"));
+    match setup {
+        Some(failure) if for_setup => {
+            let mut lines = vec![heading("Suite setup")];
+            lines.extend(diagnostic(failure));
+            lines
+        }
+        _ => vec![],
+    }
 }
 
 /// The duration of `t` if it ran to its end, passed or failed: a skipped
@@ -705,6 +737,105 @@ mod tests {
         for below in ["t27", "t28", "t29"] {
             assert!(shown.contains(&format!("│  · {below}  ")), "{shown}");
         }
+    }
+
+    /// An app whose run of suite `auth` ended with a failed setup that
+    /// skipped its test `login`; its interactive test `ask` was held back.
+    fn failed_setup_app(t0: Instant) -> App {
+        use apitest::events::{RunId, SuitePlan, TestPlan};
+        use apitest::runner::Selection;
+        use apitest::suite::Concurrency;
+
+        let mut app = App::new(Selection::All, std::collections::HashMap::new());
+        app.run_started(t0);
+        let plan = |name: &str| TestPlan {
+            id: format!("auth::{name}"),
+            name: name.into(),
+            concurrency: Concurrency::Serial,
+            resources: vec![],
+        };
+        let started = Event::RunStarted {
+            version: 1,
+            run: RunId("r".into()),
+            fingerprint: String::new(),
+            fingerprint_inputs: vec![],
+            host: "h".into(),
+            suites: vec![SuitePlan {
+                suite: "auth".into(),
+                tests: vec![plan("login"), plan("ask")],
+            }],
+        };
+        let error = "fixture 'token' (suite) setup: variable 'TOKEN' is not set";
+        let skipped = |name: &str| TestReport {
+            name: name.into(),
+            id: format!("auth::{name}"),
+            steps: vec![],
+            outcome: Outcome::Skipped {
+                reason: if name == "ask" {
+                    "interactive (non-interactive run)".into()
+                } else {
+                    format!("suite setup failed: {error}")
+                },
+            },
+            duration_ms: 0.0,
+            paused_ms: 0.0,
+            teardown_errors: vec![],
+        };
+        let report = SuiteReport {
+            suite: "auth".into(),
+            tests: vec![skipped("login"), skipped("ask")],
+            setup_error: Some(error.into()),
+            setup_chain: vec![],
+            teardown_errors: vec![],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 3.0,
+            not_run: false,
+        };
+        app.on_event(&started, t0);
+        let finished = Event::SuiteFinished {
+            report,
+            setup_chain: vec![],
+        };
+        app.on_event(&finished, t0);
+        app
+    }
+
+    /// A suite whose setup failed is marked so on its row; its setup error
+    /// shows in the detail of the suite and of each test it skipped, not in
+    /// that of a test skipped for another reason.
+    #[test]
+    fn a_failed_suite_setup_shows_on_the_suite_and_its_skipped_tests() {
+        let t0 = Instant::now();
+        let mut app = failed_setup_app(t0);
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Suite(0)));
+        let shown = screen(&app, t0, 160, 24);
+        for want in [
+            "✗ auth",
+            "setup failed",
+            "Setup",
+            "variable 'TOKEN' is not set",
+        ] {
+            assert!(shown.contains(want), "no {want:?} in\n{shown}");
+        }
+
+        app.on_key(key('j'));
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 0)));
+        let shown = screen(&app, t0, 160, 24);
+        for want in [
+            "skipped: suite setup failed: fixture 'token'",
+            "Suite setup",
+            "variable 'TOKEN' is not set",
+        ] {
+            assert!(shown.contains(want), "no {want:?} in\n{shown}");
+        }
+
+        // The held-back test was not skipped for the setup.
+        app.on_key(key('j'));
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 1)));
+        let shown = screen(&app, t0, 160, 24);
+        assert!(shown.contains("skipped: interactive"), "{shown}");
+        assert!(!shown.contains("Suite setup"), "{shown}");
     }
 
     #[test]

@@ -94,6 +94,10 @@ fn form(call: &CallTab, width: usize) -> Vec<Line<'static>> {
                     None => ("header", "+ add".into()),
                 },
                 Field::Body => ("body", body(&f.body, &mask)),
+                Field::SaveTo => match call.targets.get(call.target) {
+                    Some((suite, _)) => ("S saves to", mask(suite)),
+                    None => ("S saves to", "(no suite file)".into()),
+                },
             };
             let at = field == selected;
             let typing = at && call.typing.is_some();

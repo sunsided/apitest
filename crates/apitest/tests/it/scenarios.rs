@@ -1679,3 +1679,122 @@ async fn run_fixtures_are_set_up_once_per_run() {
         (2, 2)
     );
 }
+
+/// A suite fixture that reads an unset variable skips the suite's tests with
+/// a reason naming the variable, in the console summary, JSON and `JUnit` XML.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_skipped_by_a_failed_suite_setup_name_the_cause() {
+    let suite = Suite::new("unset")
+        .fixture("token", Scope::Suite, |cx: Ctx| async move {
+            cx.env("APITEST_176_UNSET")?;
+            Ok(())
+        })
+        .test("first", |_cx| async { Ok(()) })
+        .test("second", |_cx| async { Ok(()) });
+    let cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    let report = run_suite(&suite, &cfg).await;
+    assert!(!report.passed(), "{}", report.render());
+
+    let console = report.render();
+    for name in ["first", "second"] {
+        let line = console
+            .lines()
+            .find(|l| l.contains(&format!("- {name} ")))
+            .unwrap_or_else(|| panic!("no line of {name} in\n{console}"));
+        assert!(
+            line.contains("(skipped: suite setup failed: ")
+                && line.contains("variable 'APITEST_176_UNSET' is not set"),
+            "{line}"
+        );
+    }
+    // The full error once, under the suite header.
+    assert_eq!(console.matches("✗ setup failed").count(), 1, "{console}");
+
+    let json = serde_json::to_value(&report).unwrap();
+    let reason = json["tests"][0]["outcome"]["reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no skip reason in {json}"));
+    assert!(reason.contains("'APITEST_176_UNSET'"), "{reason}");
+
+    let xml = junit_xml(std::slice::from_ref(&report));
+    assert!(
+        xml.contains("<skipped message=\"suite setup failed: ")
+            && xml.matches("APITEST_176_UNSET").count() >= 3,
+        "{xml}"
+    );
+}
+
+/// A secret in a failed suite setup is masked in the reason of the tests it
+/// skipped, also one that spans a line break, where the reason's first line
+/// would hold only part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_skip_reasons_mask_secrets() {
+    let leaky = Suite::new("leaky")
+        .fixture("login", Scope::Suite, |_cx: Ctx| async move {
+            Err::<(), _>(anyhow::anyhow!(
+                "login rejected token tok-176-secret\nsecond line"
+            ))
+        })
+        .test("only", |_cx| async { Ok(()) });
+    let cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    cfg.redactor.secret("tok-176-secret");
+    let report = run_suite(&leaky, &cfg).await;
+    let Outcome::Skipped { reason } = &report.tests[0].outcome else {
+        panic!("{}", report.render());
+    };
+    assert!(
+        reason.starts_with("suite setup failed: ") && reason.ends_with("login rejected token ***"),
+        "{reason}"
+    );
+    assert!(!reason.contains("tok-176-secret"), "{reason}");
+    assert!(!reason.contains("second line"), "{reason}");
+    let setup = report.setup_error.as_deref().unwrap();
+    assert!(
+        !setup.contains("tok-176-secret") && setup.contains("second line"),
+        "{setup}"
+    );
+    // A secret spanning a line break: cutting the error at its first line
+    // must not leave the secret's first half in clear.
+    let split = Suite::new("split")
+        .fixture("login", Scope::Suite, |_cx: Ctx| async move {
+            Err::<(), _>(anyhow::anyhow!(
+                "token pw-176-first\npw-176-second rejected"
+            ))
+        })
+        .test("only", |_cx| async { Ok(()) });
+    let cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    cfg.redactor.secret("pw-176-first\npw-176-second");
+    let report = run_suite(&split, &cfg).await;
+    let json = serde_json::to_string(&report).unwrap();
+    let xml = junit_xml(std::slice::from_ref(&report));
+    for out in [report.render(), json, xml] {
+        assert!(
+            !out.contains("pw-176-first") && !out.contains("pw-176-second"),
+            "{out}"
+        );
+    }
+    let Outcome::Skipped { reason } = &report.tests[0].outcome else {
+        panic!("{}", report.render());
+    };
+    assert!(reason.ends_with("token *** rejected"), "{reason}");
+}
+
+/// A runner setup that fails before the suite's own (an unset variable in
+/// the configuration) names the cause in the skipped tests' reason, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_skipped_by_a_failed_runner_setup_name_the_cause() {
+    let suite = Suite::new("jwks").test("only", |_cx| async { Ok(()) });
+    let mut cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    cfg.signing_jwks.push("${APITEST_176_JWKS}".into());
+    let report = run_suite(&suite, &cfg).await;
+    let Outcome::Skipped { reason } = &report.tests[0].outcome else {
+        panic!("{}", report.render());
+    };
+    // The first line names the problem; the variables follow on the suite.
+    assert!(
+        reason.starts_with("runner setup failed: unresolved variables"),
+        "{reason}"
+    );
+    let setup = report.setup_error.as_deref().unwrap_or_default();
+    assert!(setup.contains("APITEST_176_JWKS"), "{setup}");
+}

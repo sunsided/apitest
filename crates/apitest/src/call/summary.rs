@@ -104,7 +104,12 @@ fn is_authorization(name: &str) -> bool {
 /// Whether a header or query parameter name suggests a credential: it contains
 /// `auth`, `cookie`, `token`, `key`, `secret`, `session`, `password` or
 /// `credential`, ignoring case (`Authorization`, `Set-Cookie`, `X-Api-Key`,
-/// `access_token`, ...).
+/// `access_token`, `clientkey`, ...), or [`is_secret_name`] takes it for one
+/// (`X-Amz-Signature`, `sig`, `PHPSESSID`).
+///
+/// This is the test for what is never shown or written: it errs towards
+/// hiding, so `Idempotency-Key` and `keyword` count too. Registering a
+/// value, which masks it everywhere, uses the narrower [`is_secret_name`].
 #[must_use]
 pub fn is_sensitive(name: &str) -> bool {
     const PARTS: [&str; 8] = [
@@ -117,9 +122,9 @@ pub fn is_sensitive(name: &str) -> bool {
         "password",
         "credential",
     ];
-    let name = name.to_ascii_lowercase();
+    let lower = name.to_ascii_lowercase();
 
-    PARTS.iter().any(|p| name.contains(p))
+    PARTS.iter().any(|p| lower.contains(p)) || is_secret_name(name)
 }
 
 /// The URL as sent, with the `--query` pairs appended, sensitive parameters
@@ -207,6 +212,14 @@ mod tests {
             "client_secret",
             "password",
             "X-Credentials",
+            "apikey",
+            "X-ApiKey",
+            "clientkey",
+            "Idempotency-Key",
+            "X-Amz-Signature",
+            "sig",
+            "PHPSESSID",
+            "passwd",
         ] {
             assert!(is_sensitive(n), "{n}");
         }
