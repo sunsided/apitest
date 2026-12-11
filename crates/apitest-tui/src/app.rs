@@ -11,6 +11,7 @@ use apitest::runner::Selection;
 
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
 use crate::driver::RunResult;
+use crate::env_tab::EnvTab;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::model::RunInfo;
 use crate::prompt::{Asked, Modal, Mode};
@@ -31,9 +32,22 @@ pub(crate) enum Action {
     Watch,
 }
 
+/// The tab on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tab {
+    /// The Run tab.
+    Run,
+    /// The Env tab.
+    Env,
+}
+
 /// The UI's state.
 #[derive(Debug)]
 pub(crate) struct App {
+    /// The tab on screen.
+    pub(crate) shown: Tab,
+    /// The Env tab: the variables and their check.
+    pub(crate) env: EnvTab,
     /// The selection the command line asked for: `All`, or `--only`.
     pub(crate) base: Selection,
     /// The selection of the current or last run.
@@ -99,6 +113,8 @@ impl App {
     /// loaded from `files`.
     pub(crate) fn new(base: Selection, files: HashMap<String, PathBuf>) -> Self {
         Self {
+            shown: Tab::Run,
+            env: EnvTab::default(),
             selection: base.clone(),
             base,
             history: None,
@@ -163,6 +179,15 @@ impl App {
             return Action::None;
         }
 
+        if !self.tab.typing {
+            match key.code {
+                KeyCode::Char('1') => self.shown = Tab::Run,
+                KeyCode::Char('5') => self.shown = Tab::Env,
+                _ if self.shown == Tab::Env => return self.env_key(key),
+                _ => {}
+            }
+        }
+
         if self.tab.focus == Focus::Runs && !self.tab.typing && self.runs_key(key) {
             return Action::None;
         }
@@ -184,6 +209,35 @@ impl App {
         }
 
         Action::None
+    }
+
+    /// A key on the Env tab.
+    fn env_key(&mut self, key: KeyEvent) -> Action {
+        let last = self.env.rows().saturating_sub(1);
+        let scroll = &mut self.env.scroll;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(last),
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('a') => return self.rerun(self.base.clone()),
+            KeyCode::Char('w') => return self.toggle_watch(),
+            _ => {}
+        }
+
+        Action::None
+    }
+
+    /// The variables were checked again, into `env`: a failed check shows
+    /// the Env tab, and one that passes again returns to the Run tab.
+    pub(crate) fn checked(&mut self, env: EnvTab) {
+        if env.problem.is_some() {
+            self.shown = Tab::Env;
+        } else if self.env.problem.is_some() {
+            self.shown = Tab::Run;
+        }
+
+        self.env = env;
     }
 
     /// A key while a prompt is open: it goes to the prompt. Quitting would
@@ -269,8 +323,15 @@ impl App {
         }
     }
 
-    /// A run of `select`, unless one is in progress.
+    /// A run of `select`, unless the variables don't resolve or a run is
+    /// in progress.
     pub(crate) fn rerun(&mut self, select: Selection) -> Action {
+        if self.env.problem.is_some() {
+            self.shown = Tab::Env;
+            self.notice = Some("unresolved variables: nothing runs until they are set".into());
+            return Action::None;
+        }
+
         if self.run.running() {
             self.notice = Some("a run is in progress".into());
             return Action::None;

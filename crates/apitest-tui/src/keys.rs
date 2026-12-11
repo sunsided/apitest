@@ -80,6 +80,45 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Switch to the Run tab",
     },
     Binding {
+        keys: "5",
+        bar: None,
+        help: "Switch to the Env tab",
+    },
+    Binding {
+        keys: "?",
+        bar: Some("help"),
+        help: "Help",
+    },
+    Binding {
+        keys: "q",
+        bar: Some("quit"),
+        help: "Quit. During a run it waits for the run to finish",
+    },
+];
+
+/// The key map of the Env tab.
+pub(crate) const ENV_TAB: &[Binding] = &[
+    Binding {
+        keys: "a",
+        bar: Some("run"),
+        help: "Run everything, once the variables resolve",
+    },
+    Binding {
+        keys: "w",
+        bar: Some("watch"),
+        help: "Watch mode on or off: a saved .env file or apitest.nova reloads the variables",
+    },
+    Binding {
+        keys: "↑ ↓",
+        bar: None,
+        help: "Scroll",
+    },
+    Binding {
+        keys: "1",
+        bar: Some("Run tab"),
+        help: "Switch to the Run tab",
+    },
+    Binding {
         keys: "?",
         bar: Some("help"),
         help: "Help",

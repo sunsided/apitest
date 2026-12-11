@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clap::ColorChoice;
 
 use apitest::config::ProjectConfig;
@@ -68,16 +68,17 @@ fn history_dir(args: &Args, project: Option<&ProjectConfig>) -> Option<PathBuf> 
 }
 
 /// Loads the project, the run configuration and the suites as `apitest run`
-/// does, checks the variables and drift targets, and names the files watch
-/// mode watches. Watch mode calls it again on a change.
+/// does, checks the drift targets, and names the files watch mode watches.
+/// Watch mode calls it again on a change. The variables are left to the UI,
+/// which shows unresolved ones on its Env tab instead of failing.
 ///
 /// # Errors
 ///
-/// Fails on everything `apitest run` fails on before its first test.
+/// Fails on everything `apitest run` fails on before its first test, except
+/// unresolved variables.
 fn load(args: &mut Args, redactor: &Redactor) -> Result<(Option<ProjectConfig>, Loaded)> {
     let project = project_or_below(&mut args.common, &args.files)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
-    cfg.check_variables()?;
     cfg.only.clone_from(&args.only);
     if let Some(n) = args.max_parallel {
         cfg.max_parallel = n;
@@ -146,10 +147,31 @@ fn watched(
     })
 }
 
+/// Watch mode's reload: [`load`] again. With `restart`, a load whose
+/// variables resolve fails instead, asking for a restart, since the project's
+/// steps were skipped at the start.
+fn reloader(
+    mut args: Args,
+    redactor: Redactor,
+    restart: bool,
+) -> Box<dyn FnMut() -> Result<Loaded>> {
+    Box::new(move || {
+        let (_, loaded) = load(&mut args, &redactor)?;
+        if restart && loaded.cfg.check_variables().is_ok() {
+            bail!("the variables resolve now: quit and start again, so the setup: steps run");
+        }
+
+        Ok(loaded)
+    })
+}
+
 /// Loads and checks the suites as `apitest run` does, sets up the project's
 /// `setup:` steps once, runs the UI, and tears them down after it. Reruns in
 /// the UI reuse that setup, as runs after `apitest setup` do, also after watch
-/// mode reloaded the configuration.
+/// mode reloaded the configuration. With unresolved variables, the steps
+/// don't run and the UI opens on its Env tab; if the project has steps, a
+/// reload that resolves the variables asks for a restart instead of running
+/// without them.
 ///
 /// # Errors
 ///
@@ -164,13 +186,15 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         files,
         paths,
     } = loaded;
-    let reload = {
-        let (mut args, redactor) = (args.clone(), redactor.clone());
-        Box::new(move || load(&mut args, &redactor).map(|(_, l)| l))
-    };
+    let resolved = cfg.check_variables().is_ok();
+    let steps = project
+        .as_ref()
+        .is_some_and(|p| !p.setup.is_empty() || !p.teardown.is_empty());
+    let restart = !resolved && steps;
+    let reload = reloader(args.clone(), redactor.clone(), restart);
 
     let color = use_color(color, &std::io::stdout());
-    let session = if suites.iter().any(|s| selects_tests(s, &cfg)) {
+    let session = if resolved && suites.iter().any(|s| selects_tests(s, &cfg)) {
         lifecycle::begin(project.as_ref(), &cfg, color).await?
     } else {
         None

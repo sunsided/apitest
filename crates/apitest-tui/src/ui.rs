@@ -13,11 +13,12 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use apitest::events::RunOutcome;
 use apitest::prompt::PromptKind;
 
-use crate::app::App;
+use crate::app::{App, Tab};
 use crate::keys;
 use crate::model::RunInfo;
 use crate::prompt::{Modal, Mode};
 
+mod env;
 mod history;
 mod run;
 mod timings;
@@ -32,10 +33,13 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     .areas(f.area());
 
     draw_header(f, header, app, now);
-    run::draw(f, body, app, now);
+    match app.shown {
+        Tab::Run => run::draw(f, body, app, now),
+        Tab::Env => env::draw(f, body, app),
+    }
     draw_footer(f, footer, app);
     if app.help {
-        draw_help(f, body);
+        draw_help(f, body, app);
     }
 
     if let Some(m) = &app.modal {
@@ -108,7 +112,18 @@ fn draw_prompt(f: &mut Frame, area: Rect, m: &Modal) {
 /// The tab bar on the left; on the right the shown run's status, what it
 /// is compared with, and whether it is an opened one.
 fn draw_header(f: &mut Frame, area: Rect, app: &App, now: Instant) {
-    let tabs = Line::from(vec![" apitest  ".bold(), "[Run]".reversed()]);
+    let tab = |t: Tab, name: &str| {
+        if app.shown == t {
+            Span::raw(format!("[{name}]")).reversed()
+        } else {
+            Span::raw(format!(" {name} "))
+        }
+    };
+    let tabs = Line::from(vec![
+        " apitest  ".bold(),
+        tab(Tab::Run, "Run"),
+        tab(Tab::Env, "Env"),
+    ]);
     f.render_widget(Paragraph::new(tabs), area);
     let mut status = run_status(&app.run, now);
     if !app.baselines.label.is_empty() {
@@ -150,7 +165,7 @@ fn run_status(run: &RunInfo, now: Instant) -> Vec<Span<'static>> {
 
 /// The key bar, and a notice on the right if there is one.
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let bar = format!(" {}", keys::bar(keys::RUN_TAB, app.watch));
+    let bar = format!(" {}", keys::bar(key_map(app), app.watch));
     f.render_widget(Paragraph::new(bar.dim()), area);
     if let Some(n) = &app.notice {
         let notice = Line::from(format!("{n} ").yellow()).right_aligned();
@@ -158,10 +173,18 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// The help screen, centred over `area`: the Run tab's keys, then the
+/// The key map of the shown tab.
+fn key_map(app: &App) -> &'static [keys::Binding] {
+    match app.shown {
+        Tab::Run => keys::RUN_TAB,
+        Tab::Env => keys::ENV_TAB,
+    }
+}
+
+/// The help screen, centred over `area`: the shown tab's keys, then the
 /// prompt's.
-fn draw_help(f: &mut Frame, area: Rect) {
-    let mut lines: Vec<Line> = keys::help(keys::RUN_TAB)
+fn draw_help(f: &mut Frame, area: Rect, app: &App) {
+    let mut lines: Vec<Line> = keys::help(key_map(app))
         .into_iter()
         .map(Line::from)
         .collect();
@@ -217,7 +240,7 @@ pub(crate) mod tests {
         let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(
             lines[0],
-            " apitest  [Run]                                                      run #1 · running · 0/0 · 1.2 s"
+            " apitest  [Run] Env                                                  run #1 · running · 0/0 · 1.2 s"
         );
         assert_eq!(
             lines[11],
@@ -294,7 +317,7 @@ pub(crate) mod tests {
 
     /// The Run tab of the sample run at 2.5 s, `create_invoice` selected.
     const SAMPLE: &str = r"
- apitest  [Run]                                           run #1 · running · 2/4 · 1 failed · 2.5 s
+ apitest  [Run] Env                                       run #1 · running · 2/4 · 1 failed · 2.5 s
 ┌ Suites ───────────────────────────────────┐┌ billing::create_invoice ────────────────────────────┐
 │▾ billing                               1/4││  ✗ create_invoice  1.92 s                           │
 │  ✓ list_invoices                    212 ms││Steps                                                │
