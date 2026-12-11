@@ -31,9 +31,33 @@ use crate::redact::Redactor;
 use crate::report::{SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind};
 
+#[cfg(feature = "harness")]
+pub(crate) use run::observe_blocking;
 pub use run::observe_run;
 pub(crate) use run::{current_step, in_step, scoped, step_finished, step_started};
 pub use sink::{DEFAULT_BULK_BYTES, DEFAULT_LIFECYCLE_BYTES, EventReceiver, EventSink};
+
+/// Writes events from `rx` to `out` as ndjson, one JSON object per line,
+/// flushed after each, until [`Event::RunFinished`] or the end of the queue.
+///
+/// # Errors
+///
+/// Fails when serializing or writing an event fails; the events after it
+/// are not written.
+pub fn write_ndjson(mut rx: EventReceiver, mut out: impl std::io::Write) -> std::io::Result<()> {
+    while let Some(event) = rx.blocking_recv() {
+        let last = matches!(event, Event::RunFinished { .. });
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        out.write_all(&line)?;
+        out.flush()?;
+        if last {
+            break;
+        }
+    }
+
+    Ok(())
+}
 
 /// The event schema version in [`Event::RunStarted`]. It goes up only for
 /// changes that break readers: a removed or renamed variant or field, or a

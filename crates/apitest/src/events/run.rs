@@ -9,7 +9,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 
-use super::{Event, RunId, RunOutcome, ScopeEvent, StepId, SuitePlan, TestPlan, VERSION};
+use super::{
+    Event, EventSink, RunId, RunOutcome, ScopeEvent, StepId, SuitePlan, TestPlan, VERSION,
+};
 use crate::context::Ctx;
 use crate::redact::MASK;
 use crate::runner::{RunConfig, select_tests};
@@ -48,12 +50,51 @@ where
         return run.await.0;
     };
 
+    let (id, started) = begin_run(sink, suites, cfg);
+    let ran = match tokio::spawn(run).await {
+        Ok(out) => Ok(out),
+        Err(e) if e.is_panic() => Err(e.into_panic()),
+        Err(e) => panic!("the run task ended without a result: {e}"),
+    };
+    end_run(sink, cfg, id, started, ran)
+}
+
+/// [`observe_run`] for a blocking `run`, such as the harness's, which drives
+/// its own runtime. A panic in `run` is caught, ends the stream with
+/// [`RunOutcome::Crashed`] and is then re-raised.
+#[cfg(feature = "harness")]
+pub(crate) fn observe_blocking<T>(
+    suites: &[Suite],
+    cfg: &RunConfig,
+    run: impl FnOnce() -> (T, bool),
+) -> T {
+    let Some(sink) = &cfg.events else {
+        return run().0;
+    };
+
+    let (id, started) = begin_run(sink, suites, cfg);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    end_run(sink, cfg, id, started, ran)
+}
+
+/// Queues `RunStarted` and returns the run's id and start.
+fn begin_run(sink: &EventSink, suites: &[Suite], cfg: &RunConfig) -> (RunId, Instant) {
     let id = run_id();
     sink.emit(run_started(id.clone(), suites, cfg), &cfg.redactor);
-    let started = Instant::now();
-    let joined = tokio::spawn(run).await;
+    (id, Instant::now())
+}
+
+/// Queues the end of the run that `ran` and returns its result, or
+/// re-raises its panic.
+fn end_run<T>(
+    sink: &EventSink,
+    cfg: &RunConfig,
+    id: RunId,
+    started: Instant,
+    ran: std::thread::Result<(T, bool)>,
+) -> T {
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    match joined {
+    match ran {
         Ok((out, passed)) => {
             // Not `is_cancelled`: a cancel that came after the run's last test
             // ended does not turn a passed run into a cancelled one.
@@ -67,14 +108,12 @@ where
             sink.finish(id, outcome, ms, &cfg.redactor);
             out
         }
-        Err(e) if e.is_panic() => {
-            let payload = e.into_panic();
+        Err(payload) => {
             let message = crate::context::panic_message(&*payload)
                 .unwrap_or_else(|| "panic with a non-string payload".into());
             sink.finish(id, RunOutcome::Crashed { message }, ms, &cfg.redactor);
             std::panic::resume_unwind(payload)
         }
-        Err(e) => panic!("the run task ended without a result: {e}"),
     }
 }
 

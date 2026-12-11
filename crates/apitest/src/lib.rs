@@ -20,7 +20,9 @@
 //! options, responses) is a [`serde_json::Value`], so a fixture written in
 //! Rust can be consumed by a JS test and vice versa.
 
-#![forbid(unsafe_code)]
+// Not `forbid`: the harness removes `APITEST_EVENTS` from the environment,
+// which is unsafe since edition 2024 (see `harness::stream::remove_var`).
+#![deny(unsafe_code)]
 
 /// Compiles and runs the README examples as doctests.
 #[cfg(doctest)]
