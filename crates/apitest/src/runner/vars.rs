@@ -7,7 +7,8 @@
 //! environment is only read, never written.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 
@@ -57,6 +58,11 @@ impl RunConfig {
             }
         };
 
+        for name in vars.keys() {
+            let files = self.env_file_origins.entry(name.clone()).or_default();
+            files.push(file.path.clone());
+        }
+
         self.env_file_vars.extend(vars);
         Ok(true)
     }
@@ -91,19 +97,91 @@ impl RunConfig {
     ///
     /// Fails when the process environment has `key` with a non-UTF-8 value.
     pub fn try_lookup(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.lookup_source(key)?.map(|(v, _)| v))
+    }
+
+    /// Like [`RunConfig::try_lookup`], with the source the value comes from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `key` is not set by `--var` and the process environment has
+    /// it with a non-UTF-8 value.
+    pub fn lookup_source(&self, key: &str) -> Result<Option<(String, VarSource)>> {
         if let Some(v) = self.vars.get(key) {
-            return Ok(Some(v.clone()));
+            return Ok(Some((v.clone(), VarSource::Var)));
         }
 
         if let Some(v) = process_env(key)? {
-            return Ok(Some(v));
+            return Ok(Some((v, VarSource::Env)));
+        }
+
+        if let Some(v) = self.env_file_vars.get(key) {
+            let file = self.env_file_origins.get(key).and_then(|f| f.last());
+            return Ok(Some((v.clone(), VarSource::EnvFile(file.cloned()))));
         }
 
         Ok(self
-            .env_file_vars
+            .var_defaults
             .get(key)
-            .or_else(|| self.var_defaults.get(key))
-            .cloned())
+            .map(|v| (v.clone(), VarSource::Default)))
+    }
+
+    /// Every source that has `key`, highest first: the first gives the value
+    /// ([`RunConfig::lookup_source`]) and hides the others. Each `.env` file
+    /// that sets the name counts, the last one read first. An environment
+    /// value that is not valid UTF-8 counts as there.
+    #[must_use]
+    pub fn var_sources(&self, key: &str) -> Vec<VarSource> {
+        let mut out = vec![];
+        if self.vars.contains_key(key) {
+            out.push(VarSource::Var);
+        }
+
+        if env_name(key) && std::env::var_os(key).is_some() {
+            out.push(VarSource::Env);
+        }
+
+        if self.env_file_vars.contains_key(key) {
+            match self.env_file_origins.get(key) {
+                Some(files) => out.extend(
+                    files
+                        .iter()
+                        .rev()
+                        .cloned()
+                        .map(Some)
+                        .map(VarSource::EnvFile),
+                ),
+                None => out.push(VarSource::EnvFile(None)),
+            }
+        }
+
+        if self.var_defaults.contains_key(key) {
+            out.push(VarSource::Default);
+        }
+
+        out
+    }
+
+    /// The variables the configuration uses, each with whether a secret field
+    /// uses it: every `${NAME}` in the configured actors, signing keys and
+    /// JWKS URLs, and every name `--var`, `.env` files and `vars:` set.
+    /// Scripts can read others through `cx.env`; those show only when used.
+    /// Malformed templates are left out; [`RunConfig::check_variables`]
+    /// reports them.
+    #[must_use]
+    pub fn used_vars(&self) -> BTreeMap<String, bool> {
+        let set = self.vars.keys().chain(self.env_file_vars.keys());
+        let mut out: BTreeMap<String, bool> = set
+            .chain(self.var_defaults.keys())
+            .map(|k| (k.clone(), false))
+            .collect();
+        for (_, field) in self.template_fields() {
+            for name in references(field.template).unwrap_or_default() {
+                *out.entry(name).or_default() |= field.secret;
+            }
+        }
+
+        out
     }
 
     /// Checks that every `${NAME}` in the configured actors and signing keys
@@ -121,25 +199,35 @@ impl RunConfig {
     /// and fields, never values or templates.
     pub fn check_variables(&self) -> Result<()> {
         let mut problems = Problems::default();
+        for (place, field) in self.template_fields() {
+            self.check_field(&place, &field, &mut problems);
+        }
+
+        problems.into_result()
+    }
+
+    /// Every field that may hold `${NAME}`, with its place in the
+    /// configuration: the configured actors, signing keys and JWKS URLs.
+    fn template_fields(&self) -> Vec<(String, TemplateField<'_>)> {
+        let mut out = vec![];
         for (name, actor) in &self.actors {
             for field in actor.template_fields() {
-                let place = format!("actors.{name}.{}", field.path);
-                self.check_field(&place, &field, &mut problems);
+                out.push((format!("actors.{name}.{}", field.path), field));
             }
         }
 
         for (keyid, key) in &self.signing_keys {
             let secret = key.alg == crate::signature::KeyAlgorithm::HmacSha256;
             let field = TemplateField::new("key", &key.key, secret);
-            self.check_field(&format!("signing_keys.{keyid}.key"), &field, &mut problems);
+            out.push((format!("signing_keys.{keyid}.key"), field));
         }
 
         for (i, url) in self.signing_jwks.iter().enumerate() {
             let field = TemplateField::new(format!("[{i}]"), url, false);
-            self.check_field(&format!("signing_jwks[{i}]"), &field, &mut problems);
+            out.push((format!("signing_jwks[{i}]"), field));
         }
 
-        problems.into_result()
+        out
     }
 
     /// Checks one template field at `place` (see [`RunConfig::check_variables`]),
@@ -195,7 +283,7 @@ impl RunConfig {
 ///
 /// Fails when the value is not valid UTF-8.
 fn process_env(key: &str) -> Result<Option<String>> {
-    if key.is_empty() || key.contains(['=', '\0']) {
+    if !env_name(key) {
         return Ok(None);
     }
 
@@ -204,6 +292,39 @@ fn process_env(key: &str) -> Result<Option<String>> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(anyhow!("environment variable '{key}' is not valid UTF-8"))
+        }
+    }
+}
+
+/// Whether some platform accepts `key` as an environment variable's name:
+/// not empty, without `=` or NUL.
+fn env_name(key: &str) -> bool {
+    !key.is_empty() && !key.contains(['=', '\0'])
+}
+
+/// Where a variable's value comes from (see [`RunConfig::lookup_source`]),
+/// highest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarSource {
+    /// `--var` ([`RunConfig::vars`]).
+    Var,
+    /// The process environment.
+    Env,
+    /// A `.env` file ([`RunConfig::env_file_vars`]); `None` for a value put
+    /// there without reading a file.
+    EnvFile(Option<PathBuf>),
+    /// `vars:` in `apitest.nova` ([`RunConfig::var_defaults`]).
+    Default,
+}
+
+impl fmt::Display for VarSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VarSource::Var => f.write_str("--var"),
+            VarSource::Env => f.write_str("environment"),
+            VarSource::EnvFile(Some(path)) => write!(f, "{}", path.display()),
+            VarSource::EnvFile(None) => f.write_str(".env"),
+            VarSource::Default => f.write_str("vars:"),
         }
     }
 }
@@ -276,6 +397,83 @@ mod tests {
 
         let c = c.var("PATH", "from-cli");
         assert_eq!(c.lookup("PATH").unwrap(), "from-cli");
+    }
+
+    /// `lookup_source` names the source that wins, `var_sources` every
+    /// source in order, each `.env` file on its own, last read first.
+    #[test]
+    fn sources_of_variables() {
+        let dir = std::env::temp_dir().join(format!("apitest-sources-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (env, local) = (dir.join(".env"), dir.join(".env.local"));
+        std::fs::write(&env, "A_APITEST=env\nB_APITEST=env\nPATH=file\n").unwrap();
+        std::fs::write(&local, "A_APITEST=local\n").unwrap();
+        let mut c = RunConfig::default()
+            .env_file(&env)
+            .and_then(|c| c.env_file(&local))
+            .unwrap()
+            .var_default("A_APITEST", "d")
+            .var_default("C_APITEST", "d")
+            .var("D_APITEST", "cli")
+            .var_default("D_APITEST", "d");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let file = |p: &PathBuf| VarSource::EnvFile(Some(p.clone()));
+        let source = |c: &RunConfig, k| c.lookup_source(k).unwrap();
+        assert_eq!(
+            source(&c, "A_APITEST"),
+            Some(("local".into(), file(&local)))
+        );
+        assert_eq!(source(&c, "B_APITEST"), Some(("env".into(), file(&env))));
+        assert_eq!(
+            source(&c, "C_APITEST"),
+            Some(("d".into(), VarSource::Default))
+        );
+        assert_eq!(
+            source(&c, "D_APITEST"),
+            Some(("cli".into(), VarSource::Var))
+        );
+        assert_eq!(source(&c, "PATH").unwrap().1, VarSource::Env);
+        assert_eq!(source(&c, "NOT_SET_ANYWHERE_APITEST"), None);
+        assert_eq!(
+            c.var_sources("A_APITEST"),
+            [file(&local), file(&env), VarSource::Default]
+        );
+        assert_eq!(c.var_sources("PATH"), [VarSource::Env, file(&env)]);
+        assert_eq!(
+            c.var_sources("D_APITEST"),
+            [VarSource::Var, VarSource::Default]
+        );
+        assert_eq!(c.var_sources("A=B"), []);
+
+        // A value put in without a file has no path.
+        c.env_file_vars.insert("E_APITEST".into(), "e".into());
+        assert_eq!(c.var_sources("E_APITEST"), [VarSource::EnvFile(None)]);
+        let shown: Vec<String> = [
+            VarSource::Var,
+            VarSource::Env,
+            VarSource::EnvFile(None),
+            VarSource::Default,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(shown, ["--var", "environment", ".env", "vars:"]);
+        assert_eq!(file(&env).to_string(), env.display().to_string());
+    }
+
+    /// The used variables are the templates' and the sources' names, each
+    /// marked when a secret field uses it.
+    #[test]
+    fn used_variables() {
+        let c = RunConfig::default()
+            .actor("a", "svc", Auth::basic("${U}", "${P}"))
+            .actor("b", "svc", Auth::bearer("${UNTERMINATED"))
+            .var_default("U", "user")
+            .var("OTHER", "x");
+        let used: Vec<(String, bool)> = c.used_vars().into_iter().collect();
+        let want = [("OTHER", false), ("P", true), ("U", false)];
+        assert_eq!(used, want.map(|(k, v)| (k.to_string(), v)));
     }
 
     #[test]
