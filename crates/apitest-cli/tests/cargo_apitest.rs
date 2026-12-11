@@ -47,8 +47,9 @@ fn cargo_apitest(dir: &Path, cargo: &Path, args: &[&str]) -> Output {
 
 /// Stands in for a test process when started with `APITEST_EVENTS`, as
 /// `apitest::harness` would: connects, sends the token, then the events
-/// of a run of suite `fake` (one passing, one failing test). Without the
-/// variable it does nothing.
+/// of a run of suite `fake` (one passing, one failing test; with
+/// `STAND_IN_PASSES` set only the passing one). Without the variable it
+/// does nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_test_process() {
@@ -70,11 +71,11 @@ async fn a_test_process() {
         events: Some(sink),
         ..RunConfig::default()
     };
-    let suites = vec![
-        apitest::suite::Suite::new("fake")
-            .test("ok", |_cx| async { Ok(()) })
-            .test("bad", |_cx| async { anyhow::bail!("boom") }),
-    ];
+    let mut suite = apitest::suite::Suite::new("fake").test("ok", |_cx| async { Ok(()) });
+    if std::env::var_os("STAND_IN_PASSES").is_none() {
+        suite = suite.test("bad", |_cx| async { anyhow::bail!("boom") });
+    }
+    let suites = vec![suite];
     let (owned, c) = (suites.clone(), cfg.clone());
     observe_run(&suites, &cfg, async move {
         let r = run_suite_in(&owned[0], &c, &RunFixtures::none()).await;
@@ -207,6 +208,26 @@ fn nextest_runs_cargo_nextest() {
     let o = cargo_apitest(&d.0, &cargo, &["apitest", "run", "--nextest"]);
     assert_eq!(o.status.code(), Some(1), "{:?}", text(&o));
     assert_eq!(args_of(&d.0), ["nextest", "run", "--no-fail-fast"]);
+}
+
+/// Cargo failing while every apitest test passed (say a unit test of the
+/// crate failed) fails the run with exit code 1 and shows cargo's output.
+#[cfg(unix)]
+#[test]
+fn cargo_failing_after_passing_suites_shows_its_output() {
+    let d = dir("unit");
+    let exe = std::env::current_exe().unwrap();
+    let body = format!(
+        "STAND_IN_PASSES=1 '{}' a_test_process --exact >/dev/null\necho 'unit test boom'\nexit 101",
+        exe.display()
+    );
+    let cargo = fake_cargo(&d.0, &body);
+    let o = cargo_apitest(&d.0, &cargo, &["apitest", "run"]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}\n{err}");
+    assert!(out.contains("1 passed, 0 failed"), "{out}");
+    assert!(err.contains("unit test boom"), "{err}");
+    assert!(err.contains("every apitest test passed"), "{err}");
 }
 
 /// A build that fails before a test process connects exits 2 with cargo's
