@@ -503,18 +503,18 @@ pub(crate) mod unix {
             let me = format!("{} -\n", std::process::id());
             let live = make("apitest-tui-live", Some(&me), 0o700);
             let bare = make("apitest-tui-bare", None, 0o700);
-            let orphan = make("apitest-tui-orphan", Some("garbled"), 0o700);
+            let orphan = make("apitest-tui-orphan", None, 0o700);
+            let garbled = make("apitest-tui-garbled", Some("garbled"), 0o700);
             let day_ago = SystemTime::now() - ORPHAN_AGE - Duration::from_secs(60);
-            fs::File::open(&orphan)
-                .unwrap()
-                .set_modified(day_ago)
-                .unwrap();
+            for old in [&orphan, &garbled] {
+                fs::File::open(old).unwrap().set_modified(day_ago).unwrap();
+            }
             let open = make("apitest-tui-open", Some("4194305 1\n"), 0o755);
             let other = make("other-gone", Some("4194305 1\n"), 0o700);
 
             sweep(tmp.path());
             assert!(!gone.exists());
-            assert!(!orphan.exists());
+            assert!(!orphan.exists() && !garbled.exists());
             for kept in [live, bare, open, other] {
                 assert!(kept.exists(), "{}", kept.display());
             }
