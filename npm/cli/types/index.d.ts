@@ -195,6 +195,8 @@ declare namespace apitest {
   type Callback = (cx: Ctx) => unknown;
 
   interface SuiteBuilder {
+    /** Variables the suite needs; while one is missing or empty, the suite is skipped with the project's hint. */
+    requires(vars: string[]): SuiteBuilder;
     contract(name: string, specPath: string, opts?: ContractOpts): SuiteBuilder;
     /** The setup's return value becomes `cx.get(name)`; `teardown` runs when the scope ends. */
     fixture<T>(name: string, scope: Scope, setup: (cx: Ctx) => T, teardown?: Callback): SuiteBuilder;

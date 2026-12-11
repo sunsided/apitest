@@ -1798,3 +1798,55 @@ async fn tests_skipped_by_a_failed_runner_setup_name_the_cause() {
     let setup = report.setup_error.as_deref().unwrap_or_default();
     assert!(setup.contains("APITEST_176_JWKS"), "{setup}");
 }
+
+/// A Rust suite that declares a variable it misses is skipped with the
+/// project's hint, in a functional run and as a load scenario (which then
+/// does not pass); a suite without declarations runs, and so does the first
+/// once the variable is set.
+#[tokio::test]
+async fn a_suite_that_misses_a_declared_variable_is_skipped() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let counted = |name: &str| {
+        let ran = ran.clone();
+        Suite::new(name).test("counts", move |_cx| {
+            let ran = ran.clone();
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+    };
+    let needs = counted("needs").requires(["RUST_TOKEN_APITEST"]);
+    let mut c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+    c.requires.hint = Some("run task test".into());
+
+    let reports = apitest::runner::run_suites(&[needs.clone(), counted("plain")], &c).await;
+    let reason = "missing required variables: RUST_TOKEN_APITEST; hint: run task test";
+    assert!(
+        matches!(&reports[0].tests[0].outcome, Outcome::Skipped { reason: r } if r == reason),
+        "{:?}",
+        reports[0].tests[0].outcome
+    );
+    assert!(matches!(reports[1].tests[0].outcome, Outcome::Passed));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+    let plan = |s: Suite| {
+        LoadPlan::new(s).scenario(Scenario::new(
+            "counts",
+            Executor::Iterations {
+                vus: 1,
+                iterations: 1,
+            },
+        ))
+    };
+    let load = run_load(&plan(needs.clone()), &c).await;
+    assert_eq!(load.skipped.as_deref(), Some(reason));
+    assert!(!load.passed() && load.scenarios.is_empty());
+    assert!(load.render().ends_with("SKIPPED\n"), "{}", load.render());
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+    let c = c.var("RUST_TOKEN_APITEST", "r-12345678");
+    let load = run_load(&plan(needs), &c).await;
+    assert!(load.passed(), "{}", load.render());
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+}

@@ -7,6 +7,7 @@
 //!
 //! ```js
 //! const s = suite("billing");
+//! s.requires(["API_USER", "API_PASS"]);  // skipped, not failed, while one is missing
 //! s.contract("billing", "../specs/billing-1.0.yaml", { liveSpec: "/openapi.json" });
 //! s.fixture("token", "suite",
 //!   (cx) => cx.http("POST", "/auth/token", { form: { user: cx.env("API_USER"), pass: cx.env("API_PASS") } })
@@ -57,10 +58,16 @@ function __reg(f, what) {
   return __fns.length - 1;
 }
 globalThis.suite = function (name) {
-  const def = { name, contracts: [], fixtures: [], hooks: [], tests: [] };
+  const def = { name, contracts: [], fixtures: [], hooks: [], tests: [], requires: [] };
   __suites.push(def);
   const hook = (kind) => (f) => { def.hooks.push({ kind, id: __reg(f, kind) }); return api; };
   const api = {
+    requires(vars) {
+      if (!Array.isArray(vars) || vars.some((v) => typeof v !== "string"))
+        throw new TypeError("requires: expected an array of variable names");
+      def.requires.push(...vars);
+      return api;
+    },
     contract(name, path, opts = {}) {
       def.contracts.push({ name, path, live_spec: opts.liveSpec ?? opts.live_spec ?? null, service: opts.service ?? null, mode: opts.mode ?? null });
       return api;
@@ -923,6 +930,9 @@ struct JsSuite {
     hooks: Vec<JsHook>,
     /// Tests in registration order.
     tests: Vec<JsTest>,
+    /// Variables the suite needs (`s.requires([..])`).
+    #[serde(default)]
+    requires: Vec<String>,
 }
 
 /// Loads a `.js` suite file with `workers` independent runtimes.
@@ -1008,7 +1018,7 @@ fn start_pool(src: &str, name: &str, workers: usize) -> Result<(Arc<Pool>, Strin
 /// Turns one serialized suite into a runnable [`Suite`] whose callbacks
 /// dispatch into `pool`; the suite keeps the pool alive.
 fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
-    let mut s = Suite::new(&d.name);
+    let mut s = Suite::new(&d.name).requires(d.requires);
     for c in d.contracts {
         let mut contract = Contract::pinned(&c.name, resolve_relative(base, &c.path))?;
         if let Some(u) = c.live_spec {

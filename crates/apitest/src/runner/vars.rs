@@ -265,6 +265,26 @@ impl RunConfig {
         ))
     }
 
+    /// What is wrong with the variables `suite` needs: those of its
+    /// [`RunConfig::suite_requires`] entry and those its file declares
+    /// ([`Suite::requires`](field@crate::suite::Suite::requires)), see
+    /// [`RunConfig::unmet`]. The hint is the entry's, else the project's.
+    #[must_use]
+    pub fn suite_unmet(&self, suite: &crate::suite::Suite) -> Option<String> {
+        let entry = self.suite_requires.get(&suite.name);
+        let mut vars: Vec<String> = entry.map(|r| r.vars.clone()).unwrap_or_default();
+        for name in &suite.requires {
+            if !vars.contains(name) {
+                vars.push(name.clone());
+            }
+        }
+
+        let hint = entry
+            .and_then(|r| r.hint.clone())
+            .or_else(|| self.requires.hint.clone());
+        self.unmet(&Requires { vars, hint })
+    }
+
     /// Every field that may hold `${NAME}`, with its place in the
     /// configuration: the configured actors, signing keys and JWKS URLs.
     fn template_fields(&self) -> Vec<(String, TemplateField<'_>)> {

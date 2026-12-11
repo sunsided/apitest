@@ -615,6 +615,12 @@ impl PySuite {
             .collect()
     }
 
+    /// Declares variables the suite needs; while one is missing or empty, its
+    /// tests are skipped.
+    fn requires(&self, names: Vec<String>) {
+        self.inner.lock().unwrap().requires.extend(names);
+    }
+
     /// Pins the spec at `path` as contract `name`; `live_spec` is compared
     /// against it before the run, under `mode` (`tolerant` or `strict`).
     /// `service` names the service the operations are sent to.

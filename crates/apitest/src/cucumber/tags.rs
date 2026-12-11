@@ -1,5 +1,5 @@
-//! Gherkin tags: tag expressions (`--tags`), contracts declared on the feature,
-//! and scenario tags that become [`TestOpts`].
+//! Gherkin tags: tag expressions (`--tags`), contracts and required variables
+//! declared on the feature, and scenario tags that become [`TestOpts`].
 
 use std::path::Path;
 use std::time::Duration;
@@ -15,8 +15,8 @@ use crate::suite::{Concurrency, TestOpts};
 /// stack they use.
 pub const MAX_TAG_EXPRESSION_LEN: usize = 1024;
 
-/// Feature-level tags that configure contracts rather than tests.
-const CONTRACT_TAGS: [&str; 3] = ["contract:", "live_spec:", "mode:"];
+/// Feature-level tags that configure the suite rather than tests.
+const FEATURE_TAGS: [&str; 4] = ["contract:", "live_spec:", "mode:", "requires("];
 
 /// A Cucumber tag expression such as `@smoke and not (@slow or @flaky)`.
 ///
@@ -115,6 +115,29 @@ pub(super) fn contracts(tags: &[String], base: &Path) -> Result<Vec<Contract>> {
         .collect()
 }
 
+/// The variables the feature's `@requires(NAME,NAME2)` tags declare. A tag
+/// ends at whitespace, so the names are separated by commas only.
+///
+/// # Errors
+///
+/// Fails on a `@requires(` tag without its `)` or with an empty name.
+pub(super) fn requires(tags: &[String]) -> Result<Vec<String>> {
+    let mut vars = vec![];
+    for tag in tags {
+        let Some(rest) = tag.strip_prefix("requires(") else {
+            continue;
+        };
+        let names = rest
+            .strip_suffix(')')
+            .map(|r| r.split(',').map(str::to_string).collect::<Vec<_>>())
+            .filter(|n| n.iter().all(|n| !n.is_empty()))
+            .ok_or_else(|| anyhow!("@{tag}: expected @requires(NAME,NAME2), without spaces"))?;
+        vars.extend(names);
+    }
+
+    Ok(vars)
+}
+
 /// Scenario tags (feature and rule tags first) → test options. The innermost
 /// `@parallel`/`@serial` wins; `@interactive` (alias `@manual`) marks a test
 /// that needs a person; tags that are no option become test tags.
@@ -136,7 +159,7 @@ pub(super) fn test_opts(tags: &[String]) -> Result<TestOpts> {
             opts.resources.push(r.to_string());
         } else if let Some(t) = tag.strip_prefix("timeout:") {
             opts.timeout = Some(duration(t).with_context(|| format!("@{tag}"))?);
-        } else if !CONTRACT_TAGS.iter().any(|p| tag.starts_with(p)) {
+        } else if !FEATURE_TAGS.iter().any(|p| tag.starts_with(p)) {
             opts.tags.push(tag.clone());
         }
     }
@@ -149,17 +172,18 @@ pub(super) fn test_opts(tags: &[String]) -> Result<TestOpts> {
 }
 
 /// Fails when `tags` of a rule, scenario or `Examples:` block hold a contract
-/// tag: contracts belong to the suite, so they are read from the feature only.
+/// or `@requires` tag: those belong to the suite, so they are read from the
+/// feature only.
 ///
 /// # Errors
 ///
 /// Fails with the first such tag and `place`.
-pub(super) fn no_contract_tags(tags: &[String], place: &str) -> Result<()> {
+pub(super) fn no_feature_tags(tags: &[String], place: &str) -> Result<()> {
     if let Some(tag) = tags
         .iter()
-        .find(|t| CONTRACT_TAGS.iter().any(|p| t.starts_with(p)))
+        .find(|t| FEATURE_TAGS.iter().any(|p| t.starts_with(p)))
     {
-        bail!("@{tag} on {place}: contract tags belong on the feature");
+        bail!("@{tag} on {place}: contract and requires tags belong on the feature");
     }
 
     Ok(())

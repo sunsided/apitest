@@ -110,6 +110,15 @@ class Suite:
     def tests(self) -> list[str]:
         return self._native.tests
 
+    def requires(self, names: list[str]) -> "Suite":
+        """Declares variables the suite needs. While one is missing or empty
+        (``vars=`` of ``run``/``load``, then the environment), the suite is
+        skipped: every test of ``run`` with the names as its reason, and a
+        ``load`` runs nothing and does not pass.
+        """
+        self._native.requires(names)
+        return self
+
     def contract(self, name: str, path: str, *, live_spec: Optional[str] = None, mode: Optional[str] = None, service: Optional[str] = None) -> "Suite":
         """Pins an OpenAPI document. Calls go through ``cx.call(name, operationId)``.
 

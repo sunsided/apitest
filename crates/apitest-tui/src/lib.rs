@@ -617,7 +617,7 @@ mod tests {
     use apitest::events::RunOutcome;
     use apitest::interactive::InteractivePolicy;
     use apitest::load::{Executor, Threshold};
-    use apitest::runner::Selection;
+    use apitest::runner::{Requires, Selection};
     use apitest::suite::TestOpts;
 
     use super::*;
@@ -1168,6 +1168,39 @@ mod tests {
             "0 failed iterations, 0 failed requests",
             "l::ask · failed",
             "✗ setup failed: scenario 'ask': test 'ask' is interactive",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+    }
+
+    /// A load run of a suite that misses a variable, declared by its file
+    /// or its `suites:` entry, runs nothing and says `SKIPPED` with the reason.
+    #[tokio::test]
+    async fn the_load_tab_skips_a_suite_that_misses_a_variable() {
+        let l = Suite::new("l")
+            .requires(["F_APITEST"])
+            .test("steady", |_cx| async { Ok(()) });
+        let mut opts = options(vec![l]);
+        opts.cfg.interactive = InteractivePolicy::Skip;
+        opts.cfg.suite_requires = [(
+            "l".to_string(),
+            Requires {
+                vars: vec!["E_APITEST".into()],
+                hint: Some("ask the vault".into()),
+            },
+        )]
+        .into();
+        let mut console = Scripted::new(&[
+            ("skipped", key('4')),
+            ("Enter starts a load run", code(KeyCode::Enter)),
+            ("SKIPPED", key('q')),
+        ]);
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+        for shown in [
+            "l::steady · skipped",
+            "nothing ran",
+            "SKIPPED  missing required variables: E_APITEST, F_APITEST; hint: ask",
         ] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }
