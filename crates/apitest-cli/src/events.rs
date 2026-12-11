@@ -28,9 +28,10 @@ pub(crate) fn parse(s: &str) -> Result<EventsOut, String> {
 }
 
 /// The thread that writes the events. Dropping it waits for the thread,
-/// which ends after `RunFinished` or once every sink is gone (a load run
-/// sends no `RunFinished`), so the end of
-/// the stream is written even when the run panics.
+/// which ends after `RunFinished` or once the last clone of the sink is
+/// dropped, so the end of the stream is written even when the run panics.
+/// A load run sends no `RunFinished`: drop every sink before the writer
+/// (declare the writer first), or dropping it waits forever.
 pub(crate) struct Writer(Option<JoinHandle<std::io::Result<()>>>);
 
 impl Writer {
