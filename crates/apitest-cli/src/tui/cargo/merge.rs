@@ -387,7 +387,8 @@ impl Merge {
     }
 
     /// Under `cargo test`, one line per test id that more than one
-    /// process planned, naming each by its tests; `None` if there is none
+    /// process planned, naming each by its tests in that id's suite; `None`
+    /// if there is none
     /// or under nextest. Each binary runs once per cargo invocation, and a
     /// rerun's invocations select distinct ids, so such an id is defined
     /// in two binaries, and the merge keeps only one of its results.
@@ -397,10 +398,10 @@ impl Merge {
         if self.nextest {
             return None;
         }
-        let mut by_id: BTreeMap<&str, Vec<&Conn>> = BTreeMap::new();
+        let mut by_id: BTreeMap<(&str, &str), Vec<&Conn>> = BTreeMap::new();
         for c in self.conns.values() {
-            for (_, t) in &c.planned {
-                let cs = by_id.entry(&t.id).or_default();
+            for (suite, t) in &c.planned {
+                let cs = by_id.entry((&t.id, suite)).or_default();
                 // A process that planned an id twice is still one binary.
                 if !cs.last().is_some_and(|l| std::ptr::eq(*l, c)) {
                     cs.push(c);
@@ -410,8 +411,11 @@ impl Merge {
         let lines: Vec<String> = by_id
             .into_iter()
             .filter(|(_, cs)| cs.len() > 1)
-            .map(|(id, cs)| {
-                let procs: Vec<String> = cs.iter().map(|c| format!("(tests: {})", c.ids(None))).collect();
+            .map(|((id, suite), cs)| {
+                let procs: Vec<String> = cs
+                    .iter()
+                    .map(|c| format!("({suite}: {})", c.ids(Some(suite))))
+                    .collect();
                 format!(
                     "test id {id} is defined in {} test binaries, whose processes planned {}; only one result is kept, so rename one",
                     cs.len(),
@@ -1140,30 +1144,62 @@ mod tests {
         assert_eq!(planned.next_back(), Some(("run-f", BUILD_SUITE)));
     }
 
+    /// The merged events of two processes that both plan `s::a`, one of
+    /// them also `s::b` and `t::c`, under nextest if `nextest`.
+    fn collided(nextest: bool) -> Vec<Event> {
+        let mut m = Merge {
+            nextest,
+            ..Merge::default()
+        };
+        let mut out = feed(
+            &mut m,
+            0,
+            process("f", "h", "s::a", Outcome::Passed, RunOutcome::Passed),
+        );
+        let mut b = process("f", "h", "s::a", Outcome::Passed, RunOutcome::Failed);
+        b[0] = started("f", "h", &["s::a", "s::b"]);
+        // A test of another suite isn't named.
+        if let Event::RunStarted { suites, .. } = &mut b[0] {
+            let mut other = suites[0].clone();
+            other.suite = "t".into();
+            other.tests.truncate(1);
+            other.tests[0].id = "t::c".into();
+            suites.push(other);
+        }
+        out.extend(feed(&mut m, 1, b));
+        out.extend(m.finish(Exit::default(), 1.0).0);
+        out
+    }
+
+    /// The UI's tree shows a duplicate id as a failed test of `[cargo]`.
+    #[test]
+    fn a_duplicate_id_shows_in_the_tree() {
+        let out = collided(false);
+        let mut app = crate::tui::app::App::new(
+            apitest::runner::Selection::All,
+            std::collections::HashMap::new(),
+        );
+        let t = Instant::now();
+        app.run_started(t);
+        for e in &out {
+            app.on_event(e, t);
+        }
+        let cargo = app.tree.suites.iter().find(|s| s.name == BUILD_SUITE);
+        let test = cargo.and_then(|s| s.tests.iter().find(|t| t.name == "duplicate_ids"));
+        assert!(
+            test.is_some_and(|t| t.status == crate::tui::tree::Status::Failed),
+            "{:?}",
+            app.tree.suites
+        );
+    }
+
     /// Under `cargo test`, two processes that plan the same test id fail
     /// `[cargo]::duplicate_ids`, naming the id and both processes, even
     /// when the merged copy passed; under nextest, where every test runs
     /// in a process of its own, they don't.
     #[test]
     fn a_test_id_from_two_binaries_fails_under_cargo_test() {
-        let merged = |nextest: bool| {
-            let mut m = Merge {
-                nextest,
-                ..Merge::default()
-            };
-            let mut out = feed(
-                &mut m,
-                0,
-                process("f", "h", "s::a", Outcome::Passed, RunOutcome::Passed),
-            );
-            let mut b = process("f", "h", "s::a", Outcome::Passed, RunOutcome::Failed);
-            b[0] = started("f", "h", &["s::a", "s::b"]);
-            out.extend(feed(&mut m, 1, b));
-            out.extend(m.finish(Exit::default(), 1.0).0);
-            out
-        };
-
-        let out = merged(false);
+        let out = collided(false);
         assert_eq!(
             finished_ids(&out),
             ["s::a", "s::a", "[cargo]::duplicate_ids"]
@@ -1180,13 +1216,13 @@ mod tests {
         assert_eq!(
             message.as_deref(),
             Some(
-                "test id s::a is defined in 2 test binaries, whose processes planned (tests: s::a) \
-                 and (tests: s::a, s::b); only one result is kept, so rename one"
+                "test id s::a is defined in 2 test binaries, whose processes planned (s: s::a) \
+                 and (s: s::a, s::b); only one result is kept, so rename one"
             )
         );
         assert_eq!(outcome(&out), RunOutcome::Failed);
 
-        let out = merged(true);
+        let out = collided(true);
         assert_eq!(finished_ids(&out), ["s::a", "s::a"]);
     }
 
