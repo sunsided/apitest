@@ -18,9 +18,7 @@ needs before it can be merged.
    - [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh/);
    - nightly Rust plus [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) for fuzzing;
    - Node.js for the npm package (`task npm:check`, `task npm:smoke`) and Python 3.10+ for the
-     bindings (`task py:test`);
-   - [GitVersion](https://gitversion.net/) 7 (`dotnet tool install -g GitVersion.Tool`) for
-     releases; set `DO_NOT_TRACK=1` to opt out of its telemetry.
+     bindings (`task py:test`).
 4. Install the git hooks with [prek](https://prek.j178.dev/) (`prek install`), or with
    `pre-commit install`. Fast checks run on commit; clippy and tests run on push.
 
@@ -76,7 +74,7 @@ Copilot's `copilot/*` branches are renamed to `feature/*` before anyone works on
 - PRs are merged with a merge commit, or squashed using the PR title and description. Write
   both with care. Head branches are deleted after the merge.
 - Keep PRs focused. CI must be green.
-- Do not bump versions by hand. Releases are tag-driven (see below).
+- Do not bump versions or edit `CHANGELOG.md` by hand. The release PR does both (see below).
 
 ## Releases
 
@@ -84,20 +82,45 @@ Versions follow [Semantic Versioning 2.0](https://semver.org/spec/v2.0.0.html), 
 implements it (in `0.x`, a minor bump is breaking). All crates, the npm packages and the
 Python package share one version.
 
-Versions come from GitVersion (`GitVersion.yml`): `main` is `X.Y.Z-alpha.N`, `release/*` and
-`hotfix/*` branches are `X.Y.Z-beta.N`, and a `vX.Y.Z` tag is the stable release.
-`Cargo.toml` holds the next `-alpha` placeholder; set the following one after a release.
+Releases are prepared by [release-plz](https://release-plz.dev/) (`release-plz.toml`,
+`.github/workflows/release-plz.yml`):
 
-To release, run `task release:tag` on `main` (`PRE=1` tags the current pre-release instead).
-It asks before it creates and pushes the tag. The tag then triggers:
+1. Every push to `main` opens or updates the release PR (titled "Release vX.Y.Z", on a
+   `release/plz-*` branch). It bumps `[workspace.package] version` and the workspace path
+   dependencies, and adds the new section to the root `CHANGELOG.md`.
+   - The bump comes from the commit subjects. In `0.x`, subjects starting with Break, Change,
+     Rename, Replace, Remove, Drop or Delete, or a `BREAKING CHANGE:` line, give a minor bump;
+     everything else gives a patch bump. cargo-semver-checks raises it to a minor bump when the
+     public API breaks.
+   - Review the changelog and the version in the PR, and edit them there if needed.
+2. To release, merge the release PR. release-plz then creates the `vX.Y.Z` tag on it (one tag
+   for the whole workspace). It does not publish and does not create the GitHub Release.
+3. The tag triggers:
+   - `publish-crates-io.yml`: checks that the tag equals the workspace version, verifies the
+     tagged commit and publishes `apitest-macros`, `apitest` and `apitest-cli` to crates.io via
+     trusted publishing, from the protected `crates-io` environment;
+   - `release-binaries.yml`: checks the tag the same way, builds auditable binaries for Linux
+     (glibc and musl), macOS and Windows with SBOMs and attestations, creates the GitHub
+     Release with generated notes, and publishes `@sunsided/apitest` and its platform packages
+     to npm via trusted publishing, from the protected `npm` environment. The npm version is
+     set from the same tag.
 
-- `publish-crates-io.yml`: verifies the tagged commit and publishes `apitest-macros`, `apitest`
-  and `apitest-cli` to crates.io via trusted publishing, from the protected `crates-io`
-  environment;
-- `release-binaries.yml`: builds auditable binaries for Linux (glibc and musl), macOS and
-  Windows with SBOMs and attestations, creates the GitHub Release with generated notes, and
-  publishes `@sunsided/apitest` and its platform packages to npm via trusted publishing, from the
-  protected `npm` environment.
+A failed publish leaves the tag in place, and release-plz treats a tagged version as released.
+Fix the cause and re-run the failed job; do not delete and recreate the tag.
+
+Trusted publishing only works for packages that already exist, so the first release of a new
+crate or npm package is published by hand, from the tag:
+
+- crates.io: `cargo publish --workspace --locked` on the tagged commit publishes
+  `apitest-macros`, `apitest` and `apitest-cli` in dependency order. Then add a trusted
+  publisher for each (workflow `publish-crates-io.yml`, environment `crates-io`). The
+  workflow skips versions that are already on crates.io, so re-running it afterwards is safe.
+- npm: the launcher `@sunsided/apitest` and the seven platform packages
+  `@sunsided/apitest-<platform>` (`npm/cli/platforms.json`). Build them from the archives on
+  the GitHub Release the same way the `npm` job does, and publish them by hand with
+  `--access public`, platform packages first. Then add a trusted publisher for each (workflow
+  `release-binaries.yml`, environment `npm`). The npm job does not skip published versions:
+  do not re-run it for a version published by hand.
 
 Verify a downloaded binary with `gh attestation verify <archive-or-binary> --repo sunsided/apitest`.
 

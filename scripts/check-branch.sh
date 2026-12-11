@@ -6,8 +6,9 @@
 # branch defaults to the current branch; the model defaults to $BRANCH_FLOW or "github".
 #   github:  main, feature/*, hotfix/*, release/*                   (GitHub Flow)
 #   gitflow: main, develop, feature/*, release/*, hotfix/*, support/* (Git Flow)
-# release/* and hotfix/* are release branches in both models (GitVersion: -beta builds) and
-# release/* also carries release-plz PRs. dependabot/* is allowed because it cannot be renamed.
+# release/* and hotfix/* are release branches in both models, and release/* also carries the
+# release-plz PRs (release/plz-<timestamp>, pr_branch_prefix in release-plz.toml).
+# dependabot/* is allowed because it cannot be renamed.
 # copilot/* (Copilot cloud agent) only warns: migrate it to feature/* before working on it.
 set -eu
 

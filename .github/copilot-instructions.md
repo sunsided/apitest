@@ -16,6 +16,6 @@ This is a Rust project with strict conventions. Path-specific rules live in
   `fix/`, `chore/`, `deps/` or `copilot/`. Before working on a `copilot/*` branch, rename it
   to `feature/*`.
 - CONTRIBUTING.md wins over these instructions where they differ.
-- Versions come from GitVersion and release tags (`task release:tag`); do not bump versions by hand.
+- release-plz owns versions and `CHANGELOG.md` (the release PR); do not bump versions by hand.
 - Review rules: `docs/review/README.md` lists the topic files by path. Read the topics whose
   `applyTo` matches the changed files.
