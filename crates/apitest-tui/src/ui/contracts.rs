@@ -348,6 +348,7 @@ mod tests {
             app.on_key(key('j'));
             screen(&app, Instant::now(), 100, 20);
         }
+        assert_eq!(app.contracts.row, 19);
         for _ in 0..3 {
             app.on_key(key('k'));
         }

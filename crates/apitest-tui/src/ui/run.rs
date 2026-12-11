@@ -692,6 +692,7 @@ mod tests {
             app.on_key(key('j'));
             screen(&app, t0, 100, 24);
         }
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 29)));
         let bottom = app.tab.tree_top.get();
         assert!(bottom > 0);
         for _ in 0..3 {
@@ -700,8 +701,9 @@ mod tests {
         let shown = screen(&app, t0, 100, 24);
         assert_eq!(app.tab.tree_top.get(), bottom);
         assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 26)));
+        // The tree's rows, not the detail pane's or the timeline's.
         for below in ["t27", "t28", "t29"] {
-            assert!(shown.contains(below), "{shown}");
+            assert!(shown.contains(&format!("│  · {below}  ")), "{shown}");
         }
     }
 
