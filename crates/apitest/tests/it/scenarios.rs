@@ -1634,6 +1634,33 @@ async fn scripts_retry_with_eventually() {
     }
 }
 
+/// `run_suites` refuses suites that share a name before anything runs: the
+/// error names every shared name, no event is sent and no fixture is set up.
+#[tokio::test]
+async fn run_suites_rejects_suites_of_one_name() {
+    let setups = Arc::new(AtomicUsize::new(0));
+    let suite = |name: &str| {
+        let s = setups.clone();
+        Suite::new(name)
+            .fixture("token", Scope::Run, move |_| {
+                s.fetch_add(1, Ordering::SeqCst);
+                async { Ok("t") }
+            })
+            .test("t", |_cx| async { Ok(()) })
+    };
+    let (sink, mut rx) = apitest::events::EventSink::new();
+    let cfg = RunConfig::default().quiet(true).events(sink);
+
+    let suites = [suite("a"), suite("b"), suite("a"), suite("b"), suite("c")];
+    let e = apitest::run_suites(&suites, &cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("more than one suite is named 'a', 'b';"), "{e}");
+    assert!(rx.try_recv().is_none());
+    assert_eq!(setups.load(Ordering::SeqCst), 0);
+}
+
 /// A run fixture is set up once for all suites of `run_suites`, every suite
 /// sees its value on the run frame, and its teardown runs once after the last
 /// suite. `run_suite` on its own is a run of its own.
@@ -1665,7 +1692,10 @@ async fn run_fixtures_are_set_up_once_per_run() {
     });
     let cfg = RunConfig::default().quiet(true);
 
-    for report in apitest::run_suites(&[declaring.clone(), other], &cfg).await {
+    for report in apitest::run_suites(&[declaring.clone(), other], &cfg)
+        .await
+        .unwrap()
+    {
         report.assert_passed();
     }
     assert_eq!(setups.load(Ordering::SeqCst), 1);
@@ -1822,7 +1852,9 @@ async fn a_suite_that_misses_a_declared_variable_is_skipped() {
     let mut c = RunConfig::new("http://127.0.0.1:9").quiet(true);
     c.requires.hint = Some("run task test".into());
 
-    let reports = apitest::runner::run_suites(&[needs.clone(), counted("plain")], &c).await;
+    let reports = apitest::runner::run_suites(&[needs.clone(), counted("plain")], &c)
+        .await
+        .unwrap();
     let reason = "missing required variables: RUST_TOKEN_APITEST; hint: run task test";
     assert!(
         matches!(&reports[0].tests[0].outcome, Outcome::Skipped { reason: r } if r == reason),
