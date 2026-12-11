@@ -75,9 +75,53 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Back from an opened run to the live one",
     },
     Binding {
-        keys: "1",
+        keys: "1 3",
         bar: None,
-        help: "Switch to the Run tab",
+        help: "Switch tabs: 1 Run, 3 Contracts",
+    },
+    Binding {
+        keys: "?",
+        bar: Some("help"),
+        help: "Help",
+    },
+    Binding {
+        keys: "q",
+        bar: Some("quit"),
+        help: "Quit. During a run it waits for the run to finish",
+    },
+];
+
+/// The key map of the Contracts tab.
+pub(crate) const CONTRACTS_TAB: &[Binding] = &[
+    Binding {
+        keys: "u",
+        bar: Some("update lock"),
+        help: "Run everything and write the lockfile if the run passes, like --update-lock; asks first",
+    },
+    Binding {
+        keys: "a",
+        bar: Some("all"),
+        help: "Run everything again, which checks drift again",
+    },
+    Binding {
+        keys: "w",
+        bar: Some("watch"),
+        help: "Watch mode on or off: rerun when a suite file, apitest.nova, a .env file or a spec changes",
+    },
+    Binding {
+        keys: "↑ ↓ ← →",
+        bar: None,
+        help: "Select a contract and a drift target; the pane below shows their findings",
+    },
+    Binding {
+        keys: "PgUp PgDn",
+        bar: None,
+        help: "Scroll the findings",
+    },
+    Binding {
+        keys: "1 3",
+        bar: None,
+        help: "Switch tabs: 1 Run, 3 Contracts",
     },
     Binding {
         keys: "?",

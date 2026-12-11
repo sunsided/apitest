@@ -10,6 +10,7 @@ use apitest::events::{Event, RunOutcome};
 use apitest::runner::Selection;
 
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
+use crate::contracts::Contracts;
 use crate::driver::RunResult;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::model::RunInfo;
@@ -29,6 +30,18 @@ pub(crate) enum Action {
     Edit(PathBuf),
     /// Watch mode went on or off.
     Watch,
+    /// Start a run of these tests that updates the lockfile if it passes.
+    UpdateLock(Selection),
+}
+
+/// The tab on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Tab {
+    /// The Run tab.
+    #[default]
+    Run,
+    /// The Contracts tab.
+    Contracts,
 }
 
 /// The UI's state.
@@ -65,6 +78,10 @@ pub(crate) struct App {
     pub(crate) timings: Timings,
     /// The Run tab's selection, focus and filter.
     pub(crate) tab: RunTab,
+    /// The tab on screen.
+    pub(crate) screen: Tab,
+    /// The Contracts tab: pins, drift and coverage.
+    pub(crate) contracts: Contracts,
     /// The file each suite was loaded from, by name; names that several
     /// files use are missing.
     files: HashMap<String, PathBuf>,
@@ -114,6 +131,8 @@ impl App {
             tree: Tree::default(),
             timings: Timings::default(),
             tab: RunTab::default(),
+            screen: Tab::Run,
+            contracts: Contracts::default(),
             files,
             help: false,
             modal: None,
@@ -163,11 +182,19 @@ impl App {
             return Action::None;
         }
 
-        if self.tab.focus == Focus::Runs && !self.tab.typing && self.runs_key(key) {
+        let run_tab = self.screen == Tab::Run;
+        if run_tab && self.tab.focus == Focus::Runs && !self.tab.typing && self.runs_key(key) {
             return Action::None;
         }
 
-        match self.tab.on_key(key, &mut self.tree) {
+        let request = match self.screen {
+            Tab::Run => self.tab.on_key(key, &mut self.tree),
+            Tab::Contracts => match self.contracts_key(key) {
+                Some(action) => return action,
+                None => Request::Unhandled,
+            },
+        };
+        match request {
             Request::None => {}
             Request::Run(select) => return self.rerun(select),
             Request::Edit(suite) => return self.edit(&suite),
@@ -179,6 +206,8 @@ impl App {
                 KeyCode::Char('b') => self.pin(self.shown_file().as_deref()),
                 KeyCode::Char('w') => return self.toggle_watch(),
                 KeyCode::Esc => self.close(),
+                KeyCode::Char('1') => self.screen = Tab::Run,
+                KeyCode::Char('3') => self.screen = Tab::Contracts,
                 _ => {}
             },
         }
@@ -308,6 +337,7 @@ impl App {
         self.run.on_event(event, at);
         self.tree.on_event(event, at);
         self.timings.on_event(event);
+        self.contracts.on_event(event);
         if matches!(event, Event::RunStarted { .. }) {
             self.compare();
         }
@@ -335,15 +365,21 @@ impl App {
     /// The run task ended with `result`, after its stream.
     pub(crate) fn run_done(&mut self, result: RunResult) {
         self.withdraw_prompt();
-        match result {
-            Ok(errors) if !errors.is_empty() => {
+        // A panic's message arrived with `RunFinished { crashed }`.
+        if let Ok(done) = result {
+            if !done.errors.is_empty() {
                 self.notice = Some(format!(
                     "run fixture teardown failed: {}",
-                    errors.join("; ")
+                    done.errors.join("; ")
                 ));
             }
-            // A panic's message arrived with `RunFinished { crashed }`.
-            Ok(_) | Err(_) => {}
+
+            if let Some(lock) = done.lock {
+                self.notice = Some(match self.notice.take() {
+                    Some(n) => format!("{n}; {lock}"),
+                    None => lock,
+                });
+            }
         }
 
         self.save_run();
@@ -594,7 +630,7 @@ pub(crate) mod tests {
         assert!(app.quitting && !app.done());
 
         app.on_event(&finished(RunOutcome::Failed), now);
-        app.run_done(Ok(vec![]));
+        app.run_done(Ok(crate::driver::Done::default()));
         assert!(app.done());
     }
 

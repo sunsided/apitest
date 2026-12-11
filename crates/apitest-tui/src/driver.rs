@@ -9,14 +9,25 @@ use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Cancel;
 use apitest::events::{EventReceiver, EventSink, observe_run};
-use apitest::runner::{RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite};
+use apitest::runner::{
+    RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite, update_lockfile,
+};
 use apitest::suite::Suite;
 
 use crate::prompt::{Asked, TuiPrompter};
 
-/// What a finished run task hands back: the errors of the run fixtures'
-/// teardown, masked. The reports arrive as events.
-pub(crate) type RunResult = Result<Vec<String>, JoinError>;
+/// What a finished run task hands back. The reports arrive as events.
+pub(crate) type RunResult = Result<Done, JoinError>;
+
+/// What a run task ends with, besides its events.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Done {
+    /// The errors of the run fixtures' teardown, masked.
+    pub(crate) errors: Vec<String>,
+    /// For a run that was to update the lockfile: whether it did, or why
+    /// not, masked.
+    pub(crate) lock: Option<String>,
+}
 
 /// Starts runs of the loaded suites.
 pub(crate) struct Runner {
@@ -27,6 +38,9 @@ pub(crate) struct Runner {
     pub(crate) cfg: RunConfig,
     /// The prompts of the runs' interactive tests, for the UI to answer.
     pub(crate) prompts: mpsc::UnboundedReceiver<Asked>,
+    /// Whether the loaded suites are only part of the project's, so a
+    /// lockfile update keeps the usage of the others.
+    pub(crate) partial: bool,
 }
 
 /// A run in progress.
@@ -35,7 +49,7 @@ pub(crate) struct ActiveRun {
     /// Its events.
     pub(crate) rx: EventReceiver,
     /// The task running it.
-    pub(crate) task: JoinHandle<Vec<String>>,
+    pub(crate) task: JoinHandle<Done>,
     /// Stops it; its cleanups still run.
     pub(crate) cancel: Cancel,
 }
@@ -50,7 +64,13 @@ impl Runner {
             suites: Arc::new(suites),
             cfg,
             prompts,
+            partial: false,
         }
+    }
+
+    /// The loaded suites.
+    pub(crate) fn suites(&self) -> &[Suite] {
+        &self.suites
     }
 
     /// Runs `suites` under `cfg` from now on, asking through the same
@@ -66,8 +86,21 @@ impl Runner {
     /// and the drift check run again, so a rerun behaves like
     /// `apitest run`.
     pub(crate) fn start(&self, select: Selection, only: Option<&BTreeSet<String>>) -> ActiveRun {
+        self.spawn(select, only, false)
+    }
+
+    /// Starts a run of the tests `select` picks in every suite that writes
+    /// their contract usage to the lockfile if it passes, as
+    /// `apitest run --update-lock` does.
+    pub(crate) fn start_locking(&self, select: Selection) -> ActiveRun {
+        self.spawn(select, None, true)
+    }
+
+    /// [`Runner::start`], updating the lockfile after the run with `lock`.
+    fn spawn(&self, select: Selection, only: Option<&BTreeSet<String>>, lock: bool) -> ActiveRun {
         let (sink, rx) = EventSink::new();
         let mut cfg = self.cfg.clone();
+        cfg.update_lock = lock;
         cfg.only.clear();
         cfg.select = select;
         cfg.events = Some(sink);
@@ -85,9 +118,15 @@ impl Runner {
             ),
             None => self.suites.clone(),
         };
+        let partial = self.partial || only.is_some();
         let task = tokio::spawn(async move {
             let (owned, c) = (suites.clone(), cfg.clone());
-            observe_run(&suites, &cfg, async move { run_all(&owned, &c).await }).await
+            observe_run(
+                &suites,
+                &cfg,
+                async move { run_all(&owned, &c, partial).await },
+            )
+            .await
         });
 
         ActiveRun { rx, task, cancel }
@@ -95,9 +134,10 @@ impl Runner {
 }
 
 /// Runs `suites` under `cfg` between the run fixtures' setup and teardown,
-/// as `apitest run` does. Returns the teardown errors and whether the run
-/// passed.
-async fn run_all(suites: &[Suite], cfg: &RunConfig) -> (Vec<String>, bool) {
+/// as `apitest run` does, and then updates the lockfile if `cfg` asks for
+/// it; a `partial` run is some of the loaded suites. Returns how it ended
+/// and whether the run passed.
+async fn run_all(suites: &[Suite], cfg: &RunConfig, partial: bool) -> (Done, bool) {
     let selected = suites.iter().any(|s| selects_tests(s, cfg));
     let (setup, fixtures) = if selected {
         match RunFixtures::setup(suites, cfg).await {
@@ -109,12 +149,14 @@ async fn run_all(suites: &[Suite], cfg: &RunConfig) -> (Vec<String>, bool) {
     };
 
     let mut passed = setup.is_ok();
+    let mut reports = vec![];
     for s in suites {
         let report = match &setup {
             Ok(()) => run_suite_in(s, cfg, &fixtures).await,
             Err(e) => skip_suite(s, cfg, e),
         };
         passed &= report.passed();
+        reports.push(report);
     }
 
     let errors: Vec<String> = fixtures
@@ -124,7 +166,14 @@ async fn run_all(suites: &[Suite], cfg: &RunConfig) -> (Vec<String>, bool) {
         .map(|e| cfg.redactor.redact(e))
         .collect();
     let passed = passed && errors.is_empty();
-    (errors, passed)
+    let lock = cfg
+        .update_lock
+        .then(|| match update_lockfile(cfg, suites, &reports, partial) {
+            Ok(None) => "lockfile updated".to_string(),
+            Ok(Some(why)) => format!("lockfile not updated: {why}"),
+            Err(e) => cfg.redactor.redact(&format!("lockfile not updated: {e:#}")),
+        });
+    (Done { errors, lock }, passed)
 }
 
 #[cfg(test)]
@@ -159,7 +208,7 @@ mod tests {
             }
         }
 
-        assert_eq!(run.task.await.unwrap(), Vec::<String>::new());
+        assert_eq!(run.task.await.unwrap(), Done::default());
         out
     }
 
@@ -212,6 +261,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A run that updates the lockfile writes nothing when a test failed,
+    /// and says why.
+    #[tokio::test]
+    async fn a_failed_run_does_not_update_the_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apitest.lock.nova");
+        let cfg = RunConfig::default().lockfile(&path);
+        let runner = Runner::new(vec![suite()], cfg);
+        let mut run = runner.start_locking(Selection::All);
+        while let Some(e) = run.rx.recv().await {
+            if matches!(e, Event::RunFinished { .. }) {
+                break;
+            }
+        }
+
+        let done = run.task.await.unwrap();
+        assert_eq!(
+            done.lock.as_deref(),
+            Some("lockfile not updated: 1 test failed")
+        );
+        assert!(!path.exists());
     }
 
     #[tokio::test]

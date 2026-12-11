@@ -191,6 +191,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         cfg: cfg.clone(),
         files,
         history,
+        partial: !args.files.is_empty() || args.tags.is_some(),
         tags: args.tags,
         regression: project
             .as_ref()
