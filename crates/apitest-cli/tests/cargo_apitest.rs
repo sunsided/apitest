@@ -243,7 +243,10 @@ fn a_run_without_a_test_process_fails_with_exit_code_2() {
     let (out, err) = text(&o);
     assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
     assert!(err.contains("error[E0425]: no foo here"), "{err}");
-    assert!(err.contains("cargo failed before a test process"), "{err}");
+    assert!(
+        err.contains("the run failed before a test process"),
+        "{err}"
+    );
 
     let cargo = fake_cargo(&d.0, "exit 0");
     let o = cargo_apitest(&d.0, &cargo, &run);

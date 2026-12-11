@@ -201,8 +201,10 @@ async fn tui(args: TuiArgs) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Fails when the listener can't be bound, when cargo failed before a test
-/// process connected (its output goes to stderr), and when none connected:
+/// Fails when the listener can't be bound, when the run failed before a
+/// test process connected (a build error, or a listener that failed after
+/// [`check_listener`](apitest_tui::cargo::check_listener) passed; the
+/// output, which says which, goes to stderr), and when none connected:
 /// then nothing ran.
 async fn run(args: RunArgs) -> Result<bool> {
     let cargo = args.select.cargo();
@@ -238,7 +240,9 @@ async fn run(args: RunArgs) -> Result<bool> {
     };
     if reports.is_empty() && outcome != RunOutcome::Passed && !cancel.is_cancelled() {
         print_output();
-        bail!("cargo failed before a test process reported to apitest; its output is above");
+        bail!(
+            "the run failed before a test process reported to apitest; the output above says why"
+        );
     }
 
     for r in &reports {

@@ -270,10 +270,19 @@ pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
 
 /// Runs every test `cargo` selects without the UI, as the UI's run does:
 /// binds the listener, runs cargo, and merges what the test processes
-/// send. Returns the merged events in order, and the last lines cargo and
-/// its processes printed. Without a test process the events are those of
-/// a failed `[cargo]::build` test if cargo failed, else none. Cancelling
-/// `cancel` interrupts cargo.
+/// send. Cancelling `cancel` interrupts cargo.
+///
+/// Returns `(events, output)`: the merged events in order, and the last
+/// lines of output (cargo's, its processes', and the run's own errors).
+/// Nothing fails as a `Result`. Without a test process, the events are:
+///
+/// - those of a failed `[cargo]::build` test, ending in a failed
+///   `RunFinished`, when cargo failed or the listener couldn't be bound
+///   (then cargo doesn't run, and `output` holds the listener's error);
+/// - none, when cargo passed or the run was cancelled.
+///
+/// Call [`check_listener`] first to fail early on an unusable socket
+/// directory.
 pub async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>, Vec<String>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let invocations = cargo.invocations(&Selection::All);

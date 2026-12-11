@@ -404,9 +404,12 @@ pub fn main() -> ExitCode {
     })
 }
 
-/// Runs `cmd` on a multi-threaded runtime, with a redactor that masks
-/// its output and its error, and maps its outcome to the exit codes
-/// documented on the crate; errors are coloured as `choice` says.
+/// Runs `cmd` on a multi-threaded runtime and maps its outcome to the exit
+/// codes documented on the crate; errors are coloured as `choice` says.
+///
+/// `cmd` gets a clone of the run's redactor, already activated: what it
+/// masks with it, the final error is masked with too. A command without
+/// secrets (`cargo apitest`) may ignore it.
 ///
 /// # Panics
 ///
