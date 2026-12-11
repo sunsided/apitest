@@ -159,8 +159,9 @@ pub(crate) struct RunFile {
     /// A `--cargo` run's target triple, if one was set; `None` is the host's.
     #[serde(default)]
     pub(crate) target: Option<String>,
-    /// The rustflags variables cargo reads, as set when a `--cargo` run
-    /// started; for display, not part of the fingerprint.
+    /// The rustflags variables cargo reads, each with a SHA-256 of its
+    /// value when a `--cargo` run started; to tell whether runs had the
+    /// same flags, not part of the fingerprint.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) rustflags_env: BTreeMap<String, String>,
     /// SHA-256 over what changes what the run measures; `None` if mixed.
