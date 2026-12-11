@@ -763,7 +763,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     let (suites, _) = load_tagged(&args.files, project.as_ref(), &opts, &mut cfg)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
-    cancel_on_ctrl_c(cfg.cancel.clone());
+    cancel_on_ctrl_c(cfg.cancel.clone(), || {});
     let color = use_color(color, &std::io::stdout());
     // No test selected: nothing to set up for.
     let selected = suites.iter().any(|s| selects_tests(s, &cfg));
@@ -848,8 +848,8 @@ fn update_lock(
 }
 
 /// Cancels the run on the first Ctrl-C, so its cleanups still run, and
-/// exits at once with `130` on the second.
-fn cancel_on_ctrl_c(cancel: apitest::Cancel) {
+/// on the second calls `before_exit` and exits at once with `130`.
+fn cancel_on_ctrl_c(cancel: apitest::Cancel, before_exit: fn()) {
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_err() {
             return;
@@ -858,6 +858,7 @@ fn cancel_on_ctrl_c(cancel: apitest::Cancel) {
         cancel.cancel();
         eprintln!("cancelled: finishing cleanups (press Ctrl-C again to exit at once)");
         if tokio::signal::ctrl_c().await.is_ok() {
+            before_exit();
             std::process::exit(130);
         }
     });
@@ -1041,7 +1042,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
 
     let s = load_suite(&args, project.as_ref(), &mut cfg, &scenario)?;
 
-    cancel_on_ctrl_c(cfg.cancel.clone());
+    cancel_on_ctrl_c(cfg.cancel.clone(), || {});
     let color = use_color(color, &std::io::stdout());
     // A suite that misses a variable is skipped by `run_load`; nothing to set up for it.
     let session = match cfg.suite_unmet(&s) {

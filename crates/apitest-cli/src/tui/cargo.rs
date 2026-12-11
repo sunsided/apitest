@@ -52,8 +52,14 @@ use merge::{Exit, Facts, Merge};
 /// `RunFinished`.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// How long cargo gets after the interrupt of a cancel before it is killed.
+/// How long cargo and its test processes get after the interrupt of a
+/// cancel before they are killed.
 const KILL_AFTER: Duration = Duration::from_secs(5);
+
+/// The process group of the cargo now running, `0` if none: what
+/// [`kill_running`] kills.
+#[cfg(unix)]
+static RUNNING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// The last lines of cargo's output that are kept, for a failed build.
 const OUTPUT_LINES: usize = 500;
@@ -709,7 +715,8 @@ async fn capture(
     let status = tokio::select! {
         status = child.wait() => status.with_context(|| format!("waiting for {what}"))?,
         () = cancel.cancelled() => {
-            interrupt(&mut child);
+            let group = child.id().and_then(|id| i32::try_from(id).ok());
+            interrupt(&mut child, group);
             return Ok(None);
         }
     };
@@ -755,8 +762,10 @@ impl<'a> Following<'a> {
     }
 
     /// Runs `program` with `args` until it exits, taking connections and
-    /// their events meanwhile; a cancel interrupts it, and kills it if it
-    /// is still running [`KILL_AFTER`] later.
+    /// their events meanwhile; a cancel interrupts it, and kills it, on
+    /// Unix with its whole process group, if it is still running
+    /// [`KILL_AFTER`] later. A test process that outlives cargo after a
+    /// cancel is killed then too (Unix).
     async fn invocation(
         &mut self,
         listener: &Listener,
@@ -766,23 +775,35 @@ impl<'a> Following<'a> {
         cancel: &Cancel,
     ) -> std::io::Result<ExitStatus> {
         let mut child = spawn(program, args, listener, output)?;
+        // Taken now: once cargo is reaped, `id()` is `None`.
+        let group = child.id().and_then(|id| i32::try_from(id).ok());
+        #[cfg(unix)]
+        RUNNING.store(group.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         let mut kill_at: Option<Instant> = None;
-        loop {
+        let status = loop {
             tokio::select! {
-                status = child.wait() => return status,
+                status = child.wait() => break status,
                 conn = listener.accept() => self.accepted(conn, listener),
                 Some((conn, event)) = self.msgs.1.recv() => self.on_msg(conn, event),
                 () = cancel.cancelled(), if !self.cancelled => {
                     self.cancelled = true;
-                    interrupt(&mut child);
+                    interrupt(&mut child, group);
                     kill_at = Some(Instant::now() + KILL_AFTER);
                 }
                 () = tokio::time::sleep_until(kill_at.unwrap_or_else(Instant::now)), if kill_at.is_some() => {
-                    let _ = child.start_kill();
+                    kill(&mut child, group);
                     kill_at = None;
                 }
             }
+        };
+        #[cfg(unix)]
+        {
+            if let (Some(at), Some(g)) = (kill_at, group) {
+                linger(g, at).await;
+            }
+            RUNNING.store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        status
     }
 
     /// After cargo exited: takes the connections still queued and the
@@ -882,23 +903,66 @@ fn spawn(
     Ok(child)
 }
 
-/// Interrupts `child`: on Unix its process group gets `SIGINT`, as from a
-/// terminal's Ctrl-C; elsewhere it is killed.
-fn interrupt(child: &mut Child) {
+/// Interrupts `child`, the leader of process group `group`: on Unix the
+/// group gets `SIGINT`, as from a terminal's Ctrl-C; elsewhere it is
+/// killed.
+fn interrupt(child: &mut Child, group: Option<i32>) {
+    #[cfg(not(unix))]
+    let _ = group;
     #[cfg(unix)]
-    {
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw);
-        if let Some(g) = group
-            && rustix::process::kill_process_group(g, rustix::process::Signal::INT).is_ok()
-        {
-            return;
-        }
+    if signal_group(group, rustix::process::Signal::INT) {
+        return;
     }
 
     let _ = child.start_kill();
+}
+
+/// Kills `child`, the leader of process group `group`: on Unix the whole
+/// group, so no test process is left behind.
+fn kill(child: &mut Child, group: Option<i32>) {
+    #[cfg(not(unix))]
+    let _ = group;
+    #[cfg(unix)]
+    if signal_group(group, rustix::process::Signal::KILL) {
+        return;
+    }
+
+    let _ = child.start_kill();
+}
+
+/// Sends `signal` to process group `group`; whether it was sent.
+#[cfg(unix)]
+fn signal_group(group: Option<i32>, signal: rustix::process::Signal) -> bool {
+    group
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|g| rustix::process::kill_process_group(g, signal).is_ok())
+}
+
+/// After cargo exited on a cancel: waits until its process group `group`
+/// is empty, or kills what is left of it at `at`.
+#[cfg(unix)]
+async fn linger(group: i32, at: Instant) {
+    let Some(g) = rustix::process::Pid::from_raw(group) else {
+        return;
+    };
+    while rustix::process::test_kill_process_group(g).is_ok() {
+        if Instant::now() >= at {
+            let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Kills the process group of the cargo now running, if any (Unix), for
+/// an exit that skips the run's own cleanup: the second Ctrl-C of
+/// `cargo apitest run`. Elsewhere it does nothing.
+pub(crate) fn kill_running() {
+    #[cfg(unix)]
+    signal_group(
+        Some(RUNNING.load(std::sync::atomic::Ordering::Relaxed)),
+        rustix::process::Signal::KILL,
+    );
 }
 
 /// The last [`OUTPUT_LINES`] lines cargo and its processes printed.
@@ -1120,6 +1184,81 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    /// A cancelled run of `sh -c script` in cargo's place, cancelled once
+    /// the script wrote its test process's pid to the file `$2`; returns
+    /// that pid and how long the run took.
+    #[cfg(unix)]
+    async fn cancel_sh(script: &str) -> (rustix::process::Pid, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let c = Cargo {
+            program: "sh".into(),
+            subcommand: vec!["-c".into(), script.into(), "sh".into()],
+            list: vec![],
+            targets: vec![file.display().to_string()],
+            args: vec![],
+            test_args: vec![],
+            socket_dir: Some(dir.path().to_path_buf()),
+        };
+        // `-c script sh --test <file>`: the file is `$2`.
+        let cancel = Cancel::default();
+        let (c2, f2) = (cancel.clone(), file.clone());
+        tokio::spawn(async move {
+            while std::fs::read_to_string(&f2).map_or(true, |s| !s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            c2.cancel();
+        });
+        let started = Instant::now();
+        run_headless(&c, &cancel).await;
+        let pid = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (
+            rustix::process::Pid::from_raw(pid).unwrap(),
+            started.elapsed(),
+        )
+    }
+
+    /// Whether process `pid` is gone within a second: no such process,
+    /// or a zombie (Linux) its new parent hasn't reaped yet.
+    #[cfg(unix)]
+    async fn gone(pid: rustix::process::Pid) -> bool {
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()));
+            let zombie =
+                stat.is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('Z')));
+            if zombie || rustix::process::test_kill_process(pid).is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// A test process that ignores `SIGINT` (a background job of `sh`)
+    /// is killed at the deadline of a cancel, though cargo (`sleep`, in
+    /// the shell's place) died of the interrupt at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_process_that_outlives_cargo_is_killed() {
+        let (pid, took) = cancel_sh("sleep 60 & echo $! > \"$2\"; exec sleep 61").await;
+        assert!(took >= KILL_AFTER, "{took:?}");
+        assert!(gone(pid).await);
+    }
+
+    /// A cargo and test process that both ignore `SIGINT` are killed
+    /// together at the deadline of a cancel.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cargo_that_ignores_the_interrupt_is_killed_with_its_group() {
+        let (pid, took) = cancel_sh("trap '' INT; sleep 60 & echo $! > \"$2\"; wait").await;
+        assert!(took >= KILL_AFTER, "{took:?}");
+        assert!(gone(pid).await);
     }
 
     /// A headless run whose cargo fails while every apitest test passed
