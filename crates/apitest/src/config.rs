@@ -116,7 +116,7 @@ pub struct Reports {
     pub json: Option<PathBuf>,
     /// Self-contained HTML report path.
     pub html: Option<PathBuf>,
-    /// Markdown summary path, with Mermaid charts.
+    /// Markdown summary path, for PR comments and `$GITHUB_STEP_SUMMARY`.
     pub markdown: Option<PathBuf>,
 }
 

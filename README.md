@@ -18,7 +18,7 @@ API testing and load testing in Rust, with:
 - **Functional and load runs from the same tests.** Any test can be a load scenario: constant VUs, a shared iteration budget, or ramping stages. You get HDR latency histograms and k6-style thresholds (`http.p95 < 300ms`).
 - **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @sunsided/apitest`.
 - **In-process servers over real TCP.** `TestServer::axum(router)` (or `TestServer::spawn` for any framework) serves your app on an ephemeral port. Tests go through the whole ingress path: socket, HTTP, middleware, routing, extractors. Handlers are never called directly.
-- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary with Mermaid charts for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
+- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
 - **NOVA for config.** `apitest.nova` (project config) and `apitest.lock.nova` use [NOVA](https://novafile.dev/), with schemas in [`crates/apitest/schemas/`](https://github.com/sunsided/apitest/tree/main/crates/apitest/schemas) (`apitest-config.novs`, `apitest-lock.novs`). Both files are validated against them on load, with every issue reported by path. OpenAPI documents stay YAML/JSON because that's their standard format.
 
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
@@ -1178,7 +1178,7 @@ The headline gives the counts over all suites and the run's wall time, from the 
 Besides `--junit` and `--json`, `apitest run` writes two reports for people. Both are built from the same masked reports as `--json`, so all formats agree, and neither holds response bodies.
 
 - `--html report.html` (or `reports.html` in `apitest.nova`): one self-contained page with no scripts, fonts or network fetches. It shows the run summary, the slowest tests as bars, and every suite and test with its outcome, duration, steps and failure messages. Suites and tests collapse with `<details>`, and failed ones start open.
-- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a Mermaid pie chart, and each failure (up to 50) with the first line of its message. GitHub renders the charts in pull-request comments and in the job summary.
+- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests with their times as a second table, and each failure (up to 50) with the first line of its message. It is plain Markdown, for pull-request comments and the job summary.
 
 ```text
 reports:
@@ -1187,7 +1187,7 @@ reports:
   markdown: ../target/apitest/summary.md
 ```
 
-The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup, code or math, and chart labels lose their quotes, backticks and line breaks. An `@` is followed by an invisible word joiner, so a test named `@someone` mentions no one when the summary is posted as a comment.
+The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup (strikethrough included), code or math, and turns line breaks into spaces. An `@` is followed by an invisible word joiner, so a test named `@someone` mentions no one when the summary is posted as a comment.
 
 apitest only writes the file. To show it in a GitHub Actions run, append it to the job summary, and to post it on the pull request, use `gh pr comment`:
 
