@@ -1158,7 +1158,7 @@ The headline gives the counts over all suites and the run's wall time, from the 
 Besides `--junit` and `--json`, `apitest run` writes two reports for people. Both are built from the same masked reports as `--json`, so all formats agree, and neither holds response bodies.
 
 - `--html report.html` (or `reports.html` in `apitest.nova`): one self-contained page with no scripts, fonts or network fetches. It shows the run summary, the slowest tests as bars, and every suite and test with its outcome, duration, steps and failure messages. Suites and tests collapse with `<details>`, and failed ones start open.
-- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a Mermaid pie chart, and each failure with the first line of its message. GitHub renders the charts in pull-request comments and in the job summary.
+- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a Mermaid pie chart, and each failure (up to 50) with the first line of its message. GitHub renders the charts in pull-request comments and in the job summary.
 
 ```text
 reports:

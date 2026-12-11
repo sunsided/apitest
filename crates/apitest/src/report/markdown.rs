@@ -6,6 +6,10 @@ use std::fmt::Write as _;
 
 use super::{Outcome, RunSummary, SuiteReport, duration};
 
+/// How many failures the Markdown summary lists, so a run with many keeps
+/// within GitHub's 65,536 characters per comment.
+const MAX_FAILURES: usize = 50;
+
 /// Renders suites as a Markdown summary: the run's figures as a table, the
 /// slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a
 /// Mermaid pie chart, and each failure with the first line of its message.
@@ -128,9 +132,13 @@ fn failure_list(m: &mut String, suites: &[SuiteReport]) {
     }
 
     m.push_str("### Failures\n\n");
-    for (suite, name, message) in items {
+    for (suite, name, message) in items.iter().take(MAX_FAILURES) {
         let first = message.lines().next().unwrap_or_default();
         let _ = writeln!(m, "- **{}::{}**: {}", md(suite), md(name), md(first));
+    }
+
+    if items.len() > MAX_FAILURES {
+        let _ = writeln!(m, "- and {} more", items.len() - MAX_FAILURES);
     }
 
     m.push('\n');
@@ -275,6 +283,17 @@ mod tests {
             axis.contains("\"1. s|‹b›::‹script›x‹/script› | 'rm' 'q' ''' next\""),
             "{axis}"
         );
+    }
+
+    /// The failure list stops after `MAX_FAILURES` and counts the rest.
+    #[test]
+    fn caps_the_failure_list() {
+        let tests = (0..MAX_FAILURES + 3)
+            .map(|i| test(&format!("t{i}"), failed("x"), 1.0, 0.0))
+            .collect();
+        let m = markdown_report(&[suite("a", tests)], 1.0);
+        assert_eq!(m.matches(": x\n").count(), MAX_FAILURES, "{m}");
+        assert!(m.ends_with("- and 3 more\n\n"), "{m}");
     }
 
     /// A run without tests has the table only; a passing one no failures.

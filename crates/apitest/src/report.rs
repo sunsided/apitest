@@ -3,10 +3,11 @@
 //!
 //! Everything here is plain text: [`SuiteReport::render`], [`junit_xml`] and the
 //! JSON form (via `serde`) are read by CI systems, IDEs and `cargo test`, so they
-//! carry no colours, box drawing or miette glyphs. [`html_report`] and
-//! [`markdown_report`] are for people, in a browser or on a pull request; they
-//! escape every value and show only what the redacted reports hold. Terminal output with miette
+//! carry no colours, box drawing or miette glyphs. Terminal output with miette
 //! diagnostics is `SuiteReport::render_terminal` (feature `diagnostics`).
+//! [`html_report`] and [`markdown_report`] are for people, in a browser or on a
+//! pull request; they escape every value and show only what the redacted
+//! reports hold.
 
 use std::fmt::Write as _;
 
