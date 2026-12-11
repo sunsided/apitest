@@ -211,7 +211,8 @@ fn nextest_runs_cargo_nextest() {
 }
 
 /// Cargo failing while every apitest test passed (say a unit test of the
-/// crate failed) fails the run with exit code 1 and shows cargo's output.
+/// crate failed) fails the run with exit code 1, shows cargo's output, and
+/// fails the test `[cargo]::exit` in the reports.
 #[cfg(unix)]
 #[test]
 fn cargo_failing_after_passing_suites_shows_its_output() {
@@ -222,12 +223,26 @@ fn cargo_failing_after_passing_suites_shows_its_output() {
         exe.display()
     );
     let cargo = fake_cargo(&d.0, &body);
-    let o = cargo_apitest(&d.0, &cargo, &["apitest", "run"]);
+    let json = d.0.join("report.json");
+    let o = cargo_apitest(
+        &d.0,
+        &cargo,
+        &["apitest", "run", "--json", json.to_str().unwrap()],
+    );
     let (out, err) = text(&o);
     assert_eq!(o.status.code(), Some(1), "{out}\n{err}");
-    assert!(out.contains("1 passed, 0 failed"), "{out}");
+    assert!(
+        out.contains("Summary: 2 tests (1 passed, 1 failed"),
+        "{out}"
+    );
     assert!(err.contains("unit test boom"), "{err}");
-    assert!(err.contains("every apitest test passed"), "{err}");
+    assert!(err.contains("no apitest test did"), "{err}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    let exit = &report[1]["tests"][0];
+    assert_eq!(report[1]["suite"], "[cargo]", "{report}");
+    assert_eq!(exit["id"], "[cargo]::exit", "{report}");
+    assert_eq!(exit["outcome"]["status"], "failed", "{report}");
 }
 
 /// A build that fails before a test process connects exits 2 with cargo's

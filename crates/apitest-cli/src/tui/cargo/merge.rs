@@ -18,7 +18,7 @@ use apitest::suite::Concurrency;
 
 use crate::tui::history::{Dropped, FingerprintEntry};
 
-/// The suite of the test that shows a failed build.
+/// The suite of the tests that show a failed build or cargo run.
 pub(crate) const BUILD_SUITE: &str = "[cargo]";
 
 /// One test process's connection.
@@ -97,7 +97,7 @@ pub(crate) struct Exit {
     pub(crate) cancelled: bool,
     /// Whether cargo exited unsuccessfully, if not cancelled.
     pub(crate) failed: bool,
-    /// What cargo printed, last lines last, for a build that failed.
+    /// What cargo printed, last lines last, for a failed cargo.
     pub(crate) output: Vec<String>,
 }
 
@@ -318,7 +318,8 @@ impl Merge {
     /// The run ended as `exit` says, after every connection closed: the
     /// combined suite reports, the summed `Dropped` and `RunFinished` of
     /// `ms`, and what the run's file records besides. Without any
-    /// connection, a failed cargo shows its output as a failed test.
+    /// connection, a failed cargo shows its output as a failed test; with
+    /// one, so does a failed cargo that no failed test explains.
     pub(crate) fn finish(mut self, exit: Exit, ms: f64) -> (Vec<Event>, Facts) {
         let facts = self.facts();
         if !facts.connected {
@@ -330,30 +331,48 @@ impl Merge {
             return (events, facts);
         }
 
-        let mut events: Vec<Event> = self
-            .suites
-            .drain(..)
-            .map(|mut s| {
-                if let (Some(a), Some(b)) = (s.first_start, s.last_finish) {
-                    s.report.duration_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
-                }
-                Event::SuiteFinished {
-                    report: s.report,
-                    setup_chain: s.setup_chain,
-                }
-            })
-            .collect();
+        let outcome = self.outcome(&exit);
+        let mut events = vec![];
+        let red = |t: &TestReport| !t.passed() && !matches!(t.outcome, Outcome::Skipped { .. });
+        if outcome == RunOutcome::Failed
+            && exit.failed
+            && !self.suites.iter().any(|s| s.report.tests.iter().any(red))
+        {
+            // A test binary whose harness setup failed never connects.
+            let message = "cargo failed, but no apitest test did: a test binary whose setup failed, \
+                           or a test target that doesn't report to apitest, failed (see cargo's output)";
+            events = self.fail("exit", message, exit.output);
+        }
+        events.extend(self.suites.drain(..).map(|mut s| {
+            if let (Some(a), Some(b)) = (s.first_start, s.last_finish) {
+                s.report.duration_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+            }
+            Event::SuiteFinished {
+                report: s.report,
+                setup_chain: s.setup_chain,
+            }
+        }));
         events.push(self.dropped());
         let run = match self.first.take() {
             Some(Event::RunStarted { run, .. }) => run,
             _ => RunId(String::new()),
         };
-        events.push(Event::RunFinished {
-            run,
-            outcome: self.outcome(&exit),
-            ms,
-        });
+        events.push(Event::RunFinished { run, outcome, ms });
         (events, facts)
+    }
+
+    /// Adds the failed test `name` of [`BUILD_SUITE`] with `message` and
+    /// `logs` to the run, under the first process's identity; returns its
+    /// events, from its plan to its `TestFinished`.
+    fn fail(&mut self, name: &str, message: &str, logs: Vec<String>) -> Vec<Event> {
+        let Some(started) = self.first.clone() else {
+            return vec![];
+        };
+        let (events, report) = cargo_test(started, name, message, logs, 0.0);
+        let r = &mut self.suite(BUILD_SUITE).report;
+        r.not_run = false;
+        put_test(r, report);
+        events
     }
 
     /// The run's outcome: crashed if a process crashed, one line each;
@@ -520,10 +539,37 @@ fn put_test(report: &mut SuiteReport, t: TestReport) {
 /// connected: one failed test in [`BUILD_SUITE`] whose logs are cargo's
 /// `output`.
 fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
-    let id = format!("{BUILD_SUITE}::build");
     let message = "the run failed before any test process connected; cargo's output and the error are in Logs";
+    let started = Event::RunStarted {
+        version: apitest::events::VERSION,
+        run: RunId(String::new()),
+        fingerprint: String::new(),
+        fingerprint_inputs: vec![],
+        host: String::new(),
+        suites: vec![],
+    };
+    let (mut events, _) = cargo_test(started, "build", message, output, ms);
+    events.push(Event::RunFinished {
+        run: RunId(String::new()),
+        outcome: RunOutcome::Failed,
+        ms,
+    });
+    events
+}
+
+/// The events of the failed test `name` of [`BUILD_SUITE`] that took
+/// `ms` and failed with `message`: `started` planning it alone, then its
+/// start, `logs` as its Logs, and its end; and its report.
+fn cargo_test(
+    mut started: Event,
+    name: &str,
+    message: &str,
+    logs: Vec<String>,
+    ms: f64,
+) -> (Vec<Event>, TestReport) {
+    let id = format!("{BUILD_SUITE}::{name}");
     let report = TestReport {
-        name: "build".into(),
+        name: name.into(),
         id: id.clone(),
         outcome: Outcome::Failed {
             message: message.into(),
@@ -534,40 +580,28 @@ fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
         teardown_errors: vec![],
         steps: vec![],
     };
-    let mut events = vec![
-        Event::RunStarted {
-            version: apitest::events::VERSION,
-            run: RunId(String::new()),
-            fingerprint: String::new(),
-            fingerprint_inputs: vec![],
-            host: String::new(),
-            suites: vec![SuitePlan {
-                suite: BUILD_SUITE.into(),
-                tests: vec![TestPlan {
-                    id: id.clone(),
-                    name: "build".into(),
-                    concurrency: Concurrency::default(),
-                    resources: vec![],
-                }],
+    if let Event::RunStarted { suites, .. } = &mut started {
+        *suites = vec![SuitePlan {
+            suite: BUILD_SUITE.into(),
+            tests: vec![TestPlan {
+                id: id.clone(),
+                name: name.into(),
+                concurrency: Concurrency::default(),
+                resources: vec![],
             }],
-        },
-        Event::TestStarted { id },
-    ];
-    let scope = format!("{BUILD_SUITE}/build");
-    events.extend(output.into_iter().map(|line| Event::Log {
+        }];
+    }
+    let scope = format!("{BUILD_SUITE}/{name}");
+    let mut events = vec![started, Event::TestStarted { id }];
+    events.extend(logs.into_iter().map(|line| Event::Log {
         scope: scope.clone(),
         line,
     }));
     events.push(Event::TestFinished {
-        report,
+        report: report.clone(),
         chain: vec![],
     });
-    events.push(Event::RunFinished {
-        run: RunId(String::new()),
-        outcome: RunOutcome::Failed,
-        ms,
-    });
-    events
+    (events, report)
 }
 
 /// `fingerprint` with `build` folded in: SHA-256 over both, as hex.
@@ -727,7 +761,7 @@ mod tests {
         let reports: Vec<&SuiteReport> = events
             .iter()
             .filter_map(|e| match e {
-                Event::SuiteFinished { report, .. } => Some(report),
+                Event::SuiteFinished { report, .. } if report.suite == "s" => Some(report),
                 _ => None,
             })
             .collect();
@@ -1001,7 +1035,8 @@ mod tests {
     }
 
     /// Setup errors of a suite get a line per process with its tests;
-    /// cargo failing fails a run whose processes passed.
+    /// cargo failing fails a run whose processes passed, and, with no
+    /// failed test, adds `[cargo]::exit`.
     #[test]
     fn setup_errors_are_tagged_and_cargo_failing_fails() {
         let mut m = Merge::default();
@@ -1030,6 +1065,44 @@ mod tests {
             Some("no db (tests: s::a)\nno db (tests: s::b)")
         );
         assert_eq!(outcome(&out), RunOutcome::Failed);
+        assert_eq!(finished_ids(&out), ["[cargo]::exit"]);
+    }
+
+    /// Cargo failing while every merged test passed, as when another test
+    /// binary's harness setup failed before it connected, adds a failed
+    /// `[cargo]::exit` test with cargo's output in its logs and report.
+    #[test]
+    fn a_failed_cargo_without_a_red_test_shows_the_output() {
+        let mut m = Merge::default();
+        let mut out = feed(
+            &mut m,
+            0,
+            process("f", "h", "s::a", Outcome::Passed, RunOutcome::Passed),
+        );
+        let exit = Exit {
+            failed: true,
+            output: vec!["apitest::[harness setup] FAILED".into()],
+            ..Exit::default()
+        };
+        out.extend(m.finish(exit, 1.0).0);
+
+        assert_eq!(outcome(&out), RunOutcome::Failed);
+        assert_eq!(finished_ids(&out), ["s::a", "[cargo]::exit"]);
+        assert!(out.iter().any(|e| matches!(e, Event::Log { scope, line }
+            if scope == "[cargo]/exit" && line.contains("harness setup"))));
+        let cargo = out.iter().find_map(|e| match e {
+            Event::SuiteFinished { report, .. } if report.suite == BUILD_SUITE => Some(report),
+            _ => None,
+        });
+        assert!(cargo.is_some_and(|r| !r.passed() && r.tests[0].id == "[cargo]::exit"));
+        // The plan comes under the first process's identity.
+        let mut planned = out.iter().filter_map(|e| match e {
+            Event::RunStarted { run, suites, .. } => {
+                Some((run.0.as_str(), suites[0].suite.as_str()))
+            }
+            _ => None,
+        });
+        assert_eq!(planned.next_back(), Some(("run-f", BUILD_SUITE)));
     }
 
     /// A failed build without any connection shows cargo's output as the
