@@ -235,18 +235,20 @@ impl RunConfig {
     }
 
     /// What is wrong with `requires` under this configuration: the variables
-    /// that are unset or empty, with the hint. `None` when all are set.
+    /// that are unset, empty or not valid UTF-8, with the hint. `None` when all
+    /// are set.
     #[must_use]
     pub fn unmet(&self, requires: &Requires) -> Option<String> {
         let mut missing = vec![];
         for name in &requires.vars {
-            match self.lookup(name) {
-                Some(v) if !v.is_empty() => {
+            match self.try_lookup(name) {
+                Ok(Some(v)) if !v.is_empty() => {
                     if crate::redact::is_secret_name(name) {
                         self.redactor.secret(&v);
                     }
                 }
-                _ => missing.push(name.as_str()),
+                Err(_) => missing.push(format!("{name} (not valid UTF-8)")),
+                Ok(_) => missing.push(name.clone()),
             }
         }
 
@@ -568,6 +570,14 @@ mod tests {
         );
         assert!(err.contains("NOPE_APITEST (used by"), "{err}");
         assert_eq!(c.redactor.redact("tok-123456"), "***");
+        // The names the README and the tests declare count as secret.
+        for name in [
+            "REPORTING_CLIENT_SECRET",
+            "API_TOKEN_APITEST",
+            "ADMIN_TOKEN_APITEST",
+        ] {
+            assert!(crate::redact::is_secret_name(name), "{name}");
+        }
         assert!(c.used_vars().contains_key("UNSET_APITEST"));
 
         c.requires = Requires {

@@ -651,6 +651,29 @@ fn missing_required_variables_stop_the_run_with_the_hint() {
     assert!(!err.contains("printed"), "{err}");
 }
 
+/// A declared variable that is present but not valid UTF-8 is named as such,
+/// not as unset.
+#[cfg(unix)]
+#[test]
+fn a_required_variable_that_is_not_utf8_is_named_as_such() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let p = requiring("required-utf8");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .args(["run", "--var", "KEY=k-12345678"])
+        .env("API_TOKEN_APITEST", std::ffi::OsStr::from_bytes(b"t\xff"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("missing required variables: API_TOKEN_APITEST (not valid UTF-8); hint:"),
+        "{err}"
+    );
+}
+
 /// A suite file whose own variables are missing is skipped with their names
 /// and its hint; the other suite runs, and so does all of it once they are set.
 #[test]
