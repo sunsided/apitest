@@ -73,7 +73,8 @@ Copilot's `copilot/*` branches are renamed to `feature/*` before anyone works on
   PRs. Mark incompatible changes as **Breaking**.
 - PRs are merged with a merge commit, squashed using the PR title and description, or
   rebased. Write the title, the description and the commit subjects with care: the release
-  bump and `CHANGELOG.md` come from the subjects that land on `main`. Head branches are deleted after the merge.
+  bump and `CHANGELOG.md` come from the subjects that land on `main`. Head branches are deleted
+  after the merge.
 - Keep PRs focused. CI must be green.
 - Do not bump versions or edit `CHANGELOG.md` by hand. The release PR does both (see below).
 
