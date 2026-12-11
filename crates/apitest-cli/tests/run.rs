@@ -734,3 +734,44 @@ fn load_events_stream_ticks_with_secrets_masked() {
     assert_eq!(last["iteration_stats"], scenario["iterations"], "{text}");
     assert_eq!(last["http_stats"], scenario["http"], "{text}");
 }
+
+/// `apitest load --events` that stops before the scenario, here on an
+/// unresolved variable, exits at once with 2: the events writer does not
+/// wait for a stream that never ends.
+#[test]
+fn a_load_run_that_stops_early_with_events_exits_at_once() {
+    use std::time::{Duration, Instant};
+
+    let p = project("load-unresolved");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .args([
+            "load",
+            "leak.rhai",
+            "-t",
+            "prints the key",
+            "--events",
+            "ndjson",
+        ])
+        .env_remove("KEY")
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("apitest load --events hung after an early error");
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(2));
+}
