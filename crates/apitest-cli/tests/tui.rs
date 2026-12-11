@@ -102,16 +102,30 @@ fn without_a_terminal_it_refuses_and_tears_down_the_setup() {
     assert_eq!(p.log(), ["setup", "teardown"]);
 }
 
-/// A selection without tests sets nothing up before the refusal.
+/// A selection without tests sets nothing up before the refusal, with
+/// variables resolved or not; a selection with tests does.
 #[test]
 fn a_selection_without_tests_sets_nothing_up() {
-    let p = project("none", STEPS);
+    let actor = "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\n";
+    let p = project("none", &format!("{STEPS}{actor}"));
 
-    let o = apitest_tui(&p.0, &["--only", "no such test"]);
+    for args in [
+        &["--var", "KEY=k", "--only", "no such test"][..],
+        &["--only", "no such test"],
+    ] {
+        let o = apitest_tui(&p.0, args);
+        let err = stderr(&o);
+        assert!(
+            err.contains("apitest tui needs a terminal"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(p.log(), [""; 0], "{args:?}");
+    }
 
+    let o = apitest_tui(&p.0, &["--var", "KEY=k"]);
     let err = stderr(&o);
     assert!(err.contains("apitest tui needs a terminal"), "{err}");
-    assert_eq!(p.log(), [""; 0]);
+    assert_eq!(p.log(), ["setup", "teardown"]);
 }
 
 /// A failed setup is the error, and what it set up is torn down.

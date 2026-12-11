@@ -194,7 +194,10 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     let reload = reloader(args.clone(), redactor.clone(), restart);
 
     let color = use_color(color, &std::io::stdout());
-    let session = if resolved && suites.iter().any(|s| selects_tests(s, &cfg)) {
+    // Two reasons to skip the project's steps: unresolved variables (the UI
+    // opens on its Env tab), or a selection without tests (nothing to run).
+    let selected = suites.iter().any(|s| selects_tests(s, &cfg));
+    let session = if resolved && selected {
         lifecycle::begin(project.as_ref(), &cfg, color).await?
     } else {
         None
