@@ -89,6 +89,8 @@ def test_a_suite_that_misses_a_declared_variable_is_skipped():
     report = s.run("http://127.0.0.1:9", vars={"PY_TOKEN_APITEST": "p-12345678"}, quiet=True)
     assert report["tests"][0]["outcome"]["status"] == "passed", report
     assert ran == ["p-12345678"]
+    with pytest.raises(ValueError, match="empty"):
+        s.requires([""])
 
 
 def test_relative_contract_paths_resolve_against_the_calling_file(tmp_path, monkeypatch):

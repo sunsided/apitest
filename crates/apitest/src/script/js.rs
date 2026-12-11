@@ -63,8 +63,8 @@ globalThis.suite = function (name) {
   const hook = (kind) => (f) => { def.hooks.push({ kind, id: __reg(f, kind) }); return api; };
   const api = {
     requires(vars) {
-      if (!Array.isArray(vars) || vars.some((v) => typeof v !== "string"))
-        throw new TypeError("requires: expected an array of variable names");
+      if (!Array.isArray(vars) || vars.some((v) => typeof v !== "string" || v === ""))
+        throw new TypeError("requires: expected an array of non-empty variable names");
       def.requires.push(...vars);
       return api;
     },
@@ -1068,6 +1068,18 @@ fn convert(d: JsSuite, pool: &Arc<Pool>, base: &Path) -> Result<Suite> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `requires` takes non-empty names only.
+    #[test]
+    fn requires_rejects_empty_names() {
+        let ok = load_str(r#"suite("s").requires(["A", "B"]);"#, Path::new("."), 1).unwrap();
+        assert_eq!(ok[0].requires, ["A", "B"]);
+        for bad in [r#"[""]"#, r#""A""#, "[1]"] {
+            let src = format!(r#"suite("s").requires({bad});"#);
+            let e = format!("{:#}", load_str(&src, Path::new("."), 1).err().unwrap());
+            assert!(e.contains("non-empty variable names"), "{e}");
+        }
+    }
 
     #[test]
     fn suite_frames_drop_prelude_and_native_frames_by_location() {

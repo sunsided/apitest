@@ -191,6 +191,10 @@ fn register_suite_api(engine: &mut Engine) {
                 let name = v
                     .into_string()
                     .map_err(|t| err(format!("requires: expected variable names, got {t}")))?;
+                if name.is_empty() {
+                    return Err(err("requires: a variable name is empty"));
+                }
+
                 s.requires.push(name);
             }
 

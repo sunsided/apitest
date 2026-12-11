@@ -1850,3 +1850,17 @@ async fn a_suite_that_misses_a_declared_variable_is_skipped() {
     assert!(load.passed(), "{}", load.render());
     assert_eq!(ran.load(Ordering::SeqCst), 2);
 }
+
+/// Rhai's `s.requires` takes variable names, none of them empty.
+#[test]
+fn rhai_requires_takes_non_empty_names() {
+    let load = |arg: &str| {
+        let src = format!("let s = suite(\"s\"); s.requires({arg}); s");
+        apitest::script::rhai::load_str(&src, std::path::Path::new("."))
+    };
+    assert_eq!(load(r#"["A", "B"]"#).unwrap()[0].requires, ["A", "B"]);
+    for (bad, why) in [(r#"[""]"#, "is empty"), ("[1]", "expected variable names")] {
+        let e = format!("{:#}", load(bad).err().unwrap());
+        assert!(e.contains(why), "{e}");
+    }
+}
