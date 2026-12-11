@@ -19,7 +19,9 @@ applyTo: "**/Cargo.toml,release-plz.toml,.github/workflows/release-plz.yml,.gith
   `git_release_enable = false`, and keep `release_always = false`: otherwise every push to
   `main` could tag.
 - In 0.x a breaking change is a minor bump (`custom_minor_increment_regex`). A
-  `custom_major_increment_regex` is a bug before 1.0: it jumps to 1.0.0.
+  `custom_major_increment_regex` is a bug before 1.0: it jumps to 1.0.0. The bump is computed
+  from every commit subject on `main` since the last tag (squash titles, or each commit of a
+  merged or rebased PR), so flag a breaking change whose subject would only give a patch bump.
 - `npm/cli/package.json` follows the same version (`npm/scripts/set-version.mjs` from the tag
   at release time); `pyproject.toml` takes it from Cargo (`dynamic = ["version"]`).
 - `apitest`, `apitest-macros` and `apitest-cli` publish to crates.io. They have

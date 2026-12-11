@@ -24,9 +24,10 @@ semver_check = false
 changelog_update = false
 # Release PR branches follow the branching model (scripts/check-branch.sh allows release/*).
 pr_branch_prefix = "release/plz-"
-# Imperative PR title (the default is "chore: release v..."). {{ package }} is set only for one
-# crate and {{ version }} only for one crate or a shared version; unset variables fail the render.
-pr_name = "Release{% if package and version %} {{ package }} v{{ version }}{% elif version %} v{{ version }}{% endif %}"
+# Imperative PR title (the default is "chore: release v..."), also the release commit's subject.
+# The workspace shares one version, so {{ version }} is always set; the guard keeps the render
+# from failing should that ever change.
+pr_name = "Release{% if version %} v{{ version }}{% endif %}"
 # Commits are imperative ("Add X", "Fix Y"), not Conventional Commits, so release-plz matches
 # this regex against the whole message. Everything else is a patch bump. In 0.x the minor is the
 # breaking position; no custom_major_increment_regex, which would jump to 1.0.0.

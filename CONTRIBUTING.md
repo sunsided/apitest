@@ -71,8 +71,9 @@ Copilot's `copilot/*` branches are renamed to `feature/*` before anyone works on
   a blank line and a body that explains *why*. The `commit-msg` hook checks the subject.
 - Every PR description says what changed and why: release notes are generated from merged
   PRs. Mark incompatible changes as **Breaking**.
-- PRs are merged with a merge commit, or squashed using the PR title and description. Write
-  both with care. Head branches are deleted after the merge.
+- PRs are merged with a merge commit, squashed using the PR title and description, or
+  rebased. Write the title, the description and the commit subjects with care: the release
+  bump and `CHANGELOG.md` come from the subjects that land on `main`. Head branches are deleted after the merge.
 - Keep PRs focused. CI must be green.
 - Do not bump versions or edit `CHANGELOG.md` by hand. The release PR does both (see below).
 
@@ -91,8 +92,12 @@ Releases are prepared by [release-plz](https://release-plz.dev/) (`release-plz.t
    - The bump comes from the commit subjects. In `0.x`, subjects starting with Break, Change,
      Rename, Replace, Remove, Drop or Delete, or a `BREAKING CHANGE:` line, give a minor bump;
      everything else gives a patch bump. API breaks are not detected automatically (no
-     cargo-semver-checks), so raise the version in the release PR when a change breaks the API.
-   - Review the changelog and the version in the PR, and edit them there if needed.
+     cargo-semver-checks): start the subject of a breaking commit with one of those verbs, or
+     add a `BREAKING CHANGE:` line to its message.
+   - Review the changelog and the version in the PR, and edit them there if needed. A missed
+     breaking change: raise `[workspace.package] version` and the two path dependency versions
+     in `Cargo.toml` on the release branch; release-plz tags whatever version the merged PR
+     carries. Do this right before merging, since a new push to `main` regenerates the PR.
 2. To release, merge the release PR. release-plz then creates the `vX.Y.Z` tag on it (one tag
    for the whole workspace). It does not publish and does not create the GitHub Release.
 3. The tag triggers:
