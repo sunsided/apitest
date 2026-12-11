@@ -943,6 +943,9 @@ fn write_reports(
 async fn run_setup(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(common)?;
     let cfg = run_config(common, project.as_ref(), redactor)?;
+    // Registers every secret that resolves, for the steps' output; only
+    // `requires:` must be met to set up.
+    let _ = cfg.check_variables();
     cfg.check_required()?;
     let color = use_color(color, &std::io::stdout());
     let Some(session) = lifecycle::begin(project.as_ref(), &cfg, color).await? else {
@@ -963,6 +966,9 @@ async fn run_setup(common: &Common, redactor: &Redactor, color: ColorChoice) -> 
 async fn run_teardown(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(common)?;
     let cfg = run_config(common, project.as_ref(), redactor)?;
+    // Registers every secret that resolves, for the steps' output; a
+    // teardown runs even when some variables don't.
+    let _ = cfg.check_variables();
     let color = use_color(color, &std::io::stdout());
     let Some(session) = lifecycle::open(project.as_ref(), color)? else {
         bail!("no `setup` or `teardown` in apitest.nova");
