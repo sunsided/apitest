@@ -15,14 +15,18 @@ publish = false
 [dependencies]
 apitest = { workspace = true, features = ["diagnostics", "load"] }
 anyhow.workspace = true
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 hdrhistogram = { version = "7.6", default-features = false }
 notify = "8"
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
 ratatui = "0.30"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 apitest = { workspace = true, features = ["axum", "rhai", "js", "cucumber"] }

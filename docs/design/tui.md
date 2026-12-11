@@ -61,7 +61,7 @@ Five tabs. **Run** is the default and gets most of the effort. The others are th
 
 ### Running and rerunning
 
-This is the complete key map of the Run tab. The key bar and the `?` help screen are generated from it, listing only the keys the build supports. The [prototype](#effort) had `r`, `f`, `a`, `/`, `e`, navigation, `?` and a `q` that waits for a running run to finish. `t`, `b` and `w` came with the timing views, history and watch mode. `x` (stop) and `s` (sort) are not built yet.
+This is the complete key map of the Run tab. The key bar and the `?` help screen are generated from it, listing only the keys the build supports. The [prototype](#effort) had `r`, `f`, `a`, `/`, `e`, navigation, `?` and a `q` that waits for a running run to finish. `t`, `b` and `w` came with the timing views, history and watch mode, `x` (stop) with `--cargo`. `s` (sort) is not built yet.
 
 | Key | Action |
 |---|---|
@@ -257,7 +257,7 @@ These reuse code the CLI already has, so each is small. They come after the Run 
 
 ## Rust suites
 
-Rust suites (`#[apitest::test]`, `harness::main`) are compiled into a test binary, so the CLI can't load them as it loads `.rhai` and `.js`. A later step: `apitest tui --cargo [--test api]` runs `cargo test --test api` (or `cargo nextest run`) with `APITEST_EVENTS=unix:<socket path>#<token>` (on Windows, `tcp:127.0.0.1:<port>#<token>`), and the harness sets the event sink from that variable (the harness half, everything below about the test process, is built: see `harness::stream`; the TUI half is not yet). The TUI then follows the run as it follows an in-process one. Rerunning a test passes `--exact <id>`, and watch mode watches the crate sources and rebuilds. With nextest, every test runs in its own process.
+Rust suites (`#[apitest::test]`, `harness::main`) are compiled into a test binary, so the CLI can't load them as it loads `.rhai` and `.js`. A later step: `apitest tui --cargo [--test api]` runs `cargo test --test api` (or `cargo nextest run`) with `APITEST_EVENTS=unix:<socket path>#<token>` (on Windows, `tcp:127.0.0.1:<port>#<token>`), and the harness sets the event sink from that variable (both halves are built: the test process in `harness::stream`, the TUI in `apitest-tui`'s `cargo` module; see [What the build leaves out](#what-the-build-leaves-out)). The TUI then follows the run as it follows an in-process one. Rerunning a test passes `--exact <id>`, and watch mode watches the crate sources and rebuilds. With nextest, every test runs in its own process.
 
 - **One connection per process.** The TUI listens on a socket, and every test process opens its own connection. A FIFO shared by all processes would interleave lines larger than `PIPE_BUF` (4 KiB on Linux), and `TestFinished`, `SuiteFinished`, `RunStarted` and `Log` events are routinely larger than that. With one stream per process, each stream is plain ndjson that needs no extra framing and no sizing to `PIPE_BUF`. The per-stream budgets from [Backpressure](#event-stream) still apply: bulk events past the budget are dropped and counted, and once a stream reaches its lifecycle budget it is marked with one `Truncated` event while the lifecycle events after it are dropped and counted in `Dropped.lifecycle`. No event is shortened.
 - **Runs per process.** Each process sends its own stream, `RunStarted` … `RunFinished`, so the completeness rule from [End of run](#event-stream) holds per stream. The TUI merges the streams into **one run**, which ends when cargo exits, and writes **one history file** for it with the merged `SuiteReport`s. A per-process `RunFinished` writes nothing. The run's outcome is `crashed` if any process crashed, otherwise `cancelled` if the run was cancelled, otherwise `failed` if any process failed, otherwise `passed`. A connection that closes without `RunFinished` (a process was killed) counts as crashed, with the message `test process exited without RunFinished (tests: <ids>)`, and those tests are shown as crashed. The merge rules in full:
@@ -273,6 +273,17 @@ Rust suites (`#[apitest::test]`, `harness::main`) are compiled into a test binar
 - **Opening.** The TUI binds the socket **before** it spawns cargo. If a test process can't connect, the harness fails at startup with an error that names the variable and the address, instead of running without events.
 - **Reader gone.** If the TUI quits or crashes while tests run, writes fail (`EPIPE`, or a reset connection). The sink then turns itself off for the rest of that process and logs one line to stderr. It never fails a test and never retries.
 - **Inheritance.** Unlike a CLI flag, an environment variable reaches every process the tests spawn. The harness reads `APITEST_EVENTS` once and removes it from its own environment, so a test that starts another apitest binary doesn't connect to the TUI by accident.
+
+### What the build leaves out
+
+The TUI half follows the rules above, with these gaps. Each one keeps a `--cargo` run out of the baselines rather than comparing it wrongly:
+
+- **No `compiled` list.** The list step (`cargo nextest list`, or each binary's `--list` after `cargo test --no-run`) is not run, so a run records no `compiled`, `cargo_targets`, `build_profile`, `target` or `rustflags_env`. Without a basis, no `--cargo` run is a baseline candidate or can be pinned (`it ran under cargo`), and the header says `no baseline · --cargo runs are not compared yet`.
+- **Selection.** `All` is recorded only for `cargo test` of whole targets with no other arguments. Any other cargo or test-binary argument makes the run `External` with those arguments as its filter (and `--partition` picked out), even one that selects nothing. The nextest profile is not read for a `default-filter`, so every nextest run is `External { filter: None }`.
+- **Reruns.** A test binary takes one filter, so a rerun of several tests runs cargo once per test with `--exact <id>`, one after the other, and leaves out the arguments after the second `--`.
+- **Stale socket directories** are removed only when their `owner` file names a process that is gone. A directory without an owner file is kept, not removed after 24 hours. Outside Linux there is no start time to compare, so a reused pid keeps a directory too.
+- **Build failures.** Cargo failing before any test process connected shows as the failed test `[cargo]::build`, with cargo's last 500 output lines in its Logs, and nothing is recorded. A run in which no process connected and cargo passed is not recorded either.
+- **Watch mode** watches the `.rs` files and `Cargo.toml`s under the current directory, outside hidden directories and directories with a `CACHEDIR.TAG` (cargo's target directories). It does not follow path dependencies outside it, and `Cargo.lock` is not watched because cargo rewrites it while building.
 
 ## Testing
 
