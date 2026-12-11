@@ -361,7 +361,14 @@ fn real(ids: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-/// The rustflags variables cargo reads among `vars`, for the history.
+/// The rustflags variables cargo reads among `vars`, for the history:
+/// each with a SHA-256 fingerprint of its value, never the value, which
+/// can hold a `--cfg` secret, a token in a `link-arg` or a user's path.
+///
+/// # Cryptography note
+///
+/// A fingerprint, not a protection: it only tells whether two runs had
+/// the same flags. A short or guessable value can be found from it.
 pub(crate) fn rustflags_env(
     vars: impl Iterator<Item = (String, String)>,
 ) -> BTreeMap<String, String> {
@@ -374,6 +381,7 @@ pub(crate) fn rustflags_env(
         .contains(&k.as_str())
             || (k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS"))
     })
+    .map(|(k, v)| (k, merge::sha256_hex(&v)))
     .collect()
 }
 
@@ -1528,6 +1536,30 @@ pub(crate) mod tests {
             if line.starts_with("listing the tests failed"))),
             "{events:?}"
         );
+    }
+
+    /// A run's record holds a fingerprint of each rustflags variable, not
+    /// its value; equal flags still give equal fingerprints, and different
+    /// flags different ones.
+    #[test]
+    fn rustflags_are_recorded_as_fingerprints() {
+        let env = |v: &str| rustflags_env([("RUSTFLAGS".to_string(), v.to_string())].into_iter());
+        let flags = r#"--cfg secret="x""#;
+        let record = Record {
+            facts: Facts::default(),
+            selection: RecordedSelection::All,
+            listed: None,
+            build_profile: "dev".into(),
+            target: None,
+            rustflags_env: env(flags),
+        };
+        let passed = apitest::events::RunOutcome::Passed;
+        let file = record.apply(crate::tui::history::tests::run_file(passed));
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("\"RUSTFLAGS\""), "{json}");
+        assert!(!json.contains("secret"), "{json}");
+        assert_eq!(env(flags), env(flags));
+        assert_ne!(env(flags), env("--cfg other"));
     }
 
     /// The rustflags variables cargo reads, and no others.
