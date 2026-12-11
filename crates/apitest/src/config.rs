@@ -147,12 +147,6 @@ impl SuiteEntry {
     }
 }
 
-impl From<PathBuf> for SuiteEntry {
-    fn from(path: PathBuf) -> Self {
-        SuiteEntry::Path(path)
-    }
-}
-
 /// What the contract drift check compares the pins against (`drift:`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
