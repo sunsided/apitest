@@ -742,13 +742,15 @@ fn trailing_suite_hint(src: &str, error: &rhai::ParseErrorType, at: Position) ->
 /// with its position.
 fn share_top_level_imports(engine: &mut Engine, src: &str) {
     // shortcut: finds imports by text (one per line, unindented, literal path, with an
-    // alias); read them from the AST instead if other forms need to reach closures.
+    // alias, optionally followed by a comment); read them from the AST instead if other
+    // forms need to reach closures.
     let imports: Vec<(&str, &str)> = src
         .lines()
         .filter_map(|l| {
-            l.strip_prefix("import \"")?
-                .trim_end()
-                .strip_suffix(';')?
+            let (stmt, rest) = l.strip_prefix("import \"")?.split_once(';')?;
+            let rest = rest.trim();
+            (rest.is_empty() || rest.starts_with("//") || rest.starts_with("/*"))
+                .then_some(stmt)?
                 .split_once("\" as ")
         })
         .collect();
