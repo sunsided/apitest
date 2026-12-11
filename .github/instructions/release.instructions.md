@@ -1,5 +1,5 @@
 ---
-applyTo: "**/Cargo.toml,GitVersion.yml,.github/workflows/publish-crates-io.yml,.github/workflows/release-binaries.yml,npm/**,crates/apitest-py/pyproject.toml,deny.toml"
+applyTo: "**/Cargo.toml,release-plz.toml,.github/workflows/release-plz.yml,.github/workflows/publish-crates-io.yml,.github/workflows/release-binaries.yml,npm/**,crates/apitest-py/pyproject.toml,deny.toml"
 ---
 
 <!-- generated from docs/review/release.md by scripts/review-index.py; edit the source instead -->
@@ -8,12 +8,22 @@ applyTo: "**/Cargo.toml,GitVersion.yml,.github/workflows/publish-crates-io.yml,.
 
 - Versions are SemVer 2.0. Pre-releases (`-beta.1`) are fine, but build metadata (`+...`) is
   not.
-- GitVersion owns the version. `[workspace.package]` holds the next `-alpha` placeholder and
-  every member uses `version.workspace = true`; the workspace path dependencies carry the
-  same version. Stamping always runs `scripts/zero-version.sh` before `cargo set-version`.
-  Flag hand-edited versions in feature PRs.
-- `npm/cli/package.json` follows the same version (`npm/scripts/set-version.mjs` at release
-  time); `pyproject.toml` takes it from Cargo (`dynamic = ["version"]`).
+- release-plz owns the version and `CHANGELOG.md`: its release PR bumps
+  `[workspace.package] version` and the versions of the workspace path dependencies together,
+  and every member uses `version.workspace = true`. Flag hand-edited versions or changelog
+  entries in feature PRs.
+- One shared version, one `vX.Y.Z` tag for the workspace (`release-plz.toml`: `git_only`,
+  `git_tag_name` at the workspace level, `git_tag_enable` only on `apitest-cli`). release-plz
+  only tags; `publish-crates-io.yml` and `release-binaries.yml` publish from the tag and fail
+  when it differs from the Cargo version. Keep `publish = false` and
+  `git_release_enable = false`, and keep `release_always = false`: otherwise every push to
+  `main` could tag.
+- In 0.x a breaking change is a minor bump (`custom_minor_increment_regex`). A
+  `custom_major_increment_regex` is a bug before 1.0: it jumps to 1.0.0. The bump is computed
+  from every commit subject on `main` since the last tag (squash titles, or each commit of a
+  merged or rebased PR), so flag a breaking change whose subject would only give a patch bump.
+- `npm/cli/package.json` follows the same version (`npm/scripts/set-version.mjs` from the tag
+  at release time); `pyproject.toml` takes it from Cargo (`dynamic = ["version"]`).
 - `apitest`, `apitest-macros` and `apitest-cli` publish to crates.io. They have
   `description`, `license`, `repository`, `readme`, `keywords` (at most 5) and `categories`
   (valid crates.io slugs), and inherit `rust-version`. `apitest-py` keeps `publish = false`.

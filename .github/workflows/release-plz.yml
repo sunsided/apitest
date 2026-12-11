@@ -1,0 +1,79 @@
+# release-plz (release-plz.toml): on every push to main, `release-pr` opens or updates the release
+# PR (version bump plus CHANGELOG.md). Once that PR is merged, `release` creates the vX.Y.Z tag.
+# The tag starts publish-crates-io.yml and release-binaries.yml; release-plz itself never
+# publishes and never creates the GitHub Release.
+#
+# Both jobs act with a GitHub App token (RELEASE_APP_CLIENT_ID, RELEASE_APP_PRIVATE_KEY):
+# tags and PRs created with GITHUB_TOKEN do not trigger other workflows, so neither the tag
+# workflows nor CI on the release PR would run. Both jobs run in the `release-plz` environment,
+# which holds the App's private key and accepts only `main`.
+name: Release-plz
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release:
+    name: release-plz release
+    if: github.repository_owner == 'sunsided'
+    runs-on: ubuntu-latest
+    environment:
+      name: release-plz
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write # create the tag
+          permission-pull-requests: read # find the merged release PR
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # tags and history: git-only mode reads the last release from tags
+          persist-credentials: false # release-plz creates the tag through the API
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+
+  release-pr:
+    name: release-plz release-pr
+    if: github.repository_owner == 'sunsided'
+    runs-on: ubuntu-latest
+    environment:
+      name: release-plz
+    permissions:
+      contents: read
+    # One release-pr run at a time; queue instead of cancelling, so the PR ends up current.
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write # commit to the release PR branch
+          permission-pull-requests: write # open, update and close the release PR
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false # release-plz commits through the API
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
