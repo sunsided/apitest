@@ -13,11 +13,11 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use apitest::events::RunOutcome;
 use apitest::prompt::PromptKind;
 
-use crate::app::{App, Tab};
-use crate::keys;
-use crate::model::RunInfo;
-use crate::mouse::Hit;
-use crate::prompt::{Modal, Mode};
+use crate::tui::app::{App, Tab};
+use crate::tui::keys;
+use crate::tui::model::RunInfo;
+use crate::tui::mouse::Hit;
+use crate::tui::prompt::{Modal, Mode};
 
 mod call;
 mod contracts;
@@ -264,7 +264,7 @@ pub(crate) mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::tests::{finished, key};
+    use crate::tui::app::tests::{finished, key};
     use apitest::runner::Selection;
 
     /// The screen `app` draws at `now`, `width` by `height`, one string per
@@ -347,7 +347,7 @@ pub(crate) mod tests {
                 message: "check the inbox ".repeat(60),
                 last_response: None,
             };
-            app.prompt(crate::prompt::Asked { prompt, reply });
+            app.prompt(crate::tui::prompt::Asked { prompt, reply });
             app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             let shown = screen(&app, Instant::now(), width, 24);
             // Wrapped where needed: `a abort` and `run` may sit on two rows.
@@ -359,7 +359,7 @@ pub(crate) mod tests {
     #[test]
     fn run_tab_of_a_sample_run() {
         let t0 = Instant::now();
-        let mut app = crate::sample::app(t0);
+        let mut app = crate::tui::sample::app(t0);
         for c in ['j', 'j'] {
             app.on_key(key(c));
         }

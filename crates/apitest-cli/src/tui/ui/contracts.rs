@@ -12,8 +12,8 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use apitest::contract::{DriftReport, Severity};
 
 use super::scroll;
-use crate::contracts::{Contracts, Row, short, verdict};
-use crate::mouse::{Hits, Pane};
+use crate::tui::contracts::{Contracts, Row, short, verdict};
+use crate::tui::mouse::{Hits, Pane};
 
 /// Draws the matrix and the selected pair's detail into `area`, and both
 /// into `hits`.
@@ -254,10 +254,10 @@ mod tests {
 
     use apitest::runner::Selection;
 
-    use crate::app::App;
-    use crate::app::tests::key;
-    use crate::contracts::tests::{locked, report};
-    use crate::ui::tests::screen;
+    use crate::tui::app::App;
+    use crate::tui::app::tests::key;
+    use crate::tui::contracts::tests::{locked, report};
+    use crate::tui::ui::tests::screen;
 
     use super::*;
 

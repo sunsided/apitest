@@ -976,7 +976,7 @@ pub(crate) mod tests {
     fn a_replayed_run_keeps_its_steps() {
         use apitest::events::StepId;
 
-        use crate::tree::{Row, Tree};
+        use crate::tui::tree::{Row, Tree};
 
         let step = |name: &str, id: Option<u64>, parent: Option<u64>| StepReport {
             name: name.into(),

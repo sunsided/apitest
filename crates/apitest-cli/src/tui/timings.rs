@@ -8,7 +8,7 @@ use hdrhistogram::Histogram;
 
 use apitest::events::{Event, RequestEvent, StepId};
 
-use crate::baseline::{Counter, Key};
+use crate::tui::baseline::{Counter, Key};
 
 /// What the right pane of the Run tab shows; `t` cycles through them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

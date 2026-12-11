@@ -144,11 +144,18 @@ version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "apitest",
- "apitest-tui",
+ "aws-lc-rs",
  "axum",
  "clap",
+ "hdrhistogram",
+ "notify",
+ "ratatui",
+ "rustix",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -170,25 +177,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "apitest-tui"
-version = "0.1.0-alpha"
-dependencies = [
- "anyhow",
- "apitest",
- "aws-lc-rs",
- "axum",
- "hdrhistogram",
- "notify",
- "ratatui",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "unicode-width 0.2.3",
 ]
 
 [[package]]

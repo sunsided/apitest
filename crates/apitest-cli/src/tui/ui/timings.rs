@@ -7,9 +7,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::run::{duration, float, truncate};
-use crate::app::App;
-use crate::timings::Timings;
-use crate::tree::TestNode;
+use crate::tui::app::App;
+use crate::tui::timings::Timings;
+use crate::tui::tree::TestNode;
 
 /// How many rows the slowest view lists.
 const SLOWEST: usize = 20;
@@ -246,10 +246,10 @@ mod tests {
     use apitest::report::{StepReport, TestReport};
     use apitest::runner::Selection;
 
-    use crate::app::App;
-    use crate::app::tests::key;
-    use crate::sample::{self, TESTS, id};
-    use crate::ui::tests::screen;
+    use crate::tui::app::App;
+    use crate::tui::app::tests::key;
+    use crate::tui::sample::{self, TESTS, id};
+    use crate::tui::ui::tests::screen;
 
     /// The sample run with a fixture setup and a failed cleanup of
     /// `create_invoice`, `create_invoice` selected, after `presses` of `t`.

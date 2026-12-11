@@ -10,21 +10,21 @@ use apitest::events::{Event, RunOutcome};
 use apitest::load::LoadReport;
 use apitest::runner::Selection;
 
-use crate::baseline::{Baselines, Shown, Thresholds, unusable};
-use crate::call_tab::CallTab;
-use crate::call_tab::send::Request as CallRequest;
-use crate::cargo::Record;
-use crate::contracts::Contracts;
-use crate::driver::RunResult;
-use crate::env_tab::EnvTab;
-use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
-use crate::load_tab::LoadTab;
-use crate::model::RunInfo;
-use crate::mouse::Hits;
-use crate::prompt::{Asked, Modal, Mode};
-use crate::run_tab::{Focus, Request, RunTab};
-use crate::timings::Timings;
-use crate::tree::Tree;
+use crate::tui::baseline::{Baselines, Shown, Thresholds, unusable};
+use crate::tui::call_tab::CallTab;
+use crate::tui::call_tab::send::Request as CallRequest;
+use crate::tui::cargo::Record;
+use crate::tui::contracts::Contracts;
+use crate::tui::driver::RunResult;
+use crate::tui::env_tab::EnvTab;
+use crate::tui::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
+use crate::tui::load_tab::LoadTab;
+use crate::tui::model::RunInfo;
+use crate::tui::mouse::Hits;
+use crate::tui::prompt::{Asked, Modal, Mode};
+use crate::tui::run_tab::{Focus, Request, RunTab};
+use crate::tui::timings::Timings;
+use crate::tui::tree::Tree;
 
 /// What the event loop does after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -489,7 +489,7 @@ impl App {
         self.close();
         self.tree
             .suites
-            .retain(|s| s.name != crate::cargo::BUILD_SUITE);
+            .retain(|s| s.name != crate::tui::cargo::BUILD_SUITE);
         self.run.start(at);
         if self.history.is_some() {
             self.run.number = self.runs.next_number();
@@ -827,7 +827,7 @@ pub(crate) mod tests {
         assert!(app.quitting && !app.done());
 
         app.on_event(&finished(RunOutcome::Failed), now);
-        app.run_done(Ok(crate::driver::Done::default()));
+        app.run_done(Ok(crate::tui::driver::Done::default()));
         assert!(app.done());
     }
 
@@ -888,7 +888,7 @@ pub(crate) mod tests {
     /// a notice; keys that need a row do nothing without one.
     #[test]
     fn keys_without_a_target_leave_a_notice_or_nothing() {
-        let mut app = crate::sample::app(Instant::now());
+        let mut app = crate::tui::sample::app(Instant::now());
         assert_eq!(app.on_key(key('e')), Action::None);
         assert_eq!(
             app.notice.as_deref(),
@@ -919,7 +919,7 @@ pub(crate) mod tests {
         assert_eq!(app.notice.as_deref(), Some("history is off (--no-history)"));
 
         let tmp = tempfile::tempdir().unwrap();
-        let mut partial = crate::baseline::tests::run("4", 1.0);
+        let mut partial = crate::tui::baseline::tests::run("4", 1.0);
         partial.selection = RecordedSelection::Exact(BTreeSet::new());
         let history = History {
             dir: tmp.path().to_path_buf(),
@@ -927,7 +927,7 @@ pub(crate) mod tests {
         history.record(partial, SystemTime::now()).unwrap();
         app.with_history(
             history.dir,
-            crate::baseline::tests::basis(),
+            crate::tui::baseline::tests::basis(),
             Thresholds::default(),
         );
         app.on_key(key('b'));

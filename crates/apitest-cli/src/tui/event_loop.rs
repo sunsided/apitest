@@ -20,29 +20,6 @@
 //!     loop -->|draw| screen[terminal]
 //! ```
 
-mod app;
-mod baseline;
-mod call_tab;
-pub mod cargo;
-mod contracts;
-mod driver;
-mod env_tab;
-mod history;
-mod json_tree;
-mod keys;
-mod load_tab;
-mod model;
-mod mouse;
-mod prompt;
-mod run_tab;
-#[cfg(test)]
-mod sample;
-mod terminal;
-mod timings;
-mod tree;
-mod ui;
-mod watch;
-
 use std::collections::{BTreeSet, HashMap};
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -58,15 +35,17 @@ use apitest::interactive::under_agent;
 use apitest::runner::{RunConfig, Selection};
 use apitest::suite::Suite;
 
+use super::{app, call_tab, cargo, driver, env_tab, prompt, watch};
+
+use super::baseline::Thresholds;
+use super::terminal::{Console, Screen};
 use app::{Action, App};
-use baseline::Thresholds;
 use call_tab::send::Outcome;
 use driver::{ActiveLoad, ActiveRun, Runner};
-use terminal::{Console, Screen};
 use watch::{Debounce, Watcher, until};
 
-pub use load_tab::LoadProfile;
-pub use watch::Watched;
+use super::load_tab::LoadProfile;
+use watch::Watched;
 
 /// How often the screen redraws without an event, for spinners and
 /// elapsed times.
@@ -80,7 +59,7 @@ const BATCH: usize = 512;
 const USE_RUN: &str = "use `apitest run` (add `--events ndjson` for live progress)";
 
 /// What `apitest tui` runs.
-pub struct Options {
+pub(crate) struct Options {
     /// The loaded suites.
     pub suites: Vec<Suite>,
     /// The run configuration. Its variables are checked here: if the check
@@ -118,7 +97,7 @@ pub struct Options {
 }
 
 /// Watch mode's inputs.
-pub struct Watch {
+pub(crate) struct Watch {
     /// Whether it starts on (`--watch`); `w` toggles it.
     pub on: bool,
     /// The files to watch.
@@ -129,7 +108,7 @@ pub struct Watch {
 }
 
 /// What a reload of watch mode loaded.
-pub struct Loaded {
+pub(crate) struct Loaded {
     /// The suites, as [`Options::suites`].
     pub suites: Vec<Suite>,
     /// The run configuration, as [`Options::cfg`].
@@ -267,7 +246,7 @@ impl Watching {
 /// # Errors
 ///
 /// Names the reason and points to `apitest run`.
-pub fn preflight() -> Result<()> {
+pub(crate) fn preflight() -> Result<()> {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     refusal(terminal, under_agent(|n| std::env::var(n).ok()))
 }
@@ -294,7 +273,7 @@ fn refusal(terminal: bool, agent: bool) -> Result<()> {
 ///
 /// Fails without a terminal or under a coding agent ([`preflight`]), on a
 /// conflicting selection in `cfg`, or when the terminal fails.
-pub async fn run(opts: Options) -> Result<()> {
+pub(crate) async fn run(opts: Options) -> Result<()> {
     preflight()?;
     let mouse = opts.mouse;
     let (mut app, mut runner, mut watching) = prepare(opts)?;
@@ -636,7 +615,8 @@ mod tests {
     use apitest::suite::TestOpts;
 
     use super::*;
-    use crate::app::tests::{finished, key};
+    use crate::tui::app::tests::{finished, key};
+    use crate::tui::{baseline, contracts, history, run_tab, tree};
 
     /// A console that draws on ratatui's `TestBackend` and presses each
     /// scripted key once the screen shows its cue.
@@ -687,7 +667,7 @@ mod tests {
         /// Draws `app` 100 by 30 and keeps the frame.
         fn draw(&mut self, app: &App, now: Instant) -> Result<()> {
             self.frames
-                .push(crate::ui::tests::screen(app, now, 100, 30));
+                .push(crate::tui::ui::tests::screen(app, now, 100, 30));
             Ok(())
         }
 

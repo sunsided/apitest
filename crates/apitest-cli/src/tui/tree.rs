@@ -537,7 +537,7 @@ mod tests {
     use apitest::contract::{Finding, Severity};
 
     use super::*;
-    use crate::sample::{self, TESTS, id};
+    use crate::tui::sample::{self, TESTS, id};
 
     /// The status of sample test `name` in `tree`.
     fn status(tree: &Tree, name: &str) -> Status {

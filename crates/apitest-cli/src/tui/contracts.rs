@@ -17,7 +17,7 @@ use apitest::events::Event;
 use apitest::runner::RunConfig;
 use apitest::suite::Suite;
 
-use crate::app::{Action, App};
+use crate::tui::app::{Action, App};
 
 /// One pinned contract: a row of the matrix.
 #[derive(Debug, Clone)]
@@ -297,7 +297,7 @@ pub(crate) mod tests {
     use ratatui::crossterm::event::KeyModifiers;
 
     use super::*;
-    use crate::app::tests::key;
+    use crate::tui::app::tests::key;
 
     /// A spec `version` with the operations `ops`.
     pub(crate) fn spec(version: &str, ops: &[&str]) -> serde_json::Value {

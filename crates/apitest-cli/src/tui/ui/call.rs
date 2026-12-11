@@ -12,9 +12,9 @@ use ratatui::widgets::{Block, Paragraph};
 
 use super::run::{SPINNER, duration, truncate};
 use super::scroll;
-use crate::call_tab::send::Sent;
-use crate::call_tab::{CallTab, Field, Pane};
-use crate::mouse::{self, Hits};
+use crate::tui::call_tab::send::Sent;
+use crate::tui::call_tab::{CallTab, Field, Pane};
+use crate::tui::mouse::{self, Hits};
 
 /// The width of the form's labels.
 const LABEL: usize = 10;

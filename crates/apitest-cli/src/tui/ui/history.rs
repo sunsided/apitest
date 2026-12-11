@@ -12,10 +12,10 @@ use apitest::events::RunOutcome;
 
 use super::run::{duration, float, truncate};
 use super::scroll;
-use crate::app::App;
-use crate::baseline::{Key, Value};
-use crate::history::{Entry, RecordedSelection};
-use crate::run_tab::Focus;
+use crate::tui::app::App;
+use crate::tui::baseline::{Key, Value};
+use crate::tui::history::{Entry, RecordedSelection};
+use crate::tui::run_tab::Focus;
 
 /// Sparkline bars, lowest first.
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -62,7 +62,7 @@ pub(super) fn runs_pane(f: &mut Frame, area: Rect, app: &App) {
     ));
     let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
     let first = top.get();
-    let pane = crate::mouse::Pane::Runs;
+    let pane = crate::tui::mouse::Pane::Runs;
     app.hits
         .list(area, pane, |n| Some(first + n).filter(|r| *r < len));
     let mut block = Block::bordered().title(" Runs ");
@@ -228,13 +228,13 @@ mod tests {
     use apitest::report::{StepReport, SuiteReport, TestReport};
 
     use super::*;
-    use crate::app::tests::key;
-    use crate::baseline::tests::runs;
-    use crate::baseline::{Baselines, Shown};
-    use crate::history::tests::run_file;
-    use crate::history::{History, RunFile};
-    use crate::sample::{self, TESTS, id};
-    use crate::ui::tests::screen;
+    use crate::tui::app::tests::key;
+    use crate::tui::baseline::tests::runs;
+    use crate::tui::baseline::{Baselines, Shown};
+    use crate::tui::history::tests::run_file;
+    use crate::tui::history::{History, RunFile};
+    use crate::tui::sample::{self, TESTS, id};
+    use crate::tui::ui::tests::screen;
 
     /// A full, passed run of the sample suite: `list_invoices` took 100 ms
     /// (its step `list` too, its request 50 ms), `create_invoice` 1 s (its
