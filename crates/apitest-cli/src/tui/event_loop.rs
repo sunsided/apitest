@@ -2039,7 +2039,7 @@ mod tests {
             let suites =
                 apitest::script::load_suites(path, &apitest::script::LoadOptions::default())
                     .unwrap();
-            let reports = apitest::run_suites(&suites, &cfg).await;
+            let reports = apitest::run_suites(&suites, &cfg).await.unwrap();
             assert_eq!(reports[0].tests.len(), 2, "{text}");
             assert!(reports[0].passed(), "{text}\n{}", reports[0].render());
         }

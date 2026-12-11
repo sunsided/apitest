@@ -1154,7 +1154,7 @@ drift:
       billing: specs/billing-2.0.yaml
 ```
 
-Suite names must be unique. Reports, `JUnit`, the event stream, harness ids (`suite::test`) and the TUI tell suites apart by name alone, so `run`, `tui`, `check`, `contract check` and `load` refuse two loaded suites of one name, naming both files: rename one (a `.feature` file's `Feature:` title, or the name given to `suite(...)`). A file named twice, such as `suites/` and `suites/a.rhai`, is loaded once. The Rust harness refuses a plan with two suites of one name in the same way.
+Suite names must be unique. Reports, `JUnit`, the event stream, harness ids (`suite::test`) and the TUI tell suites apart by name alone, so `run`, `tui`, `check`, `contract check` and `load` refuse two loaded suites of one name, naming both files: rename one (a `.feature` file's `Feature:` title, or the name given to `suite(...)`). A file named twice, such as `suites/` and `suites/a.rhai`, is loaded once. The Rust harness refuses a plan with two suites of one name in the same way, and `apitest::run_suites` returns an error naming the shared names before anything runs.
 
 Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 usage or config error, 130 after a second Ctrl-C.
 

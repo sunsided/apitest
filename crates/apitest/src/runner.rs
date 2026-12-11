@@ -19,7 +19,7 @@ mod run_fixtures;
 mod selection;
 mod vars;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -1307,15 +1307,46 @@ fn resource_locks(
 /// whose report also carries the teardown failures.
 ///
 /// With an event sink set ([`RunConfig::events`]), the call is one observed
-/// run (see [`observe_run`]).
-pub async fn run_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
+/// run (see [`observe_run`]). The reports are in the order of `suites`.
+///
+/// # Errors
+///
+/// Fails when two suites share a name, before anything runs: no event is
+/// sent and no fixture is set up. Suites are told apart by name (in reports,
+/// events, history and the TUI tree), so two of one name would be mixed up.
+/// The error names every shared name.
+pub async fn run_suites(suites: &[Suite], cfg: &RunConfig) -> Result<Vec<SuiteReport>> {
+    unique_names(suites)?;
     let (owned, c) = (suites.to_vec(), cfg.clone());
-    observe_run(suites, cfg, async move {
+    Ok(observe_run(suites, cfg, async move {
         let reports = run_all_suites(&owned, &c).await;
         let passed = reports.iter().all(SuiteReport::passed);
         (reports, passed)
     })
-    .await
+    .await)
+}
+
+/// Fails when two of `suites` share a name, see [`run_suites`].
+///
+/// # Errors
+///
+/// Names every name more than one suite has, sorted.
+pub(crate) fn unique_names(suites: &[Suite]) -> Result<()> {
+    let mut seen = HashSet::new();
+    let shared: BTreeSet<&str> = suites
+        .iter()
+        .map(|s| s.name.as_str())
+        .filter(|n| !seen.insert(*n))
+        .collect();
+    if shared.is_empty() {
+        return Ok(());
+    }
+
+    let names: Vec<String> = shared.iter().map(|n| format!("'{n}'")).collect();
+    Err(anyhow!(
+        "more than one suite is named {}; suites are told apart by name, so rename one",
+        names.join(", ")
+    ))
 }
 
 /// [`run_suites`] inside its observed run. The last suite's `SuiteFinished`
