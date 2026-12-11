@@ -75,9 +75,9 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Back from an opened run to the live one",
     },
     Binding {
-        keys: "1 3",
+        keys: "1 3 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts",
+        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
     },
     Binding {
         keys: "?",
@@ -119,9 +119,43 @@ pub(crate) const CONTRACTS_TAB: &[Binding] = &[
         help: "Scroll the findings",
     },
     Binding {
-        keys: "1 3",
+        keys: "1 3 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts",
+        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+    },
+    Binding {
+        keys: "?",
+        bar: Some("help"),
+        help: "Help",
+    },
+    Binding {
+        keys: "q",
+        bar: Some("quit"),
+        help: "Quit. During a run it waits for the run to finish",
+    },
+];
+
+/// The key map of the Env tab.
+pub(crate) const ENV_TAB: &[Binding] = &[
+    Binding {
+        keys: "a",
+        bar: Some("run"),
+        help: "Run everything, once the variables resolve",
+    },
+    Binding {
+        keys: "w",
+        bar: Some("watch"),
+        help: "Watch mode on or off: a saved .env file or apitest.nova reloads the variables",
+    },
+    Binding {
+        keys: "↑ ↓",
+        bar: None,
+        help: "Scroll",
+    },
+    Binding {
+        keys: "1 3 5",
+        bar: None,
+        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
     },
     Binding {
         keys: "?",

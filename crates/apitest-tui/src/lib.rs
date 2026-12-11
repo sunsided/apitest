@@ -20,6 +20,7 @@ mod app;
 mod baseline;
 mod contracts;
 mod driver;
+mod env_tab;
 mod history;
 mod keys;
 mod model;
@@ -69,8 +70,10 @@ const USE_RUN: &str = "use `apitest run` (add `--events ndjson` for live progres
 pub struct Options {
     /// The loaded suites.
     pub suites: Vec<Suite>,
-    /// The run configuration, its variables already checked. Each run
-    /// gets its own event sink in place of [`RunConfig::events`].
+    /// The run configuration. Its variables are checked here: if the check
+    /// fails, the UI opens on the Env tab and starts no run until a reload
+    /// of watch mode passes it. Each run gets its own event sink in place
+    /// of [`RunConfig::events`].
     pub cfg: RunConfig,
     /// The file each suite was loaded from, by suite name, for `e`. A suite
     /// left out (the CLI rejects names that two suites share, but other
@@ -99,8 +102,8 @@ pub struct Watch {
     pub on: bool,
     /// The files to watch.
     pub paths: Watched,
-    /// Loads the configuration and the suites again, as at the start, and
-    /// checks the variables.
+    /// Loads the configuration and the suites again, as at the start. The
+    /// UI checks the variables, as for [`Options::cfg`].
     pub reload: Box<dyn FnMut() -> Result<Loaded>>,
 }
 
@@ -186,7 +189,8 @@ impl Watching {
 
     /// Reloads and starts the run the queued changes call for, if any: the
     /// changed suites, or everything selected after a configuration change.
-    /// A failing reload leaves a notice and starts nothing.
+    /// A failing reload leaves a notice and starts nothing, and so does one
+    /// whose variables don't resolve, which shows them on the Env tab.
     fn rerun(&mut self, app: &mut App, runner: &mut Runner) -> Option<ActiveRun> {
         if self.queued.is_empty() || app.done() {
             return None;
@@ -206,11 +210,13 @@ impl Watching {
 
         let only = Some(watch::suites_of(&changed, &files))
             .filter(|names| self.paths.only_suites(&changed) && !names.is_empty());
+        let checked = env_tab::EnvTab::check(&cfg);
         app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
         app.contracts.load(&suites, &cfg);
         runner.reload(suites, cfg);
         self.paths = paths;
         self.follow(app);
+        app.checked(checked);
 
         let Action::Run(select) = app.rerun(app.base.clone()) else {
             return None;
@@ -277,6 +283,7 @@ pub async fn run(opts: Options) -> Result<()> {
 fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     let (base, cfg) = ready(opts.cfg)?;
     let mut app = App::new(base, opts.files);
+    app.checked(env_tab::EnvTab::check(&cfg));
     if let Some(dir) = opts.history {
         let basis = opts.suites.iter().map(|s| s.name.clone()).collect();
         app.with_history(dir, basis, Thresholds::from(&opts.regression));
@@ -316,8 +323,8 @@ async fn event_loop(
     runner: &mut Runner,
     watch: &mut Watching,
 ) -> Result<()> {
-    let mut active = Some(runner.start(app.base.clone(), None));
-    app.run_started(Instant::now());
+    let first = app.rerun(app.base.clone());
+    let mut active = start(app, runner, first);
     watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
     while !app.done() {
@@ -328,10 +335,7 @@ async fn event_loop(
                 let Some(key) = key else { bail!("the terminal's input ended") };
                 match app.on_key(key) {
                     Action::None => {}
-                    Action::Run(select) => {
-                        active = Some(runner.start(select, None));
-                        app.run_started(Instant::now());
-                    }
+                    Action::Run(select) => active = start(app, runner, Action::Run(select)),
                     Action::UpdateLock(select) => {
                         active = Some(runner.start_locking(select));
                         app.run_started(Instant::now());
@@ -368,6 +372,16 @@ async fn event_loop(
     }
 
     Ok(())
+}
+
+/// Starts the run `action` asks for, if it is one, and shows it in `app`.
+fn start(app: &mut App, runner: &mut Runner, action: Action) -> Option<ActiveRun> {
+    let Action::Run(select) = action else {
+        return None;
+    };
+    let run = runner.start(select, None);
+    app.run_started(Instant::now());
+    Some(run)
 }
 
 /// Opens `asked` in `app`, unless the `active` run is cancelled: a prompt
@@ -1167,6 +1181,71 @@ mod tests {
         for shown in ["run #2 · passed · 3/3", "changed: apitest.nova", "added"] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }
+    }
+
+    /// Unresolved variables open the Env tab with nothing run; a reload
+    /// that still fails shows what it loaded there, and the reload that
+    /// resolves them starts the run.
+    #[tokio::test]
+    async fn unresolved_variables_start_on_env_until_a_reload_fixes_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let actor = |l: &mut Loaded| {
+            let cfg = std::mem::take(&mut l.cfg);
+            l.cfg = cfg.actor("a", "svc", apitest::auth::Auth::bearer("${TOKEN_APITEST}"));
+        };
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut opts = watching(&dir, two(), {
+            let (reloads, dir) = (reloads.clone(), dir.clone());
+            move || {
+                reloads.set(reloads.get() + 1);
+                let mut l = loaded(&dir, two());
+                actor(&mut l);
+                l.cfg.vars.insert("SEEN_APITEST".into(), "reloaded".into());
+                if reloads.get() > 1 {
+                    l.cfg
+                        .vars
+                        .insert("TOKEN_APITEST".into(), "tok-secret-1".into());
+                }
+                Ok(l)
+            }
+        });
+        let cfg = std::mem::take(&mut opts.cfg);
+        opts.cfg = cfg.actor("a", "svc", apitest::auth::Auth::bearer("${TOKEN_APITEST}"));
+        let mut console = Scripted::new(&[
+            ("TOKEN_APITEST  (missing)", touch(0)),
+            ("reloaded", key('5')),
+            ("", touch(0)),
+            ("run #1 · passed", key('q')),
+        ]);
+        console.touched = vec![dir.join(".env")];
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert_eq!(reloads.get(), 2);
+        let first = &console.frames[0];
+        assert!(
+            first.contains("[Env]")
+                && first.contains("TOKEN_APITEST (used by actors.a.auth.token)"),
+            "{first}"
+        );
+        let before = console
+            .frames
+            .iter()
+            .position(|f| f.contains("run #"))
+            .unwrap();
+        assert!(
+            console.frames[..before]
+                .iter()
+                .all(|f| !f.contains("run #"))
+        );
+        assert!(
+            console.frames[..before]
+                .iter()
+                .any(|f| f.contains("reloaded"))
+        );
+        assert!(console.frames.iter().all(|f| !f.contains("tok-secret-1")));
+        assert_eq!((app.screen, app.run.number), (app::Tab::Run, 1));
     }
 
     /// A change while a test runs cancels the run; its cleanup runs before

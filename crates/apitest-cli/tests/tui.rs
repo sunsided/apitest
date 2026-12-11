@@ -102,16 +102,30 @@ fn without_a_terminal_it_refuses_and_tears_down_the_setup() {
     assert_eq!(p.log(), ["setup", "teardown"]);
 }
 
-/// A selection without tests sets nothing up before the refusal.
+/// A selection without tests sets nothing up before the refusal, with
+/// variables resolved or not; a selection with tests does.
 #[test]
 fn a_selection_without_tests_sets_nothing_up() {
-    let p = project("none", STEPS);
+    let actor = "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\n";
+    let p = project("none", &format!("{STEPS}{actor}"));
 
-    let o = apitest_tui(&p.0, &["--only", "no such test"]);
+    for args in [
+        &["--var", "KEY=k", "--only", "no such test"][..],
+        &["--only", "no such test"],
+    ] {
+        let o = apitest_tui(&p.0, args);
+        let err = stderr(&o);
+        assert!(
+            err.contains("apitest tui needs a terminal"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(p.log(), [""; 0], "{args:?}");
+    }
 
+    let o = apitest_tui(&p.0, &["--var", "KEY=k"]);
     let err = stderr(&o);
     assert!(err.contains("apitest tui needs a terminal"), "{err}");
-    assert_eq!(p.log(), [""; 0]);
+    assert_eq!(p.log(), ["setup", "teardown"]);
 }
 
 /// A failed setup is the error, and what it set up is torn down.
@@ -148,8 +162,9 @@ fn a_paused_setup_under_skip_stops_it_without_a_prompt() {
     assert_eq!(p.log(), ["teardown"]);
 }
 
-/// Bad `--tags`, unresolved variables and conflicting arguments stop
-/// before any setup.
+/// Bad `--tags` and conflicting arguments stop before any setup. So do
+/// unresolved variables, which the UI would show on its Env tab: on pipes
+/// it refuses to start.
 #[test]
 fn bad_arguments_stop_before_the_setup() {
     let p = project(
@@ -165,10 +180,7 @@ fn bad_arguments_stop_before_the_setup() {
     let o = apitest_tui(&p.0, &[]);
     let err = stderr(&o);
     assert_eq!(o.status.code(), Some(2), "{err}");
-    assert!(
-        err.contains("KEY (used by actors.monitor.headers.X-Api-Key)"),
-        "{err}"
-    );
+    assert!(err.contains("apitest tui needs a terminal"), "{err}");
 
     let o = apitest_tui(&p.0, &["--max-parallel", "many"]);
     let err = stderr(&o);
@@ -195,13 +207,31 @@ impl Drop for Killed {
     }
 }
 
-/// Waits until `out` contains `needle`, or fails the test after 60 s.
+/// `seen` without its escape sequences (`ESC [` up to a letter), so text
+/// that styles or cursor moves split is whole again.
+#[cfg(target_os = "linux")]
+fn text(seen: &str) -> String {
+    let mut out = String::new();
+    let mut chars = seen.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next() == Some('[') {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+/// Waits until `out` contains `needle`, as written or with its escape
+/// sequences removed, or fails the test after 60 s.
 #[cfg(target_os = "linux")]
 fn wait_for(out: &std::sync::Mutex<Vec<u8>>, needle: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let seen = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
-        if seen.contains(needle) {
+        if seen.contains(needle) || text(&seen).contains(needle) {
             return;
         }
 
@@ -230,43 +260,52 @@ fn wait_exit(child: &mut Killed) -> std::process::ExitStatus {
     }
 }
 
-/// In a pseudo-terminal of util-linux `script`, 100 by 30, the UI runs
-/// the suite, writes the run to the default history directory and says
-/// where, reruns it in watch mode once the suite file changed, `e` hands
-/// the terminal to `$VISUAL` and takes it back, and `q` quits; the setup is
-/// torn down after.
+/// What the UI writes, as the reader thread collects it.
 #[cfg(target_os = "linux")]
-#[test]
-fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
-    use std::io::{Read as _, Write as _};
+type Screen = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// `apitest tui <args>` in `dir`, in a pseudo-terminal of util-linux
+/// `script`, 100 by 30: the process, its output so far, its input and the
+/// thread that reads the output. `None`, with a note, without util-linux
+/// `script`.
+#[cfg(target_os = "linux")]
+fn in_a_pty(
+    dir: &Path,
+    args: &str,
+) -> Option<(
+    Killed,
+    Screen,
+    std::process::ChildStdin,
+    std::thread::JoinHandle<()>,
+)> {
+    use std::io::Read as _;
     use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex};
 
     // `-e` and `-c` are util-linux's; other `script`s don't have them.
     let probe = Command::new("script").arg("--version").output();
     if !probe.is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"script from util-linux")) {
         eprintln!("skipped: util-linux `script` is not installed");
-        return;
+        return None;
     }
 
-    let p = project("pty", STEPS);
     let shell = format!(
-        "stty cols 100 rows 30; exec '{}' tui --watch",
+        "stty cols 100 rows 30; exec '{}' tui {args}",
         env!("CARGO_BIN_EXE_apitest")
     );
     let mut child = Killed(
         Command::new("script")
             .args(["-qec", &shell, "/dev/null"])
-            .current_dir(&p.0)
+            .current_dir(dir)
             .env("VISUAL", "true")
             .env_remove("APITEST_AGENT")
+            .env_remove("KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
-    let out = Arc::new(Mutex::new(Vec::new()));
+    let out = Screen::default();
     let mut stdout = child.0.stdout.take().unwrap();
     let sink = out.clone();
     let reader = std::thread::spawn(move || {
@@ -275,7 +314,24 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
             sink.lock().unwrap().extend_from_slice(&buf[..n]);
         }
     });
-    let mut stdin = child.0.stdin.take().unwrap();
+    let stdin = child.0.stdin.take().unwrap();
+    Some((child, out, stdin, reader))
+}
+
+/// In a pseudo-terminal of util-linux `script`, 100 by 30, the UI runs
+/// the suite, writes the run to the default history directory and says
+/// where, reruns it in watch mode once the suite file changed, `e` hands
+/// the terminal to `$VISUAL` and takes it back, and `q` quits; the setup is
+/// torn down after.
+#[cfg(target_os = "linux")]
+#[test]
+fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
+    use std::io::Write as _;
+
+    let p = project("pty", STEPS);
+    let Some((mut child, out, mut stdin, reader)) = in_a_pty(&p.0, "--watch") else {
+        return;
+    };
 
     wait_for(&out, "passed");
     write_suite(&p.0, &["passes", "added"]);
@@ -299,4 +355,34 @@ fn in_a_terminal_it_runs_opens_the_editor_and_quits() {
         .unwrap()
         .collect();
     assert_eq!(runs.len(), 2, "{runs:?}");
+}
+
+/// With a variable unresolved, the UI opens on the Env tab with nothing
+/// set up or run. A `.env` that resolves it reloads in watch mode, but the
+/// project has setup steps that were skipped, so the UI asks for a restart
+/// instead of running without them.
+#[cfg(target_os = "linux")]
+#[test]
+fn unresolved_variables_open_the_env_tab_and_ask_for_a_restart() {
+    use std::io::Write as _;
+
+    let config =
+        format!("{STEPS}actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${{KEY}}\"\n");
+    let p = project("env", &config);
+    let Some((mut child, out, mut stdin, reader)) = in_a_pty(&p.0, "--watch") else {
+        return;
+    };
+
+    wait_for(&out, "(missing)");
+    std::fs::write(p.0.join(".env"), "KEY=k\n").unwrap();
+    wait_for(&out, "not rerun: the variables resolve");
+    stdin.write_all(b"q").unwrap();
+    let status = wait_exit(&mut child);
+    reader.join().unwrap();
+
+    let seen = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+    assert!(status.success(), "{status}: {seen:?}");
+    assert!(seen.contains("[Env]"), "{seen:?}");
+    assert!(!seen.contains("run #"), "{seen:?}");
+    assert_eq!(p.log(), [""; 0]);
 }

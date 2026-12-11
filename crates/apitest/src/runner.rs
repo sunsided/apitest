@@ -46,6 +46,7 @@ pub use cancel::Cancel;
 use cancel::Cancelled;
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
+pub use vars::VarSource;
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -61,6 +62,9 @@ pub struct RunConfig {
     /// Variables read from `.env` files ([`RunConfig::env_file`]). The process
     /// environment wins over them.
     pub env_file_vars: BTreeMap<String, String>,
+    /// The `.env` files that set each name of [`RunConfig::env_file_vars`],
+    /// in the order they were read; the last one gives the value.
+    pub env_file_origins: BTreeMap<String, Vec<PathBuf>>,
     /// Defaults (`vars:` in `apitest.nova`), used when no other source has the name.
     pub var_defaults: BTreeMap<String, String>,
     /// Masks secrets and patterns in logs, errors and reports. Clones share it.
@@ -144,6 +148,7 @@ impl Default for RunConfig {
             services: BTreeMap::new(),
             vars: BTreeMap::new(),
             env_file_vars: BTreeMap::new(),
+            env_file_origins: BTreeMap::new(),
             var_defaults: BTreeMap::new(),
             redactor: crate::redact::Redactor::default(),
             test_timeout: Duration::from_secs(30),

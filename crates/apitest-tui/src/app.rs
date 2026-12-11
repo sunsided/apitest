@@ -12,6 +12,7 @@ use apitest::runner::Selection;
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
 use crate::contracts::Contracts;
 use crate::driver::RunResult;
+use crate::env_tab::EnvTab;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::model::RunInfo;
 use crate::prompt::{Asked, Modal, Mode};
@@ -42,11 +43,15 @@ pub(crate) enum Tab {
     Run,
     /// The Contracts tab.
     Contracts,
+    /// The Env tab.
+    Env,
 }
 
 /// The UI's state.
 #[derive(Debug)]
 pub(crate) struct App {
+    /// The Env tab: the variables and their check.
+    pub(crate) env: EnvTab,
     /// The selection the command line asked for: `All`, or `--only`.
     pub(crate) base: Selection,
     /// The selection of the current or last run.
@@ -116,6 +121,7 @@ impl App {
     /// loaded from `files`.
     pub(crate) fn new(base: Selection, files: HashMap<String, PathBuf>) -> Self {
         Self {
+            env: EnvTab::default(),
             selection: base.clone(),
             base,
             history: None,
@@ -193,6 +199,10 @@ impl App {
                 Some(action) => return action,
                 None => Request::Unhandled,
             },
+            Tab::Env => match self.env_key(key) {
+                Some(action) => return action,
+                None => Request::Unhandled,
+            },
         };
         match request {
             Request::None => {}
@@ -208,11 +218,38 @@ impl App {
                 KeyCode::Esc => self.close(),
                 KeyCode::Char('1') => self.screen = Tab::Run,
                 KeyCode::Char('3') => self.screen = Tab::Contracts,
+                KeyCode::Char('5') => self.screen = Tab::Env,
                 _ => {}
             },
         }
 
         Action::None
+    }
+
+    /// A key on the Env tab: `↑` `↓` scroll; `None` leaves the key to
+    /// the keys every tab shares.
+    fn env_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let last = self.env.rows().saturating_sub(1);
+        let scroll = &mut self.env.scroll;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(last),
+            _ => return None,
+        }
+
+        Some(Action::None)
+    }
+
+    /// The variables were checked again, into `env`: a failed check shows
+    /// the Env tab, and one that passes again returns to the Run tab.
+    pub(crate) fn checked(&mut self, env: EnvTab) {
+        if env.problem.is_some() {
+            self.screen = Tab::Env;
+        } else if self.env.problem.is_some() {
+            self.screen = Tab::Run;
+        }
+
+        self.env = env;
     }
 
     /// A key while a prompt is open: it goes to the prompt. Quitting would
@@ -298,8 +335,15 @@ impl App {
         }
     }
 
-    /// A run of `select`, unless one is in progress.
+    /// A run of `select`, unless the variables don't resolve or a run is
+    /// in progress.
     pub(crate) fn rerun(&mut self, select: Selection) -> Action {
+        if self.env.problem.is_some() {
+            self.screen = Tab::Env;
+            self.notice = Some("unresolved variables: nothing runs until they are set".into());
+            return Action::None;
+        }
+
         if self.run.running() {
             self.notice = Some("a run is in progress".into());
             return Action::None;
