@@ -41,8 +41,9 @@ use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport, SuiteReport, TestReport};
 use crate::suite::{Concurrency, HookKind, Suite, TestCase};
 
+pub(crate) use cancel::CANCELLED;
 pub use cancel::Cancel;
-use cancel::{CANCELLED, Cancelled};
+use cancel::Cancelled;
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
 

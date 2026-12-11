@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use crate::context::Ctx;
+use crate::events::StepId;
 use crate::interactive::InteractivePolicy;
 use crate::report::{Outcome, StepReport};
 use crate::suite::BoxFut;
@@ -109,6 +110,9 @@ pub enum Verdict {
 /// returns once the person decided. Only one prompt runs at a time. An ask
 /// resolves to [`Verdict::Answer`] unless the person skips, fails or aborts;
 /// a [`PromptKind::AskSecret`] answer must not be shown or written anywhere.
+/// An error fails the test; in a cancelled run (a UI closing its prompt on
+/// [`RunConfig::cancel`](crate::RunConfig::cancel)) it ends the test as
+/// skipped `cancelled`, as the cancel would.
 pub trait Prompter: Send + Sync + std::fmt::Debug {
     /// Shows `prompt` and resolves to the person's verdict.
     fn ask(&self, prompt: Prompt) -> BoxFut<Verdict>;
@@ -622,7 +626,9 @@ impl Ctx {
     /// [`Ctx::ask_secret`] with an optional `timeout`: without an answer by
     /// then, the test fails. Returns the typed answer of an ask, an empty
     /// string otherwise. Prompt texts are redacted; the pause is recorded as
-    /// a step `<kind>: <message>` with its verdict.
+    /// a step `<kind>: <message>` with its verdict, and with an event sink
+    /// set it is sent as that step's `StepStarted` and `StepFinished`, so a
+    /// UI sees a test wait for a person.
     ///
     /// # Errors
     ///
@@ -661,17 +667,27 @@ impl Ctx {
 
         // Waiting for another prompt counts as paused too.
         let pausing = Pausing::start(self);
+        let name = format!("{kind}: {message}");
+        let ids = crate::events::step_started(self, &name);
         let _turn = TURN.lock().await;
         let asked = cfg.prompter.ask(prompt);
         let verdict = match timeout {
             Some(t) => tokio::time::timeout(t, asked).await.ok(),
             None => Some(asked.await),
         };
-        let paused_ms = pausing.started.elapsed().as_secs_f64() * 1000.0;
+        let started = pausing.started;
+        let paused_ms = started.elapsed().as_secs_f64() * 1000.0;
         drop(pausing);
 
         let verdict = screen(kind, verdict, redactor);
-        let (label, result) = conclude(kind, verdict.transpose(), timeout);
+        let (mut label, result) = conclude(kind, verdict.transpose(), timeout);
+        if label == "error" && cfg.cancel.is_cancelled() {
+            // The prompter gave up because the run was cancelled (a UI closes
+            // its prompt then): the test ends as the cancel ends it.
+            cfg.cancel.mark_cut_short();
+            label = crate::runner::CANCELLED.into();
+        }
+
         if let Err(e) = &result
             && let Some(outcome) = ending(kind, e, &label)
         {
@@ -682,18 +698,37 @@ impl Ctx {
             cfg.cancel.cancel();
         }
 
-        self.record_step(StepReport {
-            name: format!("{kind}: {message}"),
-            duration_ms: paused_ms,
-            error: result
-                .as_ref()
-                .err()
-                .map(|e| redactor.redact(&format!("{e:#}"))),
-            id: None,
-            parent: None,
-            verdict: Some(redactor.redact(&label)),
-        });
+        let error = result
+            .as_ref()
+            .err()
+            .map(|e| redactor.redact(&format!("{e:#}")));
+        self.prompted(name, ids, (started, paused_ms), error, &label);
         result
+    }
+
+    /// Ends the prompt step `name` with `ids` (from its `StepStarted`, with
+    /// a sink), which began at `started` and paused `paused_ms`: sends its
+    /// `StepFinished` and records it with its `error` and verdict `label`.
+    fn prompted(
+        &self,
+        name: String,
+        ids: Option<(StepId, Option<StepId>)>,
+        (started, paused_ms): (Instant, f64),
+        error: Option<String>,
+        label: &str,
+    ) {
+        if let Some((id, _)) = ids {
+            crate::events::step_finished(self, id, started, paused_ms, error.clone());
+        }
+
+        self.record_step(StepReport {
+            name,
+            duration_ms: paused_ms,
+            error,
+            id: ids.map(|(id, _)| id),
+            parent: ids.and_then(|(_, parent)| parent),
+            verdict: Some(self.config().redactor.redact(label)),
+        });
     }
 
     /// Whether this run asks a person: its policy is `ask` and it is not a
@@ -786,7 +821,8 @@ fn conclude(
 }
 
 /// The outcome the test keeps after a `kind` pause that ended with `e`
-/// labelled `label`: skipped for `skip`, failed for a person's `fail` or
+/// labelled `label`: skipped for `skip` and `cancelled` (a prompter error
+/// in a cancelled run), failed for a person's `fail` or
 /// `abort` and for a prompter error such as end of input. At a retry only
 /// `skip` and `abort` stick; otherwise the step fails with its own error.
 fn ending(kind: PromptKind, e: &anyhow::Error, label: &str) -> Option<Outcome> {
@@ -794,6 +830,10 @@ fn ending(kind: PromptKind, e: &anyhow::Error, label: &str) -> Option<Outcome> {
     if label == "skip" {
         Some(Outcome::Skipped {
             reason: "skipped at a pause".into(),
+        })
+    } else if label == crate::runner::CANCELLED {
+        Some(Outcome::Skipped {
+            reason: label.into(),
         })
     } else if label == "abort" || (failed && kind != PromptKind::Retry) {
         Some(Outcome::failed(e))

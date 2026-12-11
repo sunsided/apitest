@@ -171,6 +171,40 @@ async fn abort_cancels_the_run() {
     );
 }
 
+/// A prompter that gives up because the run was cancelled, as the TUI
+/// does when watch mode cancels it, ends the test as `cancelled` at once:
+/// the cleanup runs and the run counts as cut short.
+#[tokio::test]
+async fn a_prompt_given_up_on_a_cancel_skips_the_test() {
+    /// Cancels the run, then gives up.
+    #[derive(Debug)]
+    struct Closing(apitest::Cancel);
+
+    impl Prompter for Closing {
+        fn ask(&self, _: Prompt) -> BoxFut<Verdict> {
+            self.0.cancel();
+            Box::pin(async { anyhow::bail!("the prompt was closed") })
+        }
+    }
+
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let (cfg, _) = cfg(vec![], Duration::ZERO);
+    let cfg = RunConfig {
+        cancel_grace: Duration::from_secs(60),
+        ..cfg
+    };
+    let cfg = cfg.clone().prompter(Closing(cfg.cancel.clone()));
+    let report = run_suite(&pausing("look", &cleaned, TestOpts::interactive()), &cfg).await;
+    let t = only(&report);
+    let cancelled = Outcome::Skipped {
+        reason: "cancelled".into(),
+    };
+    assert_eq!(t.outcome, cancelled);
+    assert_eq!(t.steps[0].verdict.as_deref(), Some("cancelled"));
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+    assert!(cfg.cancel.cut_short());
+}
+
 #[tokio::test]
 async fn a_caught_skip_still_skips() {
     let (cfg, _) = cfg(vec![Verdict::Skip], Duration::ZERO);
@@ -502,7 +536,7 @@ async fn ask_returns_the_answer_and_records_it_redacted() {
 
 /// An `ask_secret` answer, long or too short to mask, appears in no report,
 /// `JUnit` file or event; it is recorded as `provided`, and the long one is
-/// registered as a secret of the run.
+/// registered as a secret of the run. Each prompt is sent as a step.
 #[tokio::test]
 async fn secret_answers_appear_nowhere() {
     let (long, short) = ("Zebra-Quokka-77", "q7Z");
@@ -538,6 +572,20 @@ async fn secret_answers_appear_nowhere() {
         .collect();
     assert_eq!(verdicts, ["provided", "provided"]);
     let events: Vec<Event> = std::iter::from_fn(|| rx.try_recv()).collect();
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::StepStarted { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ["ask_secret: password?", "ask_secret: pin?"]);
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e, Event::StepFinished { error: None, .. }))
+        .count();
+    assert_eq!(finished, 2);
+    assert!(t.steps.iter().all(|s| s.id.is_some()), "{t:?}");
     let written = [
         serde_json::to_string(&report).unwrap(),
         apitest::report::junit_xml(std::slice::from_ref(&report)),
