@@ -1255,7 +1255,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_test_process_that_outlives_cargo_is_killed() {
-        let (pid, took) = cancel_sh("sleep 60 & echo $! > \"$2\"; exec sleep 61").await;
+        // The job writes its own pid: `$!` is known at the fork, before the
+        // job ignores `SIGINT`, so a cancel right then would kill it early.
+        let (pid, took) =
+            cancel_sh("sh -c 'echo $$ > \"$1\"; exec sleep 60' sh \"$2\" & exec sleep 61").await;
         assert!(took >= KILL_AFTER, "{took:?}");
         assert!(gone(pid).await);
     }
