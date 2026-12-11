@@ -5,8 +5,9 @@
 //! The step is a raw request to the call's service, as the actor by name,
 //! expecting the status the call got. No resolved secret is written: the
 //! actor's credentials stay in the configuration, and a form that holds a
-//! credential (a header or query value by its name, or anything the
-//! redactor masks) is refused.
+//! credential (a header or query value by its name, judged as the
+//! redactor registers credentials, or anything the redactor masks) is
+//! refused.
 
 use std::path::Path;
 
@@ -15,7 +16,7 @@ use serde_json::{Map, Value};
 
 use apitest::Redactor;
 use apitest::call::path_query;
-use apitest::call::summary::is_sensitive;
+use apitest::redact::is_secret_name;
 
 use super::send::Request;
 
@@ -74,8 +75,9 @@ pub(crate) fn save(
 
 /// Refuses a request that would write a credential into a suite file: a
 /// header or query parameter (also one written in the path) whose name
-/// says it holds one, or a method,
-/// path, header, query or body the redactor masks.
+/// [`is_secret_name`] takes for a credential's (as `apitest call` and the
+/// Env tab judge names), or a method, path, header, query or body the
+/// redactor masks.
 ///
 /// # Errors
 ///
@@ -87,11 +89,16 @@ pub(crate) fn refuse_secrets(req: &Request, redactor: &Redactor) -> Result<()> {
     let query = req.query.iter().chain(&inline);
     let pairs = pairs.chain(query.map(|q| ("query parameter", q)));
     for (kind, (k, v)) in pairs {
-        if is_sensitive(k) || masked(k) || masked(v) {
+        if is_secret_name(k) || masked(k) || masked(v) {
+            // A name the redactor masks is named by its value's absence.
+            let name = if masked(k) {
+                String::new()
+            } else {
+                format!(" '{k}'")
+            };
             bail!(
-                "not saved: {kind} '{}' holds a credential; send it as an actor, \
-                 whose credentials stay in apitest.nova",
-                redactor.redact(k)
+                "not saved: a {kind}{name} holds a credential; send it as an actor, \
+                 whose credentials stay in apitest.nova"
             );
         }
     }
@@ -479,17 +486,17 @@ mod tests {
             headers: vec![("Authorization".into(), "Bearer abc".into())],
             ..req()
         };
-        assert!(refused(auth).contains("header 'Authorization'"));
+        assert!(refused(auth).contains("a header 'Authorization' holds"));
         let query = Request {
             query: vec![("access_token".into(), "abc".into())],
             ..req()
         };
-        assert!(refused(query).contains("query parameter 'access_token'"));
+        assert!(refused(query).contains("a query parameter 'access_token' holds"));
         let inline = Request {
             path: "/x?api_key=abc".into(),
             ..req()
         };
-        assert!(refused(inline).contains("query parameter 'api_key'"));
+        assert!(refused(inline).contains("a query parameter 'api_key' holds"));
         let header = Request {
             headers: vec![("X-Note".into(), "sec-ret-99".into())],
             ..req()
@@ -514,7 +521,35 @@ mod tests {
             let e = refused(req);
             assert!(e.contains(part) && !e.contains("sec-ret"), "{e}");
         }
-
         refuse_secrets(&req(), &r).unwrap();
+    }
+
+    /// A name is judged as the redactor registers credentials: signatures
+    /// count, `keyword` and `Idempotency-Key` don't; a name the redactor
+    /// masks is not quoted.
+    #[test]
+    fn names_are_judged_by_their_words() {
+        let r = Redactor::default();
+        let refused = |req: Request| refuse_secrets(&req, &r).unwrap_err().to_string();
+        let signed = Request {
+            headers: vec![("X-Amz-Signature".into(), "abc".into())],
+            ..req()
+        };
+        assert!(refused(signed).contains("'X-Amz-Signature'"));
+        r.pattern("cust-[0-9]+").unwrap();
+        let named = Request {
+            headers: vec![("cust-42".into(), "v".into())],
+            ..req()
+        };
+        let e = refused(named);
+        assert!(e.contains("a header holds") && !e.contains("cust"), "{e}");
+
+        // Names that only look like a credential's are saved.
+        let plain = Request {
+            query: vec![("keyword".into(), "rust".into())],
+            headers: vec![("Idempotency-Key".into(), "k-1".into())],
+            ..req()
+        };
+        refuse_secrets(&plain, &r).unwrap();
     }
 }

@@ -1866,7 +1866,7 @@ mod tests {
         console.saves.push_back("{\"n\": [1, null]}".into());
         let (_, result) = drive(&mut console, opts).await;
         result.unwrap();
-        assert!(console.showed("not saved: header 'X-Api-Key' holds a credential"));
+        assert!(console.showed("not saved: a header 'X-Api-Key' holds a credential"));
 
         let cfg = call_options(&server.base_url()).cfg;
         for path in files.values() {

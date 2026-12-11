@@ -573,24 +573,24 @@ impl App {
     fn save_step(&mut self) {
         let call = &self.call;
         let shown = call.shown.and_then(|i| call.history.get(i));
-        let said = match (shown, call.targets.get(call.target)) {
+        let said = match (call.targets.get(call.target), shown) {
+            (None, _) => {
+                "nothing to save to: no suite comes from one .rhai, .js or .feature file".into()
+            }
             (
+                _,
                 None
                 | Some(Entry {
                     outcome: Err(_), ..
                 }),
-                _,
             ) => "nothing to save: send a call that gets a response first".into(),
-            (_, None) => {
-                "nothing to save to: no suite comes from one .rhai, .js or .feature file".into()
-            }
             (
+                Some((suite, path)),
                 Some(Entry {
                     form,
                     outcome: Ok(sent),
                     ..
                 }),
-                Some((suite, path)),
             ) => {
                 let saved = (form.request()).and_then(|req| {
                     let bound = call.choices.actors.iter().any(|(n, s)| {
@@ -869,6 +869,38 @@ mod tests {
         assert_eq!(app.call.rows().len(), 1);
         app.on_key(KeyEvent::from(KeyCode::PageUp));
         assert_eq!(app.call.folds.cursor, 0);
+    }
+
+    /// `S` says why it saves nothing: no suite file to save to comes
+    /// first, then no response to save.
+    #[test]
+    fn s_says_why_it_saves_nothing() {
+        let mut app = app();
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save to:")
+        );
+        let files = [("r".to_string(), PathBuf::from("r.rhai"))].into();
+        app.call.save_targets(&files);
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save: send")
+        );
+        app.on_key(key('s'));
+        app.call.received(Err("down".into()));
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save: send")
+        );
     }
 
     #[test]
