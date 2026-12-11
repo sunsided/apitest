@@ -9,11 +9,14 @@ use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Cancel;
 use apitest::events::{EventReceiver, EventSink, observe_run};
+use apitest::interactive::InteractivePolicy;
+use apitest::load::{LoadPlan, LoadReport, Scenario, run_load};
 use apitest::runner::{
     RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite, update_lockfile,
 };
 use apitest::suite::Suite;
 
+use crate::load_tab::LoadProfile;
 use crate::prompt::{Asked, TuiPrompter};
 
 /// What a finished run task hands back. The reports arrive as events.
@@ -50,6 +53,17 @@ pub(crate) struct ActiveRun {
     pub(crate) rx: EventReceiver,
     /// The task running it.
     pub(crate) task: JoinHandle<Done>,
+    /// Stops it; its cleanups still run.
+    pub(crate) cancel: Cancel,
+}
+
+/// A load run in progress.
+#[derive(Debug)]
+pub(crate) struct ActiveLoad {
+    /// Its events, of which its ticks matter.
+    pub(crate) rx: EventReceiver,
+    /// The task running it; it ends with the report, masked.
+    pub(crate) task: JoinHandle<LoadReport>,
     /// Stops it; its cleanups still run.
     pub(crate) cancel: Cancel,
 }
@@ -94,6 +108,33 @@ impl Runner {
     /// `apitest run --update-lock` does.
     pub(crate) fn start_locking(&self, select: Selection) -> ActiveRun {
         self.spawn(select, None, true)
+    }
+
+    /// Starts a load run of test `test` of suite `suite` under `profile`, as
+    /// `apitest load` runs it: quiet, never asking the person (an
+    /// interactive test is refused), with suite fixtures and hooks of its
+    /// own. `None` if no loaded suite has that name.
+    pub(crate) fn start_load(
+        &self,
+        suite: &str,
+        test: &str,
+        profile: &LoadProfile,
+    ) -> Option<ActiveLoad> {
+        let suite = self.suites.iter().find(|s| s.name == suite)?.clone();
+        let (sink, rx) = EventSink::new();
+        let mut cfg = self.cfg.clone();
+        cfg.events = Some(sink);
+        cfg.cancel = Cancel::default();
+        cfg.quiet = true;
+        cfg.interactive = InteractivePolicy::Skip;
+        cfg.validate_every = profile.validate_every;
+        let cancel = cfg.cancel.clone();
+
+        let mut scenario = Scenario::new(test, profile.executor.clone());
+        scenario.thresholds.clone_from(&profile.thresholds);
+        let plan = LoadPlan::new(suite).scenario(scenario);
+        let task = tokio::spawn(async move { run_load(&plan, &cfg).await });
+        Some(ActiveLoad { rx, task, cancel })
     }
 
     /// [`Runner::start`], updating the lockfile after the run with `lock`.

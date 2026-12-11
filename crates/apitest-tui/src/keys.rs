@@ -75,9 +75,9 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Back from an opened run to the live one",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 3 4 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 3 Contracts, 4 Load, 5 Env",
     },
     Binding {
         keys: "?",
@@ -119,9 +119,9 @@ pub(crate) const CONTRACTS_TAB: &[Binding] = &[
         help: "Scroll the findings",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 3 4 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 3 Contracts, 4 Load, 5 Env",
     },
     Binding {
         keys: "?",
@@ -153,9 +153,9 @@ pub(crate) const ENV_TAB: &[Binding] = &[
         help: "Scroll",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 3 4 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 3 Contracts, 4 Load, 5 Env",
     },
     Binding {
         keys: "?",
@@ -166,6 +166,40 @@ pub(crate) const ENV_TAB: &[Binding] = &[
         keys: "q",
         bar: Some("quit"),
         help: "Quit. During a run it waits for the run to finish",
+    },
+];
+
+/// The key map of the Load tab.
+pub(crate) const LOAD_TAB: &[Binding] = &[
+    Binding {
+        keys: "Enter",
+        bar: Some("start"),
+        help: "Start a load run of the selected test, like apitest load with the profile flags given",
+    },
+    Binding {
+        keys: "x",
+        bar: Some("stop"),
+        help: "Stop the load run: no new iterations; cleanups and teardown still run",
+    },
+    Binding {
+        keys: "↑ ↓",
+        bar: None,
+        help: "Select a test",
+    },
+    Binding {
+        keys: "1 3 4 5",
+        bar: None,
+        help: "Switch tabs: 1 Run, 3 Contracts, 4 Load, 5 Env",
+    },
+    Binding {
+        keys: "?",
+        bar: Some("help"),
+        help: "Help",
+    },
+    Binding {
+        keys: "q",
+        bar: Some("quit"),
+        help: "Quit. During a load run it stops it first; during a run it waits for the run to finish",
     },
 ];
 

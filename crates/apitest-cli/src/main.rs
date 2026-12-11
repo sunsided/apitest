@@ -280,26 +280,6 @@ struct LoadArgs {
     /// Test to use as the scenario.
     #[arg(long, short = 't')]
     test: String,
-    /// Virtual users for constant-VU and iteration runs.
-    // No clap default, so that a given flag can be told from a defaulted one
-    // (see `ignored_flags`); the help names the fallback of `executor`.
-    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
-    vus: Option<usize>,
-    /// Constant-VU duration, e.g. 30s.
-    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
-    duration: Option<String>,
-    /// Shared iteration budget instead of a duration.
-    #[arg(long)]
-    iterations: Option<u64>,
-    /// Ramping stages, e.g. "10s:20,30s:20,10s:0" (duration:target).
-    #[arg(long)]
-    stages: Option<String>,
-    /// Pass/fail criteria, e.g. "http.p95 < 300ms" (repeatable).
-    #[arg(long = "threshold")]
-    thresholds: Vec<String>,
-    /// Validate every n-th contract call.
-    #[arg(long, default_value_t = 100)]
-    validate_every: u64,
     /// Write a JSON report.
     #[arg(long)]
     json: Option<PathBuf>,
@@ -307,6 +287,36 @@ struct LoadArgs {
     /// until `apitest teardown`.
     #[arg(long)]
     keep: bool,
+    /// How the scenario runs. Last: its help heading holds for the flags after it.
+    #[command(flatten)]
+    profile: Profile,
+}
+
+/// How a load run runs: its executor, thresholds and contract sampling.
+/// `apitest load` and the Load tab of `apitest tui` share these flags.
+#[derive(Args, Clone)]
+#[command(next_help_heading = "Load profile")]
+pub(crate) struct Profile {
+    /// Virtual users for constant-VU and iteration runs.
+    // No clap default, so that a given flag can be told from a defaulted one
+    // (see `ignored_flags`); the help names the fallback of `executor`.
+    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
+    pub(crate) vus: Option<usize>,
+    /// Constant-VU duration, e.g. 30s.
+    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
+    pub(crate) duration: Option<String>,
+    /// Shared iteration budget instead of a duration.
+    #[arg(long)]
+    pub(crate) iterations: Option<u64>,
+    /// Ramping stages, e.g. "10s:20,30s:20,10s:0" (duration:target).
+    #[arg(long)]
+    pub(crate) stages: Option<String>,
+    /// Pass/fail criteria, e.g. "http.p95 < 300ms" (repeatable).
+    #[arg(long = "threshold")]
+    pub(crate) thresholds: Vec<String>,
+    /// Validate every n-th contract call of a load run.
+    #[arg(long, default_value_t = 100)]
+    pub(crate) validate_every: u64,
 }
 
 /// Subcommands of `apitest contract`.
@@ -884,13 +894,13 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
-    cfg.validate_every = args.validate_every;
+    cfg.validate_every = args.profile.validate_every;
     cfg.quiet = true;
     // A load run never asks: a `pause:` step in setup stops it, one in teardown is passed over.
     cfg.interactive = InteractivePolicy::Skip;
 
-    let mut scenario = Scenario::new(&args.test, executor(&args)?);
-    for t in &args.thresholds {
+    let mut scenario = Scenario::new(&args.test, executor(&args.profile)?);
+    for t in &args.profile.thresholds {
         scenario.thresholds.push(Threshold::parse(t)?);
     }
 
@@ -946,7 +956,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
 /// Chooses the executor: `--stages` wins over `--iterations`, which wins over
 /// a constant-VU `--duration`. Flags the chosen executor does not read are
 /// named on stderr (see [`ignored_flags`]).
-fn executor(args: &LoadArgs) -> Result<Executor> {
+pub(crate) fn executor(args: &Profile) -> Result<Executor> {
     let ignored = ignored_flags(args);
     if !ignored.is_empty() {
         let by = if args.stages.is_some() {
@@ -979,7 +989,7 @@ fn executor(args: &LoadArgs) -> Result<Executor> {
 
 /// The executor flags that were given but have no effect: next to `--stages`
 /// all the others, next to `--iterations` the `--duration`.
-fn ignored_flags(args: &LoadArgs) -> Vec<&'static str> {
+fn ignored_flags(args: &Profile) -> Vec<&'static str> {
     let given = [
         ("--vus", args.vus.is_some() && args.stages.is_some()),
         (
@@ -1188,45 +1198,43 @@ mod tests {
             "other",
         ]);
 
-        assert_eq!(args.duration.as_deref(), Some("2m"));
-        assert_eq!(args.vus, Some(50));
+        assert_eq!(args.profile.duration.as_deref(), Some("2m"));
+        assert_eq!(args.profile.vus, Some(50));
         assert_eq!(args.test, "other");
         assert_eq!(
-            args.thresholds,
+            args.profile.thresholds,
             ["http.p95 < 1s", "iterations.error_rate < 1%"]
         );
     }
 
     #[test]
     fn executor_flags_without_effect_are_named() {
-        assert_eq!(super::ignored_flags(&load_args(&[])), [""; 0]);
+        assert_eq!(super::ignored_flags(&load_args(&[]).profile), [""; 0]);
         assert_eq!(
-            super::ignored_flags(&load_args(&["--vus", "5", "--duration", "1m"])),
+            super::ignored_flags(&load_args(&["--vus", "5", "--duration", "1m"]).profile),
             [""; 0]
         );
         // Iterations run on the VUs, but not for a duration.
         assert_eq!(
-            super::ignored_flags(&load_args(&[
-                "--vus",
-                "5",
-                "--iterations",
-                "9",
-                "--duration",
-                "1m"
-            ])),
+            super::ignored_flags(
+                &load_args(&["--vus", "5", "--iterations", "9", "--duration", "1m"]).profile
+            ),
             ["--duration"]
         );
         assert_eq!(
-            super::ignored_flags(&load_args(&[
-                "--stages",
-                "1s:2",
-                "--vus",
-                "5",
-                "--iterations",
-                "9",
-                "--duration",
-                "1m"
-            ])),
+            super::ignored_flags(
+                &load_args(&[
+                    "--stages",
+                    "1s:2",
+                    "--vus",
+                    "5",
+                    "--iterations",
+                    "9",
+                    "--duration",
+                    "1m"
+                ])
+                .profile
+            ),
             ["--vus", "--iterations", "--duration"]
         );
     }

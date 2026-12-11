@@ -13,6 +13,8 @@
 //!     run -->|Prompt, through TuiPrompter| loop
 //!     loop -->|Verdict| run
 //!     loop -->|Action::Run, a watch rerun| run
+//!     loop -->|Action::Load, x| load[load task: run_load]
+//!     load -->|LoadTick| loop
 //!     loop -->|draw| screen[terminal]
 //! ```
 
@@ -23,6 +25,7 @@ mod driver;
 mod env_tab;
 mod history;
 mod keys;
+mod load_tab;
 mod model;
 mod prompt;
 mod run_tab;
@@ -49,10 +52,11 @@ use apitest::suite::Suite;
 
 use app::{Action, App};
 use baseline::Thresholds;
-use driver::{ActiveRun, Runner};
+use driver::{ActiveLoad, ActiveRun, Runner};
 use terminal::{Console, Screen};
 use watch::{Debounce, Watcher, until};
 
+pub use load_tab::LoadProfile;
 pub use watch::Watched;
 
 /// How often the screen redraws without an event, for spinners and
@@ -94,6 +98,8 @@ pub struct Options {
     pub regression: Regression,
     /// Watch mode; `None` leaves it out.
     pub watch: Option<Watch>,
+    /// How the Load tab's runs run.
+    pub load: LoadProfile,
 }
 
 /// Watch mode's inputs.
@@ -176,6 +182,11 @@ impl Watching {
                 self.queued.clear();
                 None
             }
+            // The changes wait for the load run to end.
+            _ if app.load.running() => {
+                app.notice = Some("files changed: rerun after the load run".into());
+                None
+            }
             Some(run) => {
                 run.cancel.cancel();
                 // After the cancel: the closed prompt fails its test, and its cleanups run.
@@ -213,6 +224,7 @@ impl Watching {
         let checked = env_tab::EnvTab::check(&cfg);
         app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
         app.contracts.load(&suites, &cfg);
+        app.load.list(&suites, &cfg.redactor);
         runner.reload(suites, cfg);
         self.paths = paths;
         self.follow(app);
@@ -292,6 +304,8 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     let partial = opts.partial || opts.tags.is_some();
     app.tags = opts.tags;
     app.contracts.load(&opts.suites, &cfg);
+    app.load.list(&opts.suites, &cfg.redactor);
+    app.load.profile = opts.load;
     let mut watching = Watching::off();
     if let Some(w) = opts.watch {
         app.watch = Some(w.on);
@@ -314,9 +328,10 @@ fn ready(cfg: RunConfig) -> Result<(Selection, RunConfig)> {
     Ok((cfg.selection()?, cfg))
 }
 
-/// Draws, reads keys, run events and changed files, and starts runs,
-/// until the user quits. A change during a run cancels it, and the rerun
-/// starts once the run, its cleanups and the run fixtures' teardown ended.
+/// Draws, reads keys, run events, load ticks and changed files, and starts
+/// runs and load runs, until the user quits. A change during a run cancels
+/// it, and the rerun starts once the run, its cleanups and the run
+/// fixtures' teardown ended; during a load run it waits for that to end.
 async fn event_loop(
     screen: &mut impl Console,
     app: &mut App,
@@ -325,6 +340,7 @@ async fn event_loop(
 ) -> Result<()> {
     let first = app.rerun(app.base.clone());
     let mut active = start(app, runner, first);
+    let mut load: Option<ActiveLoad> = None;
     watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
     while !app.done() {
@@ -333,22 +349,15 @@ async fn event_loop(
         tokio::select! {
             key = screen.next_key() => {
                 let Some(key) = key else { bail!("the terminal's input ended") };
-                match app.on_key(key) {
-                    Action::None => {}
-                    Action::Run(select) => active = start(app, runner, Action::Run(select)),
-                    Action::UpdateLock(select) => {
-                        active = Some(runner.start_locking(select));
-                        app.run_started(Instant::now());
-                    }
-                    Action::Watch => watch.follow(app),
-                    Action::Edit(path) => {
-                        if let Err(e) = screen.edit(&path) {
-                            app.notice = Some(format!("{e:#}"));
-                        }
-                    }
-                }
+                let action = app.on_key(key);
+                act(screen, app, runner, watch, action, &mut active, &mut load);
             }
             Some(asked) = runner.prompts.recv() => open_prompt(app, active.as_ref(), asked),
+            news = next_load(load.as_mut()) => {
+                if on_load_news(app, &mut load, news, &runner.cfg.redactor) && active.is_none() {
+                    active = watch.rerun(app, runner);
+                }
+            }
             event = next_event(active.as_mut()) => {
                 if fold(app, active.as_mut(), event) && let Some(run) = active.take() {
                     app.run_done(run.task.await);
@@ -372,6 +381,78 @@ async fn event_loop(
     }
 
     Ok(())
+}
+
+/// Does what a key's `action` asks for: starts a run or a load run, follows
+/// watch mode, opens the editor. Then stops the `load` run if `x` or `q`
+/// asked for that.
+fn act(
+    screen: &mut impl Console,
+    app: &mut App,
+    runner: &mut Runner,
+    watch: &mut Watching,
+    action: Action,
+    active: &mut Option<ActiveRun>,
+    load: &mut Option<ActiveLoad>,
+) {
+    match action {
+        Action::None => {}
+        Action::Run(select) => *active = start(app, runner, Action::Run(select)),
+        Action::UpdateLock(select) => {
+            *active = Some(runner.start_locking(select));
+            app.run_started(Instant::now());
+        }
+        Action::Load { suite, test } => {
+            *load = runner.start_load(&suite, &test, &app.load.profile);
+            if load.is_none() {
+                let error = runner
+                    .cfg
+                    .redactor
+                    .redact(&format!("no suite named {suite}"));
+                app.load_done(Err(error), Instant::now());
+            }
+        }
+        Action::Watch => watch.follow(app),
+        Action::Edit(path) => {
+            if let Err(e) = screen.edit(&path) {
+                app.notice = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    if let Some(l) = load
+        && app.load.run.as_ref().is_some_and(|r| r.stopping)
+    {
+        l.cancel.cancel();
+    }
+}
+
+/// Folds what the `load` run sent into `app`. Once it ended, its last
+/// ticks and then its report or panic, masked by `redactor`, go there, and
+/// `load` is cleared. Returns whether it ended.
+fn on_load_news(
+    app: &mut App,
+    load: &mut Option<ActiveLoad>,
+    news: LoadNews,
+    redactor: &apitest::redact::Redactor,
+) -> bool {
+    let result = match news {
+        LoadNews::Event(event) => {
+            fold_load(app, load.as_mut(), &event);
+            return false;
+        }
+        LoadNews::Done(result) => result,
+    };
+
+    if let Some(mut l) = load.take() {
+        while let Some(e) = l.rx.try_recv() {
+            app.load.on_event(&e);
+        }
+    }
+
+    let end = result.map_err(|e| redactor.redact(&format!("the load run crashed: {e}")));
+    app.load_done(end, Instant::now());
+    true
 }
 
 /// Starts the run `action` asks for, if it is one, and shows it in `app`.
@@ -398,6 +479,41 @@ async fn next_event(active: Option<&mut ActiveRun>) -> Option<Event> {
     match active {
         Some(run) => run.rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// What a load run sent.
+enum LoadNews {
+    /// An event, of which only ticks matter.
+    Event(Event),
+    /// It ended: with its report, or a panic.
+    Done(Result<apitest::load::LoadReport, tokio::task::JoinError>),
+}
+
+/// The next event of the load run, or its end once every event before it
+/// was taken; never resolves without a load run.
+async fn next_load(load: Option<&mut ActiveLoad>) -> LoadNews {
+    let Some(l) = load else {
+        return std::future::pending().await;
+    };
+
+    tokio::select! {
+        biased;
+        Some(event) = l.rx.recv() => LoadNews::Event(event),
+        result = &mut l.task => LoadNews::Done(result),
+    }
+}
+
+/// Folds `event` and the load run's other queued ticks (up to [`BATCH`])
+/// into `app`. Steps and logs of its iterations arrive too and are
+/// dropped here, so they never cost a frame each.
+fn fold_load(app: &mut App, mut load: Option<&mut ActiveLoad>, event: &Event) {
+    app.load.on_event(event);
+    for _ in 0..BATCH {
+        match load.as_deref_mut().and_then(|l| l.rx.try_recv()) {
+            Some(e) => app.load.on_event(&e),
+            None => return,
+        }
     }
 }
 
@@ -429,6 +545,8 @@ fn fold(app: &mut App, mut active: Option<&mut ActiveRun>, event: Option<Event>)
 mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -436,6 +554,7 @@ mod tests {
     use apitest::dsl::step;
     use apitest::events::RunOutcome;
     use apitest::interactive::InteractivePolicy;
+    use apitest::load::{Executor, Threshold};
     use apitest::runner::Selection;
     use apitest::suite::TestOpts;
 
@@ -564,6 +683,7 @@ mod tests {
             partial: false,
             regression: Regression::default(),
             watch: None,
+            load: LoadProfile::default(),
         }
     }
 
@@ -859,6 +979,142 @@ mod tests {
         assert!(console.showed("quitting once the run finished"));
     }
 
+    /// Options for a load of suite `l` under `executor`, its tests not
+    /// asking anyone: `steady` takes 5 ms, `ask` is interactive, and
+    /// `slow` takes 10 ms with a VU fixture whose teardown counts in
+    /// `torn_down`.
+    fn load_options(executor: Executor, torn_down: &Arc<AtomicUsize>) -> Options {
+        let torn_down = torn_down.clone();
+        let l = Suite::new("l")
+            .fixture_with_teardown(
+                "login",
+                Scope::Vu,
+                |_cx| async { Ok(1) },
+                move |_cx| {
+                    let torn_down = torn_down.clone();
+                    async move {
+                        torn_down.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .test("steady", |_cx| async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(())
+            })
+            .test_with("ask", TestOpts::interactive(), |cx| async move {
+                cx.pause("never asked").await
+            })
+            .test("slow", |_cx| async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(())
+            });
+        let mut opts = options(vec![l]);
+        opts.cfg.interactive = InteractivePolicy::Skip;
+        opts.load = LoadProfile {
+            executor,
+            thresholds: vec![
+                Threshold::parse("iterations.count == 20").unwrap(),
+                Threshold::parse("iterations.p95 < 0ms").unwrap(),
+            ],
+            validate_every: 100,
+        };
+        opts
+    }
+
+    /// `4` opens the Load tab, `Enter` runs the selected test as a load
+    /// scenario with the profile given, and the tab shows its statistics,
+    /// thresholds and verdict as `apitest load` reports them. An
+    /// interactive test is refused, as `apitest load` refuses it.
+    #[tokio::test]
+    async fn the_load_tab_runs_a_scenario_and_refuses_an_interactive_one() {
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let executor = Executor::Iterations {
+            vus: 2,
+            iterations: 20,
+        };
+        let mut console = Scripted::new(&[
+            ("passed · 3/3", key('4')),
+            ("Enter starts a load run", code(KeyCode::Enter)),
+            ("FAILED", code(KeyCode::Down)),
+            ("", code(KeyCode::Enter)),
+            ("is interactive", key('q')),
+        ]);
+        let (app, result) = drive(&mut console, load_options(executor, &torn_down)).await;
+        result.unwrap();
+
+        assert!(app.done());
+        for shown in [
+            "[Load]",
+            "2 VUs, 20 iterations",
+            "l::steady · failed",
+            "iters      20      0",
+            "✓ iterations.count == 20  (actual 20.000)",
+            "✗ iterations.p95 < 0ms",
+            "0 failed iterations, 0 failed requests",
+            "l::ask · failed",
+            "✗ setup failed: scenario 'ask': test 'ask' is interactive",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+    }
+
+    /// `x` stops a long load run: no new iterations, every VU's teardown
+    /// runs, and the tab says it stopped. A run can't start meanwhile.
+    #[tokio::test]
+    async fn x_stops_a_load_run_and_its_cleanups_run() {
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let executor = Executor::ConstantVus {
+            vus: 2,
+            duration: Duration::from_secs(60),
+        };
+        let mut console = Scripted::new(&[
+            ("passed · 3/3", key('4')),
+            ("", code(KeyCode::Up)),
+            ("", code(KeyCode::Up)),
+            ("", key('j')),
+            ("", key('j')),
+            ("", key('x')),
+            ("no load run to stop", code(KeyCode::Enter)),
+            ("slow · running", key('a')),
+            ("a run is in progress", code(KeyCode::Enter)),
+            // The first tick: the VUs run.
+            ("failed iterations", key('x')),
+            ("slow · stopped", key('q')),
+        ]);
+        let (app, result) = drive(&mut console, load_options(executor, &torn_down)).await;
+        result.unwrap();
+
+        assert!(app.done());
+        // One VU in the first, functional run, two in the load run.
+        assert_eq!(torn_down.load(Ordering::SeqCst), 3);
+        assert!(console.showed("stopping the load run; its cleanups still run"));
+        assert!(console.showed("Throughput"));
+    }
+
+    /// `q` during a load run stops it, and the UI quits once its cleanups ran.
+    #[tokio::test]
+    async fn q_during_a_load_run_stops_it_and_quits() {
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let executor = Executor::ConstantVus {
+            vus: 2,
+            duration: Duration::from_secs(60),
+        };
+        let mut console = Scripted::new(&[
+            ("passed · 3/3", key('4')),
+            ("", code(KeyCode::Enter)),
+            // The first tick: the VUs run.
+            ("failed iterations", key('q')),
+            ("never", key('x')),
+        ]);
+        let (app, result) = drive(&mut console, load_options(executor, &torn_down)).await;
+        result.unwrap();
+
+        assert!(app.done());
+        assert_eq!(torn_down.load(Ordering::SeqCst), 3);
+        assert!(console.showed("stopping the load run to quit"));
+    }
+
     /// The Contracts tab of a real run: its drift check against an
     /// in-process live spec shows in the matrix; `u` asks first, and `y`
     /// runs everything and writes the lockfile, which the tab then shows.
@@ -1077,6 +1333,7 @@ mod tests {
                 paths,
                 reload: Box::new(reload),
             }),
+            load: LoadProfile::default(),
         }
     }
 
