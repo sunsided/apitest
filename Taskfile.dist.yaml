@@ -300,6 +300,7 @@ tasks:
     deps: [dist]
     cmds:
       - auditable2cdx target/release/apitest > target/release/apitest.cdx.json
+      - auditable2cdx target/release/cargo-apitest > target/release/cargo-apitest.cdx.json
 
   ci:
     desc: Run the CI checks locally (mirrors .github/workflows/ci.yml)
