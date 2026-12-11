@@ -24,5 +24,9 @@ serde_json.workspace = true
 tempfile = "3"
 unicode-width = "0.2"
 
+[dev-dependencies]
+apitest = { workspace = true, features = ["axum"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
+
 [lints]
 workspace = true

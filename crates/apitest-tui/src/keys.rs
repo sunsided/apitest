@@ -75,9 +75,54 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Back from an opened run to the live one",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 2 3 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 2 Call, 3 Contracts, 5 Env",
+    },
+    Binding {
+        keys: "?",
+        bar: Some("help"),
+        help: "Help",
+    },
+    Binding {
+        keys: "q",
+        bar: Some("quit"),
+        help: "Quit. During a run it waits for the run to finish",
+    },
+];
+
+/// The key map of the Call tab.
+pub(crate) const CALL_TAB: &[Binding] = &[
+    Binding {
+        keys: "s",
+        bar: Some("send"),
+        help: "Send the request; Esc cancels it while it is in flight",
+    },
+    Binding {
+        keys: "↑ ↓",
+        bar: None,
+        help: "Move in the form, the response or the history",
+    },
+    Binding {
+        keys: "← →",
+        bar: None,
+        help: "Pick a service, an actor or an operation; fold and unfold the response",
+    },
+    Binding {
+        keys: "Enter",
+        bar: Some("edit"),
+        help: "Type into a row (Enter keeps it, Esc undoes), edit the body in $VISUAL or $EDITOR, \
+               fold a response node, or bring back a call from the history",
+    },
+    Binding {
+        keys: "Tab",
+        bar: None,
+        help: "Move between the form, the response and the history",
+    },
+    Binding {
+        keys: "1 2 3 5",
+        bar: None,
+        help: "Switch tabs: 1 Run, 2 Call, 3 Contracts, 5 Env",
     },
     Binding {
         keys: "?",
@@ -119,9 +164,9 @@ pub(crate) const CONTRACTS_TAB: &[Binding] = &[
         help: "Scroll the findings",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 2 3 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 2 Call, 3 Contracts, 5 Env",
     },
     Binding {
         keys: "?",
@@ -153,9 +198,9 @@ pub(crate) const ENV_TAB: &[Binding] = &[
         help: "Scroll",
     },
     Binding {
-        keys: "1 3 5",
+        keys: "1 2 3 5",
         bar: None,
-        help: "Switch tabs: 1 Run, 3 Contracts, 5 Env",
+        help: "Switch tabs: 1 Run, 2 Call, 3 Contracts, 5 Env",
     },
     Binding {
         keys: "?",

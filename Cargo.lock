@@ -178,6 +178,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "apitest",
+ "axum",
  "hdrhistogram",
  "notify",
  "ratatui",

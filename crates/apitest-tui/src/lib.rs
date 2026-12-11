@@ -13,15 +13,19 @@
 //!     run -->|Prompt, through TuiPrompter| loop
 //!     loop -->|Verdict| run
 //!     loop -->|Action::Run, a watch rerun| run
+//!     loop -->|Action::Send| call[call task: call_tab::send]
+//!     call -->|masked response| loop
 //!     loop -->|draw| screen[terminal]
 //! ```
 
 mod app;
 mod baseline;
+mod call_tab;
 mod contracts;
 mod driver;
 mod env_tab;
 mod history;
+mod json_tree;
 mod keys;
 mod model;
 mod prompt;
@@ -40,6 +44,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use tokio::task::JoinHandle;
 
 use apitest::config::Regression;
 use apitest::events::Event;
@@ -49,6 +54,7 @@ use apitest::suite::Suite;
 
 use app::{Action, App};
 use baseline::Thresholds;
+use call_tab::send::Outcome;
 use driver::{ActiveRun, Runner};
 use terminal::{Console, Screen};
 use watch::{Debounce, Watcher, until};
@@ -213,6 +219,7 @@ impl Watching {
         let checked = env_tab::EnvTab::check(&cfg);
         app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
         app.contracts.load(&suites, &cfg);
+        app.call.load(&suites, &cfg);
         runner.reload(suites, cfg);
         self.paths = paths;
         self.follow(app);
@@ -292,6 +299,7 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     let partial = opts.partial || opts.tags.is_some();
     app.tags = opts.tags;
     app.contracts.load(&opts.suites, &cfg);
+    app.call.load(&opts.suites, &cfg);
     let mut watching = Watching::off();
     if let Some(w) = opts.watch {
         app.watch = Some(w.on);
@@ -325,6 +333,7 @@ async fn event_loop(
 ) -> Result<()> {
     let first = app.rerun(app.base.clone());
     let mut active = start(app, runner, first);
+    let mut call: Option<JoinHandle<Outcome>> = None;
     watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
     while !app.done() {
@@ -333,20 +342,13 @@ async fn event_loop(
         tokio::select! {
             key = screen.next_key() => {
                 let Some(key) = key else { bail!("the terminal's input ended") };
-                match app.on_key(key) {
-                    Action::None => {}
-                    Action::Run(select) => active = start(app, runner, Action::Run(select)),
-                    Action::UpdateLock(select) => {
-                        active = Some(runner.start_locking(select));
-                        app.run_started(Instant::now());
-                    }
-                    Action::Watch => watch.follow(app),
-                    Action::Edit(path) => {
-                        if let Err(e) = screen.edit(&path) {
-                            app.notice = Some(format!("{e:#}"));
-                        }
-                    }
-                }
+                let action = app.on_key(key);
+                act(action, screen, app, runner, watch, &mut active, &mut call);
+            }
+            outcome = next_call(call.as_mut()) => {
+                call = None;
+                // A panic's message may quote what was sent, so it is not shown.
+                app.call.received(outcome.unwrap_or_else(|_| Err("the call panicked".into())));
             }
             Some(asked) = runner.prompts.recv() => open_prompt(app, active.as_ref(), asked),
             event = next_event(active.as_mut()) => {
@@ -371,7 +373,72 @@ async fn event_loop(
         }
     }
 
+    call.iter().for_each(JoinHandle::abort);
     Ok(())
+}
+
+/// Does what a key asked for: starts a run (the `active` one) or a call,
+/// stops the `call`, turns watch mode on or off, or hands the terminal to
+/// the editor.
+fn act(
+    action: Action,
+    screen: &mut impl Console,
+    app: &mut App,
+    runner: &mut Runner,
+    watch: &mut Watching,
+    active: &mut Option<ActiveRun>,
+    call: &mut Option<JoinHandle<Outcome>>,
+) {
+    match action {
+        Action::None => {}
+        Action::Run(select) => *active = start(app, runner, Action::Run(select)),
+        Action::UpdateLock(select) => {
+            *active = Some(runner.start_locking(select));
+            app.run_started(Instant::now());
+        }
+        Action::Watch => watch.follow(app),
+        Action::Edit(path) => {
+            if let Err(e) = screen.edit(&path) {
+                app.notice = Some(format!("{e:#}"));
+            }
+        }
+        Action::Send(req) => *call = Some(send_call(runner, *req)),
+        Action::CancelCall => call.take().iter().for_each(JoinHandle::abort),
+        Action::EditBody => edit_body(screen, app),
+    }
+}
+
+/// Sends `req` from the Call tab on a task of its own, under the current
+/// configuration and with the loaded contracts.
+fn send_call(runner: &Runner, req: call_tab::send::Request) -> JoinHandle<Outcome> {
+    let contracts = runner.suites().iter().flat_map(|s| s.contracts.clone());
+    let contracts = contracts.collect();
+    tokio::spawn(call_tab::send::send(runner.cfg.clone(), contracts, req))
+}
+
+/// The end of the call in flight; never resolves without one.
+async fn next_call(
+    call: Option<&mut JoinHandle<Outcome>>,
+) -> Result<Outcome, tokio::task::JoinError> {
+    match call {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Hands the Call tab's body to the editor in a temporary `.json` file
+/// and takes back what it saved.
+fn edit_body(screen: &mut impl Console, app: &mut App) {
+    let edited = (|| {
+        let file = tempfile::Builder::new().suffix(".json").tempfile()?;
+        std::fs::write(file.path(), &app.call.form.body)?;
+        screen.edit(file.path())?;
+        Ok::<_, anyhow::Error>(std::fs::read_to_string(file.path())?)
+    })();
+    match edited {
+        Ok(body) => app.call.form.body = body,
+        Err(e) => app.notice = Some(format!("{e:#}")),
+    }
 }
 
 /// Starts the run `action` asks for, if it is one, and shows it in `app`.
@@ -455,6 +522,9 @@ mod tests {
         changes: Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>,
         /// The paths [`touch`] keys stand for, by number.
         touched: Vec<PathBuf>,
+        /// What the editor saves, in order: each `edit` writes the next
+        /// into its file; without one it fails.
+        saves: VecDeque<String>,
     }
 
     impl Scripted {
@@ -466,6 +536,7 @@ mod tests {
                 edits: vec![],
                 changes: None,
                 touched: vec![],
+                saves: VecDeque::new(),
             }
         }
 
@@ -502,10 +573,14 @@ mod tests {
             }
         }
 
-        /// Records `path` and fails, as without an editor.
+        /// Records `path` and writes the next of [`Scripted::saves`] into
+        /// it, or fails, as without an editor.
         fn edit(&mut self, path: &Path) -> Result<()> {
             self.edits.push(path.to_path_buf());
-            bail!("no editor here")
+            let Some(text) = self.saves.pop_front() else {
+                bail!("no editor here")
+            };
+            Ok(std::fs::write(path, text)?)
         }
     }
 
@@ -1323,6 +1398,147 @@ mod tests {
 
     /// `--only` and an explicit selection together fail before the screen
     /// is set up; either alone is fine, whatever the interactive policy.
+    /// A token the actor of [`call_options`] sends; no frame may show it.
+    const TOKEN: &str = "tok-SECRET-123";
+
+    /// An API key typed into a header row; no frame may show it.
+    const KEY: &str = "key-SECRET-77";
+
+    /// Options for a suite that pins contract `hub` (`GET /echo`, `/slow`
+    /// and `/teapot`, each documenting 200) on service `hub` at `url`, and
+    /// an actor `admin` that sends [`TOKEN`] as a bearer token.
+    fn call_options(url: &str) -> Options {
+        let doc = contracts::tests::spec("1.0.0", &["echo", "slow", "teapot"]);
+        let spec = apitest::contract::Spec::from_value(&doc, String::new()).unwrap();
+        let hub = apitest::contract::Contract::from_spec("hub", spec);
+        let suite = Suite::new("s")
+            .contract(hub)
+            .test("ok", |_cx| async { Ok(()) });
+        let cfg = RunConfig::default()
+            .service("hub", url)
+            .actor(
+                "admin",
+                "hub",
+                apitest::auth::Auth::bearer("${TOKEN_APITEST}"),
+            )
+            .var("TOKEN_APITEST", TOKEN);
+        Options {
+            cfg,
+            ..options(vec![suite])
+        }
+    }
+
+    /// A server whose `/echo` sends back the credentials and the body it
+    /// got, whose `/slow` never answers in time, and whose `/teapot`
+    /// answers 418, which the spec doesn't document.
+    async fn echo_server() -> apitest::TestServer {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+
+        let echo = |headers: HeaderMap, body: String| async move {
+            let h = |n: &str| {
+                let v = headers.get(n).and_then(|v| v.to_str().ok());
+                v.unwrap_or_default().to_string()
+            };
+            axum::Json(serde_json::json!({
+                "auth": h("authorization"),
+                "key": h("x-api-key"),
+                "got": body,
+                "items": [1, 2],
+            }))
+        };
+        let slow = || async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            "late"
+        };
+        let router = axum::Router::new()
+            .route("/echo", get(echo))
+            .route("/slow", get(slow))
+            .route(
+                "/teapot",
+                get(|| async { (StatusCode::IM_A_TEAPOT, "tea") }),
+            );
+        apitest::TestServer::axum(router).await.unwrap()
+    }
+
+    /// The keys of [`the_call_tab_sends_validates_and_masks`].
+    fn call_script() -> Vec<(&'static str, KeyEvent)> {
+        let enter = code(KeyCode::Enter);
+        let mut script = vec![
+            ("run #1 · passed", key('2')),
+            (" Request ", key('j')),
+            ("", key('l')),
+            ("", key('j')),
+            ("", key('l')),
+        ];
+        script.extend(std::iter::repeat_n(("", key('j')), 4));
+        script.push(("", enter));
+        let header: &'static str = Box::leak(format!("X-Api-Key: {KEY}").into_boxed_str());
+        script.extend(header.chars().map(|c| ("", key(c))));
+        script.extend([
+            ("", enter),
+            ("", key('j')),
+            ("", key('j')),
+            ("", enter),
+            ("… 3 lines", key('s')),
+            ("valid against hub:echo", code(KeyCode::Tab)),
+            ("", enter),
+            ("{…} 4", code(KeyCode::BackTab)),
+        ]);
+        script.extend(std::iter::repeat_n(("", key('k')), 6));
+        script.extend([
+            ("", key('l')),
+            ("", key('l')),
+            ("/teapot", key('s')),
+            ("does not match the spec", key('h')),
+            ("", key('s')),
+            ("Esc cancels", code(KeyCode::Esc)),
+            ("call cancelled", code(KeyCode::Tab)),
+            ("", code(KeyCode::Tab)),
+            ("", key('j')),
+            ("", enter),
+            ("", key('q')),
+        ]);
+        script
+    }
+
+    /// The Call tab: an actor and an operation picked, a secret header
+    /// typed, the body edited, sent and validated, the response folded; an
+    /// undocumented status; a call cancelled; an earlier call brought back.
+    /// No frame shows the actor's token or the typed key.
+    #[tokio::test]
+    async fn the_call_tab_sends_validates_and_masks() {
+        let server = echo_server().await;
+        let script = call_script();
+        let mut console = Scripted::new(&script);
+        console.saves.push_back("{\n  \"n\": 1\n}".into());
+        let (app, result) = drive(&mut console, call_options(&server.base_url())).await;
+        result.unwrap();
+
+        for shown in [
+            "HTTP 200",
+            "> Authorization: Bearer ***",
+            "> X-Api-Key: ***",
+            "header     X-Api-Key: ***",
+            "key: \"***\"",
+            "auth: \"***\"",
+            r#"got: "{\"n\":1}""#,
+            "HTTP 418 ·",
+            "does not document",
+            "call cancelled",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+        for secret in [TOKEN, KEY] {
+            assert!(!console.showed(secret), "showed {secret}");
+        }
+
+        assert_eq!(app.call.history.len(), 2);
+        assert_eq!(app.call.shown, Some(0));
+        assert_eq!(app.call.form.path, "/echo");
+        server.shutdown().await.unwrap();
+    }
+
     #[test]
     fn a_conflicting_selection_fails_before_the_screen() {
         let mut opts = options(vec![]);
