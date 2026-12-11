@@ -14,20 +14,24 @@ use super::run::{SPINNER, duration, truncate};
 use super::scroll;
 use crate::call_tab::send::Sent;
 use crate::call_tab::{CallTab, Field, Pane};
+use crate::mouse::{self, Hits};
 
 /// The width of the form's labels.
 const LABEL: usize = 10;
 
-/// Draws the Call tab of `call` as of `now` into `area`.
-pub(super) fn draw(f: &mut Frame, area: Rect, call: &CallTab, now: Instant) {
+/// Draws the Call tab of `call` as of `now` into `area`, its panes into
+/// `hits`.
+pub(super) fn draw(f: &mut Frame, area: Rect, call: &CallTab, hits: &Hits, now: Instant) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(45), Constraint::Min(0)]).areas(area);
-    let rows = u16::try_from(call.fields().len() + 2).unwrap_or(u16::MAX);
+    let fields = call.fields().len();
+    let rows = u16::try_from(fields + 2).unwrap_or(u16::MAX);
     let [top, bottom] =
         Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(left);
 
     let width = usize::from(top.width.saturating_sub(2));
     let block = pane(" Request ", call.pane == Pane::Form);
+    hits.list(top, mouse::Pane::Form, |n| (n < fields).then_some(n));
     f.render_widget(Paragraph::new(form(call, width)).block(block), top);
     let block = pane(" History ", call.pane == Pane::History);
     let lines = history(call);
@@ -41,10 +45,16 @@ pub(super) fn draw(f: &mut Frame, area: Rect, call: &CallTab, now: Instant) {
         scroll::MARGIN,
     );
     call.history_top.set(first);
+    let calls = call.history.len();
+    hits.list(bottom, mouse::Pane::History, |n| {
+        Some(first + n).filter(|r| *r < calls)
+    });
     f.render_widget(scrolled(lines, first).block(block), bottom);
 
     let cols = usize::from(right.width.saturating_sub(2));
-    let (title, lines, cursor) = response(call, now, cols);
+    let (title, lines, body) = response(call, now, cols);
+    let cursor = body.filter(|_| call.pane == Pane::Response);
+    let cursor = cursor.map(|b| b + call.folds.cursor);
     let inner = usize::from(right.height.saturating_sub(2));
     let top = call.response_top.get();
     // Unfocused, the view stays where it was left.
@@ -53,6 +63,11 @@ pub(super) fn draw(f: &mut Frame, area: Rect, call: &CallTab, now: Instant) {
         None => top.min(lines.len().saturating_sub(inner)),
     };
     call.response_top.set(first);
+    let end = lines.len();
+    hits.list(right, mouse::Pane::Response, |n| {
+        let line = Some(first + n).filter(|l| *l < end);
+        line.zip(body).and_then(|(l, b)| l.checked_sub(b))
+    });
     let block = pane(&title, call.pane == Pane::Response);
     f.render_widget(scrolled(lines, first).block(block), right);
 }
@@ -178,7 +193,7 @@ fn status_style(status: u16) -> Style {
     }
 }
 
-/// The response pane's title and lines, and the line of the selected body
+/// The response pane's title and lines, and the line of the first body
 /// row: a spinner while a call is in flight, a hint before the first, an
 /// error, or the status, timing, validation, headers and body. Errors are
 /// wrapped at `cols`.
@@ -214,15 +229,15 @@ fn response(
             (title, lines.collect(), None)
         }
         Ok(sent) => {
-            let (lines, cursor) = sent_lines(call, sent, cols);
-            (title, lines, cursor)
+            let (lines, body) = sent_lines(call, sent, cols);
+            (title, lines, Some(body))
         }
     }
 }
 
 /// The lines of response `sent`, its validation error wrapped at `cols`,
-/// and the line of the selected body row.
-fn sent_lines(call: &CallTab, sent: &Sent, cols: usize) -> (Vec<Line<'static>>, Option<usize>) {
+/// and the line of the first body row.
+fn sent_lines(call: &CallTab, sent: &Sent, cols: usize) -> (Vec<Line<'static>>, usize) {
     let mut head = vec![
         Span::styled(
             format!("HTTP {}", sent.status),
@@ -260,8 +275,7 @@ fn sent_lines(call: &CallTab, sent: &Sent, cols: usize) -> (Vec<Line<'static>>, 
         lines.push(Line::styled(text, style));
     }
 
-    let cursor = focused.then_some(top + call.folds.cursor);
-    (lines, cursor)
+    (lines, top)
 }
 
 /// `text` cut into lines of at most `cols` characters, at its own line

@@ -19,6 +19,7 @@ use crate::env_tab::EnvTab;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::load_tab::LoadTab;
 use crate::model::RunInfo;
+use crate::mouse::Hits;
 use crate::prompt::{Asked, Modal, Mode};
 use crate::run_tab::{Focus, Request, RunTab};
 use crate::timings::Timings;
@@ -126,6 +127,8 @@ pub(crate) struct App {
     pub(crate) watch: Option<bool>,
     /// Set once the user quit.
     quit: bool,
+    /// What the last frame drew where, for the mouse.
+    pub(crate) hits: Hits,
 }
 
 /// The live run's state while an opened run replaces it on screen.
@@ -173,6 +176,7 @@ impl App {
             notice: None,
             watch: None,
             quit: false,
+            hits: Hits::default(),
         }
     }
 

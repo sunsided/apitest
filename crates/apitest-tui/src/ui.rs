@@ -16,6 +16,7 @@ use apitest::prompt::PromptKind;
 use crate::app::{App, Tab};
 use crate::keys;
 use crate::model::RunInfo;
+use crate::mouse::Hit;
 use crate::prompt::{Modal, Mode};
 
 mod call;
@@ -36,17 +37,18 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     ])
     .areas(f.area());
 
+    app.hits.clear();
     draw_header(f, header, app, now);
     match app.screen {
         Tab::Run => run::draw(f, body, app, now),
-        Tab::Call => call::draw(f, body, &app.call, now),
-        Tab::Contracts => contracts::draw(f, body, &app.contracts),
-        Tab::Load => load::draw(f, body, &app.load, now),
+        Tab::Call => call::draw(f, body, &app.call, &app.hits, now),
+        Tab::Contracts => contracts::draw(f, body, &app.contracts, &app.hits),
+        Tab::Load => load::draw(f, body, &app.load, &app.hits, now),
         Tab::Env => env::draw(f, body, app),
     }
     draw_footer(f, footer, app);
     if app.help {
-        draw_help(f, body, app.screen);
+        app.hits.push(draw_help(f, body, app.screen), Hit::Help);
     }
 
     if let Some(m) = &app.modal {
@@ -129,11 +131,14 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     ];
     for (tab, name) in all {
         tabs.push(" ".into());
+        let x = area.x.saturating_add(width(&tabs));
         tabs.push(if tab == app.screen {
             format!("[{name}]").reversed()
         } else {
             format!(" {name} ").into()
         });
+        let label = Rect::new(x, area.y, width(&tabs[tabs.len() - 1..]), 1);
+        app.hits.push(label.intersection(area), Hit::Tab(tab));
     }
     let tabs = Line::from(tabs);
     f.render_widget(Paragraph::new(tabs), area);
@@ -175,13 +180,37 @@ fn run_status(run: &RunInfo, now: Instant) -> Vec<Span<'static>> {
     ]
 }
 
-/// The key bar, and a notice on the right if there is one.
+/// The columns `spans` take.
+fn width(spans: &[Span]) -> u16 {
+    u16::try_from(spans.iter().map(Span::width).sum::<usize>()).unwrap_or(u16::MAX)
+}
+
+/// The key bar, and a notice on the right if there is one. A key hint is
+/// clickable where the notice leaves it whole.
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let bar = format!(" {}", keys::bar(map(app.screen), app.watch));
-    f.render_widget(Paragraph::new(bar.dim()), area);
-    if let Some(n) = &app.notice {
-        let notice = Line::from(format!("{n} ").yellow()).right_aligned();
-        f.render_widget(Paragraph::new(notice), area);
+    let notice = app
+        .notice
+        .as_ref()
+        .map(|n| Line::from(format!("{n} ").yellow()));
+    let free = area
+        .width
+        .saturating_sub(notice.as_ref().map_or(0, |n| width(&n.spans)));
+    let mut bar = vec![Span::raw(" ")];
+    for (code, text) in keys::bar(map(app.screen), app.watch) {
+        if bar.len() > 1 {
+            bar.push(" · ".into());
+        }
+        let x = width(&bar);
+        bar.push(text.into());
+        let end = width(&bar);
+        if let Some(code) = code.filter(|_| end <= free) {
+            let hint = Rect::new(area.x.saturating_add(x), area.y, end - x, 1);
+            app.hits.push(hint.intersection(area), Hit::Key(code));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(bar).dim()), area);
+    if let Some(notice) = notice {
+        f.render_widget(Paragraph::new(notice.right_aligned()), area);
     }
 }
 
@@ -196,13 +225,23 @@ fn map(tab: Tab) -> &'static [keys::Binding] {
     }
 }
 
+/// The help screen's lines on the mouse.
+const MOUSE: [&str; 3] = [
+    "Click a tab, a row or a key hint; click the selected row again for Enter.",
+    "The wheel scrolls the pane under it. A prompt takes no clicks.",
+    "Shift-drag selects text in most terminals; --no-mouse leaves the mouse to the terminal.",
+];
+
 /// The help screen, centred over `area`: the keys of `tab`, then the
-/// prompt's.
-fn draw_help(f: &mut Frame, area: Rect, tab: Tab) {
+/// prompt's and the mouse. Returns where it is.
+fn draw_help(f: &mut Frame, area: Rect, tab: Tab) -> Rect {
     let mut lines: Vec<Line> = keys::help(map(tab)).into_iter().map(Line::from).collect();
     lines.push(Line::default());
     lines.push(Line::from("At the prompt of an interactive test").bold());
     lines.extend(keys::help(keys::PROMPT).into_iter().map(Line::from));
+    lines.push(Line::default());
+    lines.push(Line::from("Mouse").bold());
+    lines.extend(MOUSE.iter().map(|l| Line::from(*l)));
     let width = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
     let height = lines.len() + 2;
     let popup = area.centered(
@@ -212,8 +251,9 @@ fn draw_help(f: &mut Frame, area: Rect, tab: Tab) {
     f.render_widget(Clear, popup);
     let block = Block::bordered()
         .title(" Keys ")
-        .title_bottom(" any key closes ");
+        .title_bottom(" any key or a click outside closes ");
     f.render_widget(Paragraph::new(lines).block(block), popup);
+    popup
 }
 
 #[cfg(test)]

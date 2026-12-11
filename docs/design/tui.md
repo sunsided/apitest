@@ -17,7 +17,7 @@ Non-goals:
 ## Command
 
 ```text
-apitest tui [FILES]... [--config apitest.nova] [--only NAME]... [--watch]
+apitest tui [FILES]... [--config apitest.nova] [--only NAME]... [--watch] [--no-mouse]
             [--history-dir .apitest/runs] [--no-history] [--capture headers|bodies]
             [--cargo [--test NAME]...] [--socket-dir DIR] [--no-agent]
             [RUN AND DRIFT FLAGS, as for apitest run]
@@ -83,6 +83,15 @@ This is the complete key map of the Run tab. The key bar and the `?` help screen
 A rerun is a **fresh `run_suite`** that selects exactly the chosen test ids. Suite and VU fixtures, `before_all` and the drift check run again. That costs a little time but keeps fixture semantics identical to `apitest run` and nextest. If the TUI kept a suite scope alive across reruns, tests would see state left by earlier runs, and teardown order would depend on how the user had clicked. A "warm suite" mode is listed under [open questions](#open-questions).
 
 `RunConfig::only` matches substrings today, so selecting `create` would also run `create_invoice_twice`. Reruns need exact ids. This design adds `RunConfig::select: Selection` (`All`, `Matching(Vec<String>)` for the existing `--only`, `Exact(BTreeSet<String>)` with harness ids). `only` stays as it is for compatibility, and setting both is an error, not a silent precedence.
+
+### Mouse
+
+The UI captures the mouse (crossterm's `EnableMouseCapture`) unless `--no-mouse` is given; leaving raw mode releases it on every exit path, around the editor, and in the panic hook. The reader thread forwards key presses, left clicks and wheel turns; motion and drags are dropped, since the capture reports every move.
+
+- **Hit map.** Drawing records each clickable region in a per-frame map on the app state (`mouse::Hits`): tab names, key hints, and for each pane its inner area and one region per shown row, mapped through the offset the pane was drawn with (`scroll::follow`'s `Cell` offsets, the Contracts header line, the response's head lines, the Load list's own scroll, the tree's suite notes). A click resolves against the last frame; the handler recomputes no layout.
+- **Same paths as the keys.** A key hint presses its key through `App::on_key`, so confirming keys (`u`) still ask. A click on a row selects it and gives its pane the keys; a click on the row already selected, in the pane that had the keys, presses `Enter`. A first click into a pane only selects, because some panes don't show their selection until they have the keys. The wheel gives the pane under it the keys and presses `↑` or `↓` (`PgUp` `PgDn` in the Contracts findings, which only page), so each pane scrolls as its keys scroll it. The Env tab and the timing views have no selection: a click there only gives the pane the keys.
+- **Never an answer.** While a prompt is open, the lockfile question waits, or text is typed (the filter, a Call row), the mouse does nothing. A click outside the help screen closes it, as `Esc` does.
+- **Text selection.** Most terminals still select with Shift-drag while an application captures the mouse; `--no-mouse` gives the mouse back to the terminal for plain dragging. There is no `tui.mouse` setting: `TuiConfig` is public API of the core crate, and the flag covers the need.
 
 ### Watch mode
 
@@ -268,7 +277,7 @@ Rust suites (`#[apitest::test]`, `harness::main`) are compiled into a test binar
 ## Testing
 
 - **Events:** library tests with a collecting sink, against `demo_server` and the care-flow services: order (a step starts before its requests and ends after them), nesting, timings that match the final report, cancellation with cleanups, `Dropped` once the byte budget is used up, `RunFinished` after every accepted event and with each outcome (including a runner panic), `Truncated` once the lifecycle limit is reached, and no secret in the serialized events.
-- **UI:** ratatui's `TestBackend` with snapshot tests of the tabs for fixed event sequences, so layout changes show up in review. Key handling is tested on the app state without a terminal.
+- **UI:** ratatui's `TestBackend` with snapshot tests of the tabs for fixed event sequences, so layout changes show up in review. Key and mouse handling is tested on the app state without a terminal; the hit map is checked against what `TestBackend` drew.
 - **End to end:** start the TUI in a pseudo-terminal against `demo_server`, run, rerun a failed test, trigger watch mode by touching a file, quit during a run and check that cleanups ran.
 
 ## Effort
