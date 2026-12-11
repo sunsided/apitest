@@ -263,6 +263,29 @@ mod tests {
         ));
     }
 
+    /// A run that updates the lockfile writes nothing when a test failed,
+    /// and says why.
+    #[tokio::test]
+    async fn a_failed_run_does_not_update_the_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("apitest.lock.nova");
+        let cfg = RunConfig::default().lockfile(&path);
+        let runner = Runner::new(vec![suite()], cfg);
+        let mut run = runner.start_locking(Selection::All);
+        while let Some(e) = run.rx.recv().await {
+            if matches!(e, Event::RunFinished { .. }) {
+                break;
+            }
+        }
+
+        let done = run.task.await.unwrap();
+        assert_eq!(
+            done.lock.as_deref(),
+            Some("lockfile not updated: 1 test failed")
+        );
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn a_rerun_selects_exactly() {
         let id = suite().test_id(&suite().tests[0]);
