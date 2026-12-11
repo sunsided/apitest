@@ -14,6 +14,7 @@ use apitest::redact::Redactor;
 use apitest::runner::{RunConfig, selects_tests};
 use apitest::script::LoadOptions;
 use apitest::suite::Suite;
+use apitest_tui::cargo::Cargo;
 use apitest_tui::{LoadProfile, Loaded, Watch, Watched};
 
 use crate::{
@@ -228,7 +229,19 @@ fn reloader(
 /// As those fail.
 pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     if args.cargo.on {
-        run_cargo(args).await
+        let c = &args.cargo;
+        let mut parts = c.trailing.splitn(2, |a| a == "--");
+        let cargo_args = parts.next().unwrap_or_default().to_vec();
+        let test_args = parts.next().unwrap_or_default().to_vec();
+        let mut cargo = Cargo::new(c.nextest, c.targets.clone(), cargo_args, test_args);
+        cargo.socket_dir.clone_from(&c.socket_dir);
+        let ui = CargoUi {
+            root: std::env::current_dir()?,
+            history: history_dir(&args, None),
+            watch: args.watch,
+            mouse: !args.no_mouse,
+        };
+        run_cargo(cargo, ui).await
     } else {
         run_suites(args, redactor, color).await
     }
@@ -312,24 +325,30 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
     ui.map(|()| torn_down)
 }
 
-/// `apitest tui --cargo`: no suites to load and no project steps; cargo
-/// builds and runs the test targets, and watch mode watches the crate
-/// sources under the current directory.
+/// How the UI of a `--cargo` run is set up besides the cargo command.
+pub(crate) struct CargoUi {
+    /// The directory whose crate sources watch mode watches.
+    pub(crate) root: PathBuf,
+    /// Where runs are kept, if anywhere.
+    pub(crate) history: Option<PathBuf>,
+    /// Whether to start in watch mode.
+    pub(crate) watch: bool,
+    /// Whether the UI takes the mouse.
+    pub(crate) mouse: bool,
+}
+
+/// `apitest tui --cargo` and `cargo apitest`: no suites to load and no
+/// project steps; `cargo` builds and runs the test targets, and watch mode
+/// watches the crate sources under the root of `ui`.
 ///
 /// # Errors
 ///
-/// Fails as the UI does, and when the sources can't be listed.
-async fn run_cargo(args: Args) -> Result<bool> {
-    let c = &args.cargo;
-    let mut parts = c.trailing.splitn(2, |a| a == "--");
-    let cargo_args = parts.next().unwrap_or_default().to_vec();
-    let test_args = parts.next().unwrap_or_default().to_vec();
-    let mut cargo =
-        apitest_tui::cargo::Cargo::new(c.nextest, c.targets.clone(), cargo_args, test_args);
-    cargo.socket_dir.clone_from(&c.socket_dir);
+/// Fails as the UI does, when the listener can't be bound, and when the
+/// sources can't be listed.
+pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
     apitest_tui::cargo::check_listener(cargo.socket_dir.clone())?;
 
-    let root = std::env::current_dir()?;
+    let root = ui.root;
     let paths = sources(&root)?;
     let reload = move || {
         Ok(Loaded {
@@ -343,17 +362,17 @@ async fn run_cargo(args: Args) -> Result<bool> {
         suites: vec![],
         cfg: RunConfig::default(),
         files: HashMap::new(),
-        history: history_dir(&args, None),
+        history: ui.history,
         tags: None,
         partial: false,
         regression: Regression::default(),
         watch: Some(Watch {
-            on: args.watch,
+            on: ui.watch,
             paths,
             reload: Box::new(reload),
         }),
         load: LoadProfile::default(),
-        mouse: !args.no_mouse,
+        mouse: ui.mouse,
         cargo: Some(cargo),
     })
     .await?;
