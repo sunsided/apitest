@@ -1138,6 +1138,21 @@ Suite names must be unique. Reports, `JUnit`, the event stream, harness ids (`su
 
 Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 usage or config error, 130 after a second Ctrl-C.
 
+### Run summary
+
+After the last suite, `apitest run` prints a summary of the whole run:
+
+```text
+Summary: 42 tests (40 passed, 1 failed, 1 skipped) in 12.40 s (tests 20.10 s, paused 41.00 s)
+  per test: 490 ms ± 154 ms
+  slowest:
+    1.   2.10 s  billing::refund settles after the webhook
+    2.   1.84 s  signup::confirm email link
+    3.   920 ms  billing::create and fetch invoice
+```
+
+The headline gives the counts over all suites and the run's wall time, from the run fixtures' setup to their teardown (the `setup:` and `teardown:` steps of `apitest.nova` are not part of it). In parentheses follow the summed test time when it differs from the wall time (tests running in parallel), and the time tests spent waiting for a person at a [pause](https://github.com/sunsided/apitest#interactive-runs). Test times leave that waiting out: the mean, the standard deviation and the up to five slowest tests use `duration_ms - paused_ms`, so a test that waited for an answer does not top the list. Skipped tests never ran and count in no time. The standard deviation is the population one, over the tests that ran; with a single test, no `±` is shown. Ties keep run order. `--quiet` keeps the headline only, and `--color` applies as for the suite lines. The figures come from `apitest::RunSummary::from(&reports[..])`; the JSON report does not carry them yet, since its top level is the array of suites.
+
 ### Cancelling a run
 
 The first Ctrl-C in `apitest run` cancels the run: no further test starts, running tests get 5 seconds to finish their fixtures, `before_each` hooks, setup and body and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. A fixture dropped during its setup registers no teardown, as on a timeout; suite and run setup are not dropped and run to `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A Ctrl-C that comes after the last test ended changes neither. Answering `a` at a [pause prompt](https://github.com/sunsided/apitest#interactive-runs) cancels the run the same way, after failing the test that paused, so the run exits 1 even when that was the last test. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.

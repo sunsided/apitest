@@ -496,3 +496,68 @@ fn secret_answers_appear_in_no_output_or_report() {
         assert!(!text.contains(long) && !text.contains(short), "{text}");
     }
 }
+
+/// After the last suite, `apitest run` prints the run summary: the counts
+/// over all suites, the mean time per test and the slowest tests first;
+/// `-q` keeps the headline only.
+#[test]
+fn run_summary_follows_the_last_suite() {
+    let dir = std::env::temp_dir().join(format!("apitest-run-summary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = Project(dir);
+    std::fs::write(
+        p.0.join("apitest.nova"),
+        "suites:\n  - a.rhai\n  - b.rhai\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("a.rhai"),
+        r#"
+        let s = suite("a");
+        s.test("waits", |cx| { sleep(300); });
+        s.test("fails", |cx| { throw "boom"; });
+        s
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("b.rhai"),
+        r#"
+        let s = suite("b");
+        s.test("quick", |cx| {});
+        s
+        "#,
+    )
+    .unwrap();
+
+    let o = apitest_run(&p.0, &[]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{out}{}", stderr(&o));
+    let summary: Vec<&str> = out
+        .lines()
+        .skip_while(|l| !l.starts_with("Summary: "))
+        .collect();
+    assert!(
+        summary[0].starts_with("Summary: 3 tests (2 passed, 1 failed, 0 skipped) in "),
+        "{out}"
+    );
+    assert!(
+        summary[1].starts_with("  per test: ") && summary[1].contains(" ± "),
+        "{out}"
+    );
+    assert_eq!(summary[2], "  slowest:", "{out}");
+    assert!(
+        summary[3].starts_with("    1. ") && summary[3].ends_with("  a::waits"),
+        "{out}"
+    );
+    assert_eq!(summary.len(), 6, "{out}");
+    assert!(!out.contains('\x1b'), "{out}");
+
+    let quiet = apitest_run(&p.0, &["-q"]);
+    let out = String::from_utf8_lossy(&quiet.stdout).into_owned();
+    let tail: Vec<&str> = out
+        .lines()
+        .skip_while(|l| !l.starts_with("Summary: "))
+        .collect();
+    assert_eq!(tail.len(), 1, "{out}");
+}
