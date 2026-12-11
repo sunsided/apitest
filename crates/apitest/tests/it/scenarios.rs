@@ -1778,3 +1778,23 @@ async fn setup_skip_reasons_mask_secrets() {
     };
     assert!(reason.ends_with("token *** rejected"), "{reason}");
 }
+
+/// A runner setup that fails before the suite's own (an unset variable in
+/// the configuration) names the cause in the skipped tests' reason, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn tests_skipped_by_a_failed_runner_setup_name_the_cause() {
+    let suite = Suite::new("jwks").test("only", |_cx| async { Ok(()) });
+    let mut cfg = RunConfig::new("http://127.0.0.1:1").quiet(true);
+    cfg.signing_jwks.push("${APITEST_176_JWKS}".into());
+    let report = run_suite(&suite, &cfg).await;
+    let Outcome::Skipped { reason } = &report.tests[0].outcome else {
+        panic!("{}", report.render());
+    };
+    // The first line names the problem; the variables follow on the suite.
+    assert!(
+        reason.starts_with("runner setup failed: unresolved variables"),
+        "{reason}"
+    );
+    let setup = report.setup_error.as_deref().unwrap_or_default();
+    assert!(setup.contains("APITEST_176_JWKS"), "{setup}");
+}

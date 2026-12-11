@@ -893,7 +893,7 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
         Ok(s) => s,
         Err(e) => {
             report.set_setup_error(&e);
-            report.tests = skipped_reports(&suite, &selected, "runner setup failed");
+            report.tests = setup_skips(&suite, &selected, &report, cfg, "runner setup failed");
             return report;
         }
     };
@@ -1048,8 +1048,10 @@ fn skip_unstarted(
 /// [`SuiteReport::setup_error`], so every report names the cause. The full
 /// error stays on the suite.
 ///
-/// The error is masked before it is cut: a secret spanning a line break
-/// would leave a fragment on the first line that no longer matches it.
+/// The error is masked with the run's redactor before its first line is
+/// taken, so no secret in it reaches a reason, not even one spanning a line
+/// break whose first half alone would no longer match it.
+/// [`SuiteReport::redact`] masks the reasons again later.
 fn setup_skips(
     suite: &Suite,
     selected: &[usize],
