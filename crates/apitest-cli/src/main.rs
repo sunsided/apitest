@@ -25,14 +25,14 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, ColorChoice, Parser, Subcommand};
 
-use apitest::config::ProjectConfig;
+use apitest::config::{ProjectConfig, Reports};
 use apitest::contract::{Contract, DriftReport, Spec};
 use apitest::diagnostic;
 use apitest::events::observe_run;
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
-use apitest::report::junit_xml;
+use apitest::report::{html_report, junit_xml, markdown_report};
 use apitest::runner::{
     RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
     skip_suite_unasked, update_lockfile,
@@ -237,12 +237,9 @@ struct RunArgs {
     /// Scenarios that don't match are left out.
     #[arg(long)]
     tags: Option<String>,
-    /// Write a `JUnit` XML report.
-    #[arg(long)]
-    junit: Option<PathBuf>,
-    /// Write a JSON report.
-    #[arg(long)]
-    json: Option<PathBuf>,
+    /// Report files to write.
+    #[command(flatten)]
+    reports: ReportArgs,
     /// Record the used API surface into the lockfile. Only a run in which
     /// everything passed writes it; a run of part of the suites or tests
     /// (`--only`, `--tags`, suite files) keeps the usage it did not reach.
@@ -259,6 +256,25 @@ struct RunArgs {
     /// `ndjson=PATH` to a file.
     #[arg(long, value_name = "ndjson[=PATH]", value_parser = events::parse)]
     events: Option<events::EventsOut>,
+}
+
+/// Report files of `apitest run`; each falls back to `reports:` in the
+/// project config.
+#[derive(Args)]
+struct ReportArgs {
+    /// Write a `JUnit` XML report.
+    #[arg(long)]
+    junit: Option<PathBuf>,
+    /// Write a JSON report.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Write a self-contained HTML report.
+    #[arg(long)]
+    html: Option<PathBuf>,
+    /// Write a Markdown summary with Mermaid charts, for PR comments and
+    /// `$GITHUB_STEP_SUMMARY`.
+    #[arg(long)]
+    markdown: Option<PathBuf>,
 }
 
 /// `--vus` when it is not given.
@@ -733,9 +749,11 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         (out, passed)
     })
     .await;
+    // Measured here, so the report files agree with the printed summary.
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     // Nothing selected: the suites already say so, a summary of zeros adds nothing.
     if selected {
-        print_summary(&reports, started, cfg.quiet, color);
+        print_summary(&reports, wall_ms, cfg.quiet, color);
     }
 
     for e in &fixture_errors {
@@ -752,7 +770,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         w.finish()?;
     }
 
-    write_reports(&reports, args.junit, args.json, project.as_ref())?;
+    write_reports(&reports, wall_ms, args.reports, project.as_ref())?;
     update_lock(&cfg, &suites, &reports, partial)?;
 
     // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
@@ -760,10 +778,9 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
 }
 
-/// Prints the run summary of `reports` after the last suite, with the wall
-/// time since `started`; `brief` (`--quiet`) keeps its headline only.
-fn print_summary(reports: &[apitest::SuiteReport], started: Instant, brief: bool, color: bool) {
-    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+/// Prints the run summary of `reports` after the last suite, with the
+/// run's wall time `wall_ms`; `brief` (`--quiet`) keeps its headline only.
+fn print_summary(reports: &[apitest::SuiteReport], wall_ms: f64, brief: bool, color: bool) {
     print!(
         "{}",
         apitest::RunSummary::from(reports).render(wall_ms, brief, color)
@@ -849,27 +866,39 @@ async fn run_and_print(
     (reports, setup, errors)
 }
 
-/// Writes the `JUnit` and JSON reports of a run, to the paths given on the
-/// command line or else the project's `reports`.
+/// Writes the `JUnit`, JSON, HTML and Markdown reports of a run, to the
+/// paths given on the command line or else the project's `reports`.
+/// `wall_ms` is the run's wall time, for the summaries in HTML and Markdown.
 fn write_reports(
     reports: &[apitest::SuiteReport],
-    junit: Option<PathBuf>,
-    json: Option<PathBuf>,
+    wall_ms: f64,
+    args: ReportArgs,
     project: Option<&ProjectConfig>,
 ) -> Result<()> {
-    let junit =
-        junit.or_else(|| project.and_then(|p| p.reports.junit.as_ref().map(|j| p.resolve(j))));
-    let json = json.or_else(|| project.and_then(|p| p.reports.json.as_ref().map(|j| p.resolve(j))));
-    if let Some(p) = junit {
-        write(&p, &junit_xml(reports))?;
-        eprintln!("wrote {}", p.display());
-    }
+    let path = |flag: Option<PathBuf>, configured: fn(&Reports) -> Option<&PathBuf>| {
+        flag.or_else(|| project.and_then(|p| configured(&p.reports).map(|f| p.resolve(f))))
+    };
+    // Renders a report only when it is asked for.
+    let emit = |path: Option<PathBuf>, render: &dyn Fn() -> Result<String>| -> Result<()> {
+        if let Some(p) = path {
+            write(&p, &render()?)?;
+            eprintln!("wrote {}", p.display());
+        }
 
-    if let Some(p) = json {
-        write(&p, &serde_json::to_string_pretty(reports)?)?;
-        eprintln!("wrote {}", p.display());
-    }
-
+        Ok(())
+    };
+    emit(path(args.junit, |r| r.junit.as_ref()), &|| {
+        Ok(junit_xml(reports))
+    })?;
+    emit(path(args.json, |r| r.json.as_ref()), &|| {
+        Ok(serde_json::to_string_pretty(reports)?)
+    })?;
+    emit(path(args.html, |r| r.html.as_ref()), &|| {
+        Ok(html_report(reports, wall_ms))
+    })?;
+    emit(path(args.markdown, |r| r.markdown.as_ref()), &|| {
+        Ok(markdown_report(reports, wall_ms))
+    })?;
     Ok(())
 }
 

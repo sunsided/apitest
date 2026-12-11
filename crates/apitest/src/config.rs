@@ -32,6 +32,8 @@
 //! reports:
 //!   junit: target/apitest/junit.xml
 //!   json: target/apitest/report.json
+//!   html: target/apitest/report.html
+//!   markdown: target/apitest/summary.md
 //! drift:
 //!   against: [live, prod]
 //!   targets:
@@ -98,7 +100,7 @@ fn as_current_schema(text: &str) -> std::borrow::Cow<'_, str> {
 #[serde(transparent)]
 pub struct NovaDuration(#[serde(with = "novafile_serde::with::duration")] pub Duration);
 
-/// Where to write machine-readable reports (`reports:`). Relative paths
+/// Where to write reports (`reports:`). Relative paths
 /// resolve against [`ProjectConfig::root`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -107,6 +109,10 @@ pub struct Reports {
     pub junit: Option<PathBuf>,
     /// JSON report path.
     pub json: Option<PathBuf>,
+    /// Self-contained HTML report path.
+    pub html: Option<PathBuf>,
+    /// Markdown summary path, with Mermaid charts.
+    pub markdown: Option<PathBuf>,
 }
 
 /// What the contract drift check compares the pins against (`drift:`).
@@ -757,7 +763,7 @@ auth:
     fn older_schema_versions_still_load() {
         for version in [
             "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7",
-            "0.2.8",
+            "0.2.8", "0.2.9",
         ] {
             let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();

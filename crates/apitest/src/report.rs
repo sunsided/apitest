@@ -1,9 +1,13 @@
-//! Run results, console output and standard report formats (`JUnit` XML, JSON).
+//! Run results, console output and standard report formats (`JUnit` XML, JSON,
+//! HTML, Markdown).
 //!
 //! Everything here is plain text: [`SuiteReport::render`], [`junit_xml`] and the
 //! JSON form (via `serde`) are read by CI systems, IDEs and `cargo test`, so they
 //! carry no colours, box drawing or miette glyphs. Terminal output with miette
 //! diagnostics is `SuiteReport::render_terminal` (feature `diagnostics`).
+//! [`html_report`] and [`markdown_report`] are for people, in a browser or on a
+//! pull request; they escape every value and show only what the redacted
+//! reports hold.
 
 use std::fmt::Write as _;
 
@@ -11,6 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::{DriftReport, Severity};
 use crate::redact::Redactor;
+
+mod html;
+mod markdown;
+
+pub use html::html_report;
+pub use markdown::markdown_report;
 
 /// How a test ended. Serialized as `{"status": "passed" | "failed" | "skipped", ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -495,12 +505,8 @@ impl RunSummary {
             return s;
         }
 
-        if let Some(mean) = self.mean_ms {
-            let spread = self
-                .std_dev_ms
-                .map(|sd| format!(" ± {}", duration(sd)))
-                .unwrap_or_default();
-            let _ = writeln!(s, "  per test: {}{spread}", duration(mean));
+        if let Some(per_test) = self.per_test() {
+            let _ = writeln!(s, "  per test: {per_test}");
         }
 
         if !self.slowest.is_empty() {
@@ -519,6 +525,17 @@ impl RunSummary {
         }
 
         s
+    }
+
+    /// The mean time per test with its standard deviation, `490 ms ± 154 ms`;
+    /// `None` if no test ran.
+    fn per_test(&self) -> Option<String> {
+        let spread = self
+            .std_dev_ms
+            .map(|sd| format!(" ± {}", duration(sd)))
+            .unwrap_or_default();
+        self.mean_ms
+            .map(|mean| format!("{}{spread}", duration(mean)))
     }
 }
 
@@ -878,7 +895,7 @@ mod tests {
     use super::*;
 
     /// A test report of `ms` wall time, `paused` of it waiting for a person.
-    fn test(name: &str, outcome: Outcome, ms: f64, paused: f64) -> TestReport {
+    pub(super) fn test(name: &str, outcome: Outcome, ms: f64, paused: f64) -> TestReport {
         TestReport {
             name: name.into(),
             id: name.into(),
@@ -891,12 +908,12 @@ mod tests {
     }
 
     /// A passed test of `ms`.
-    fn ok(name: &str, ms: f64) -> TestReport {
+    pub(super) fn ok(name: &str, ms: f64) -> TestReport {
         test(name, Outcome::Passed, ms, 0.0)
     }
 
     /// A suite report holding `tests`.
-    fn suite(name: &str, tests: Vec<TestReport>) -> SuiteReport {
+    pub(super) fn suite(name: &str, tests: Vec<TestReport>) -> SuiteReport {
         SuiteReport {
             suite: name.into(),
             tests,

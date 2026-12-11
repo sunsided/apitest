@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.9
+@schema apitest-config@0.2.10
 @root Config
 
 record Config:
@@ -105,6 +105,10 @@ record Reports:
   junit?: string @len(1..)
   # JSON report path.
   json?: string @len(1..)
+  # Self-contained HTML report path.
+  html?: string @len(1..)
+  # Markdown summary path, with Mermaid charts (PR comments, $GITHUB_STEP_SUMMARY).
+  markdown?: string @len(1..)
 
 # Trace-context propagation. On by default with W3C `traceparent`.
 record Tracing:
