@@ -82,12 +82,20 @@ pub(crate) fn save(
 ///
 /// # Errors
 ///
-/// Fails when the file can't be resolved, or the temporary file can't be
+/// `PermissionDenied`, writing nothing, when the file is read-only; else
+/// fails when the file can't be resolved, or the temporary file can't be
 /// written or renamed over it.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // The rename replaces the link's target, not the link.
     let path = std::fs::canonicalize(path)?;
     let perms = std::fs::metadata(&path)?.permissions();
+    // A rename would replace a read-only file, which writing it never could.
+    if perms.readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", path.display()),
+        ));
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
@@ -645,5 +653,28 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         let text = std::fs::read_to_string(&target).unwrap();
         assert!(text.contains("s.test(\"GET /echo\""), "{text}");
+    }
+
+    /// A read-only suite file is refused and left as it was, with no
+    /// temporary file behind.
+    #[test]
+    fn save_refuses_a_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.rhai");
+        let text = "let s = suite(\"api\");\n\ns\n";
+        std::fs::write(&path, text).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+
+        let e = save(&path, "api", &req(), 200, true, &Redactor::default()).unwrap_err();
+
+        assert!(format!("{e:#}").contains("is read-only"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["suite.rhai"]);
     }
 }
