@@ -61,7 +61,7 @@ Five tabs. **Run** is the default and gets most of the effort. The others are th
 
 ### Running and rerunning
 
-This is the complete key map of the Run tab. The key bar and the `?` help screen are generated from it, listing only the keys the build supports. The [prototype](#effort) has `r`, `f`, `a`, `/`, `e`, navigation, `?` and a `q` that waits for a running run to finish. `x`, `w`, `s`, `t` and `b` come with cancellation, watch mode, timing views and history.
+This is the complete key map of the Run tab. The key bar and the `?` help screen are generated from it, listing only the keys the build supports. The [prototype](#effort) had `r`, `f`, `a`, `/`, `e`, navigation, `?` and a `q` that waits for a running run to finish. `t`, `b` and `w` came with the timing views, history and watch mode. `x` (stop) and `s` (sort) are not built yet.
 
 | Key | Action |
 |---|---|
