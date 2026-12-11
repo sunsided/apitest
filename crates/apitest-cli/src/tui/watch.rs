@@ -19,7 +19,7 @@ pub(crate) const WINDOW: Duration = Duration::from_millis(300);
 
 /// The files watch mode watches.
 #[derive(Debug, Clone, Default)]
-pub struct Watched {
+pub(crate) struct Watched {
     /// The suite files: a change reruns the suites loaded from it.
     pub suites: Vec<PathBuf>,
     /// `apitest.nova`, the `.env` files and the local spec files: a change

@@ -14,10 +14,10 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, bail};
 use clap::{ColorChoice, Parser, Subcommand};
 
+use crate::tui::cargo::Cargo;
 use apitest::Cancel;
 use apitest::SuiteReport;
 use apitest::events::{Event, RunOutcome};
-use apitest_tui::cargo::Cargo;
 
 use crate::tui::{CargoUi, run_cargo};
 use crate::{ReportArgs, cancel_on_ctrl_c, execute, print_summary, use_color, write_reports};
@@ -183,7 +183,7 @@ pub fn main() -> ExitCode {
 /// Fails without a terminal or under a coding agent, pointing to `run`,
 /// and as [`run_cargo`] fails.
 async fn tui(args: TuiArgs) -> Result<bool> {
-    apitest_tui::preflight().context("`cargo apitest run` runs the suites without the TUI")?;
+    crate::tui::preflight().context("`cargo apitest run` runs the suites without the TUI")?;
     let root = args.select.root()?;
     let ui = CargoUi {
         history: Some(root.join(".apitest/runs")),
@@ -203,19 +203,19 @@ async fn tui(args: TuiArgs) -> Result<bool> {
 ///
 /// Fails when the listener can't be bound, when the run failed before a
 /// test process connected (a build error, or a listener that failed after
-/// [`check_listener`](apitest_tui::cargo::check_listener) passed; the
+/// [`check_listener`](crate::tui::cargo::check_listener) passed; the
 /// output, which says which, goes to stderr), and when none connected:
 /// then nothing ran.
 async fn run(args: RunArgs) -> Result<bool> {
     let cargo = args.select.cargo();
-    apitest_tui::cargo::check_listener(cargo.socket_dir.clone())?;
+    crate::tui::cargo::check_listener(cargo.socket_dir.clone())?;
     let cancel = Cancel::default();
     cancel_on_ctrl_c(cancel.clone());
     let color = use_color(ColorChoice::Auto, &std::io::stdout());
 
     eprintln!("running cargo {}", cargo.subcommand.join(" "));
     let started = Instant::now();
-    let (events, output) = apitest_tui::cargo::run_headless(&cargo, &cancel).await;
+    let (events, output) = crate::tui::cargo::run_headless(&cargo, &cancel).await;
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let print_output = || output.iter().for_each(|l| eprintln!("{l}"));
 
@@ -273,7 +273,7 @@ mod tests {
 
     /// The cargo command of a `cargo apitest run` command line, as cargo
     /// passes it.
-    fn cargo(args: &[&str]) -> apitest_tui::cargo::Cargo {
+    fn cargo(args: &[&str]) -> crate::tui::cargo::Cargo {
         let line = ["cargo-apitest", "apitest", "run"].iter().chain(args);
         let line = strip(line.map(Into::into).collect());
         match Cli::try_parse_from(line).map(|cli| cli.cmd) {

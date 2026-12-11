@@ -16,9 +16,9 @@ use apitest::runner::{
 };
 use apitest::suite::Suite;
 
-use crate::cargo::{self, Cargo, Record};
-use crate::load_tab::LoadProfile;
-use crate::prompt::{Asked, TuiPrompter};
+use crate::tui::cargo::{self, Cargo, Record};
+use crate::tui::load_tab::LoadProfile;
+use crate::tui::prompt::{Asked, TuiPrompter};
 
 /// What a finished run task hands back. The reports arrive as events.
 pub(crate) type RunResult = Result<Done, JoinError>;

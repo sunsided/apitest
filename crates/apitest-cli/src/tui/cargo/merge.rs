@@ -16,7 +16,7 @@ use apitest::events::{Event, RunId, RunOutcome, SuitePlan, TestPlan};
 use apitest::report::{SuiteReport, TestReport};
 use apitest::suite::Concurrency;
 
-use crate::history::{Dropped, FingerprintEntry};
+use crate::tui::history::{Dropped, FingerprintEntry};
 
 /// The suite of the test that shows a failed build.
 pub(crate) const BUILD_SUITE: &str = "[cargo]";
@@ -801,7 +801,7 @@ mod tests {
     /// gone once the rerun starts.
     #[test]
     fn a_two_id_rerun_counts_both_tests() {
-        let mut app = crate::app::App::new(
+        let mut app = crate::tui::app::App::new(
             apitest::runner::Selection::All,
             std::collections::HashMap::new(),
         );
@@ -815,7 +815,8 @@ mod tests {
         for e in Merge::default().finish(failed, 1.0).0 {
             app.on_event(&e, t);
         }
-        let build = |app: &crate::app::App| app.tree.suites.iter().any(|s| s.name == BUILD_SUITE);
+        let build =
+            |app: &crate::tui::app::App| app.tree.suites.iter().any(|s| s.name == BUILD_SUITE);
         assert!(build(&app));
 
         app.run_started(t);

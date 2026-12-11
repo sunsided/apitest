@@ -1,5 +1,31 @@
 //! `apitest tui`: the suites of `apitest run`, loaded and checked the same
-//! way, run in the full-screen UI of `apitest-tui`.
+//! way, run in the full-screen UI of [`event_loop`].
+
+mod app;
+mod baseline;
+mod call_tab;
+pub(crate) mod cargo;
+mod contracts;
+mod driver;
+mod env_tab;
+mod event_loop;
+mod history;
+mod json_tree;
+mod keys;
+mod load_tab;
+mod model;
+mod mouse;
+mod prompt;
+mod run_tab;
+#[cfg(test)]
+mod sample;
+mod terminal;
+mod timings;
+mod tree;
+mod ui;
+mod watch;
+
+pub(crate) use event_loop::preflight;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,8 +40,11 @@ use apitest::redact::Redactor;
 use apitest::runner::{RunConfig, selects_tests};
 use apitest::script::LoadOptions;
 use apitest::suite::Suite;
-use apitest_tui::cargo::Cargo;
-use apitest_tui::{LoadProfile, Loaded, Watch, Watched};
+
+use cargo::Cargo;
+use event_loop::{Loaded, Watch};
+use load_tab::LoadProfile;
+use watch::Watched;
 
 use crate::{
     Common, Profile, drift, executor, extra_project, lifecycle, load_tagged, project_or_below,
@@ -296,7 +325,7 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
         return Err(e);
     }
 
-    let ui = apitest_tui::run(apitest_tui::Options {
+    let ui = event_loop::run(event_loop::Options {
         suites,
         cfg: cfg.clone(),
         files,
@@ -346,7 +375,7 @@ pub(crate) struct CargoUi {
 /// Fails as the UI does, when the listener can't be bound, and when the
 /// sources can't be listed.
 pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
-    apitest_tui::cargo::check_listener(cargo.socket_dir.clone())?;
+    cargo::check_listener(cargo.socket_dir.clone())?;
 
     let root = ui.root;
     let paths = sources(&root)?;
@@ -358,7 +387,7 @@ pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
             paths: sources(&root)?,
         })
     };
-    apitest_tui::run(apitest_tui::Options {
+    event_loop::run(event_loop::Options {
         suites: vec![],
         cfg: RunConfig::default(),
         files: HashMap::new(),

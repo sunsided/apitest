@@ -38,8 +38,8 @@ use apitest::Cancel;
 use apitest::events::Event;
 use apitest::runner::Selection;
 
-use crate::driver::{ActiveRun, Done, Events};
-use crate::history::{Mode, RecordedSelection, RunFile};
+use crate::tui::driver::{ActiveRun, Done, Events};
+use crate::tui::history::{Mode, RecordedSelection, RunFile};
 use listen::{Listener, admit};
 pub(crate) use merge::BUILD_SUITE;
 use merge::{Exit, Facts, Merge};
@@ -62,7 +62,7 @@ const FAIL_FAST: [&str; 3] = ["--no-fail-fast", "--fail-fast", "--max-fail"];
 /// What `apitest tui --cargo` runs: the cargo command, without the
 /// selection a rerun adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cargo {
+pub(crate) struct Cargo {
     /// The program, `$CARGO` or else `cargo`.
     pub program: OsString,
     /// `test`, or `nextest run`.
@@ -83,7 +83,7 @@ impl Cargo {
     /// arguments `test_args`. Adds `--no-fail-fast` unless `args` says how
     /// to handle a failure.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         nextest: bool,
         targets: Vec<String>,
         mut args: Vec<String>,
@@ -197,7 +197,7 @@ impl Cargo {
 /// # Errors
 ///
 /// As binding fails, naming the path and where it came from.
-pub fn check_listener(socket_dir: Option<PathBuf>) -> anyhow::Result<()> {
+pub(crate) fn check_listener(socket_dir: Option<PathBuf>) -> anyhow::Result<()> {
     Listener::bind(socket_dir).map(drop)
 }
 
@@ -283,7 +283,7 @@ pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
 ///
 /// Call [`check_listener`] first to fail early on an unusable socket
 /// directory.
-pub async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>, Vec<String>) {
+pub(crate) async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>, Vec<String>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let invocations = cargo.invocations(&Selection::All);
     let socket_dir = cargo.socket_dir.clone();
@@ -572,10 +572,10 @@ pub(crate) mod tests {
     use super::*;
 
     /// The name of [`a_test_process`], for spawning it.
-    pub(crate) const TEST_PROCESS: &str = "cargo::tests::a_test_process";
+    pub(crate) const TEST_PROCESS: &str = "tui::cargo::tests::a_test_process";
 
     /// The name of [`a_hanging_test_process`], for spawning it.
-    pub(crate) const HANGING_PROCESS: &str = "cargo::tests::a_hanging_test_process";
+    pub(crate) const HANGING_PROCESS: &str = "tui::cargo::tests::a_hanging_test_process";
 
     /// Stands in for a test process of a `--cargo` run when started with
     /// `APITEST_EVENTS`, as `apitest::harness` would: runs suite `fake`
@@ -615,7 +615,8 @@ pub(crate) mod tests {
         };
         writeln!(out, "{token}").unwrap();
 
-        let runner = crate::driver::Runner::new(vec![suite], apitest::runner::RunConfig::default());
+        let runner =
+            crate::tui::driver::Runner::new(vec![suite], apitest::runner::RunConfig::default());
         let mut run = runner.start(Selection::All, None);
         while let Some(e) = run.rx.recv().await {
             let last = matches!(e, Event::RunFinished { .. });

@@ -215,7 +215,7 @@ fn edit(text: &mut String, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::key;
+    use crate::tui::app::tests::key;
 
     /// A prompt of `kind` in test `s::t`.
     fn prompt(kind: PromptKind) -> Prompt {

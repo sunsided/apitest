@@ -9,7 +9,7 @@ use apitest::Outcome;
 use apitest::config::Regression;
 use apitest::events::RunOutcome;
 
-use crate::history::{Entry, Mode, RecordedSelection, RunFile, Runs};
+use crate::tui::history::{Entry, Mode, RecordedSelection, RunFile, Runs};
 
 /// How many runs the median of a default baseline takes at most.
 const MEDIAN_OF: usize = 5;
@@ -343,7 +343,7 @@ pub(crate) mod tests {
     use apitest::report::{StepReport, SuiteReport, TestReport};
 
     use super::*;
-    use crate::history::tests::run_file;
+    use crate::tui::history::tests::run_file;
 
     /// The suite set of the test runs.
     pub(crate) fn basis() -> BTreeSet<String> {

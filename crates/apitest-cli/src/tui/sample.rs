@@ -9,7 +9,7 @@ use apitest::report::TestReport;
 use apitest::runner::Selection;
 use apitest::suite::Concurrency;
 
-use crate::app::App;
+use crate::tui::app::App;
 
 /// The tests of the sample suite.
 pub(crate) const TESTS: [&str; 4] = ["list_invoices", "create_invoice", "void_invoice", "refund"];

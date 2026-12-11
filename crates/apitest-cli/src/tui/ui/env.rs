@@ -8,8 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use super::run::truncate;
-use crate::app::App;
-use crate::env_tab::{State, Var};
+use crate::tui::app::App;
+use crate::tui::env_tab::{State, Var};
 
 /// The widest a value is shown.
 const VALUE_COLS: usize = 40;
@@ -40,7 +40,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from("The configuration uses no variables.").dim());
     }
 
-    app.hits.list(area, crate::mouse::Pane::Env, |_| None);
+    app.hits.list(area, crate::tui::mouse::Pane::Env, |_| None);
     let block = Block::bordered().title(" Variables ");
     let text = Paragraph::new(lines)
         .block(block)
@@ -92,9 +92,9 @@ mod tests {
     use apitest::runner::{RunConfig, Selection};
 
     use super::*;
-    use crate::app::tests::key;
-    use crate::app::{Action, App, Tab};
-    use crate::env_tab::EnvTab;
+    use crate::tui::app::tests::key;
+    use crate::tui::app::{Action, App, Tab};
+    use crate::tui::env_tab::EnvTab;
 
     /// An app whose check of `cfg` failed on `NOPE_APITEST`, and `cfg`.
     fn blocked() -> (App, RunConfig) {
@@ -120,7 +120,7 @@ mod tests {
     fn missing_names_are_red_and_secrets_masked() {
         let (app, _) = blocked();
         let mut t = Terminal::new(TestBackend::new(100, 14)).unwrap();
-        t.draw(|f| crate::ui::draw(f, &app, Instant::now()))
+        t.draw(|f| crate::tui::ui::draw(f, &app, Instant::now()))
             .unwrap();
         let buf = t.backend().buffer();
         let rows: Vec<String> = (0..14)

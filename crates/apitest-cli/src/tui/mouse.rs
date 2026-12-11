@@ -10,9 +10,9 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Margin, Position, Rect};
 
-use crate::app::{Action, App, Tab};
-use crate::call_tab;
-use crate::run_tab::Focus;
+use crate::tui::app::{Action, App, Tab};
+use crate::tui::call_tab;
+use crate::tui::run_tab::Focus;
 
 /// A pane the wheel scrolls, or whose rows a click selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,14 +222,14 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::app::tests::key;
-    use crate::sample;
-    use crate::tree::Row;
+    use crate::tui::app::tests::key;
+    use crate::tui::sample;
+    use crate::tui::tree::Row;
 
     /// Draws `app` `width` by `height`, which records its hits; returns the
     /// rows of the screen.
     fn draw(app: &App, width: u16, height: u16) -> Vec<String> {
-        let shown = crate::ui::tests::screen(app, Instant::now(), width, height);
+        let shown = crate::tui::ui::tests::screen(app, Instant::now(), width, height);
         shown.lines().map(String::from).collect()
     }
 
@@ -272,7 +272,7 @@ mod tests {
     fn the_hit_map_matches_what_was_drawn() {
         let app = sample::app(Instant::now());
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        term.draw(|f| crate::ui::draw(f, &app, Instant::now()))
+        term.draw(|f| crate::tui::ui::draw(f, &app, Instant::now()))
             .unwrap();
         let buf = term.backend().buffer();
         let text =
@@ -337,7 +337,7 @@ mod tests {
             std::collections::HashMap::new(),
         );
         app.load.scenarios = (0..20)
-            .map(|n| crate::load_tab::Scenario {
+            .map(|n| crate::tui::load_tab::Scenario {
                 suite: "s".into(),
                 test: format!("t{n}"),
                 label: format!("s::t{n}"),

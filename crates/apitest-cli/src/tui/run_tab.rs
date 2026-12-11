@@ -7,8 +7,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use apitest::runner::Selection;
 
-use crate::timings::View;
-use crate::tree::{Row, Tree};
+use crate::tui::timings::View;
+use crate::tui::tree::{Row, Tree};
 
 /// The pane that arrow keys move in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -223,8 +223,8 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::app::tests::key;
-    use crate::sample::{self, TESTS, id};
+    use crate::tui::app::tests::key;
+    use crate::tui::sample::{self, TESTS, id};
 
     /// `Selection::Exact` of the sample tests `names`.
     fn exact(names: &[&str]) -> Request {

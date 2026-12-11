@@ -13,8 +13,8 @@ use ratatui::widgets::{Block, Paragraph, Sparkline, Wrap};
 use apitest::events::{LoadSnapshot, Stats};
 
 use super::run::truncate;
-use crate::load_tab::{LoadRun, LoadTab};
-use crate::mouse::{Hits, Pane};
+use crate::tui::load_tab::{LoadRun, LoadTab};
+use crate::tui::mouse::{Hits, Pane};
 
 /// Draws the Load tab `tab` as of `now` into `area`, its list into `hits`.
 pub(super) fn draw(f: &mut Frame, area: Rect, tab: &LoadTab, hits: &Hits, now: Instant) {

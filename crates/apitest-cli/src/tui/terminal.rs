@@ -20,7 +20,7 @@ use ratatui::crossterm::terminal::{
 };
 use tokio::sync::mpsc;
 
-use crate::app::App;
+use crate::tui::app::App;
 
 /// How long the key reader waits for input before it checks whether to stop.
 const POLL: Duration = Duration::from_millis(100);
@@ -118,7 +118,7 @@ impl Console for Screen {
 
     /// Draws `app` on stdout.
     fn draw(&mut self, app: &App, now: Instant) -> Result<()> {
-        self.term.draw(|f| crate::ui::draw(f, app, now))?;
+        self.term.draw(|f| crate::tui::ui::draw(f, app, now))?;
         Ok(())
     }
 

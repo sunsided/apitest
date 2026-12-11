@@ -14,11 +14,11 @@ use apitest::diagnostic::render_chain;
 use apitest::events::{RequestEvent, Validation};
 
 use super::scroll;
-use crate::app::App;
-use crate::baseline::{Counter, Key};
-use crate::run_tab::Focus;
-use crate::timings::View;
-use crate::tree::{Failure, Row, Status, SuiteNode, TestNode};
+use crate::tui::app::App;
+use crate::tui::baseline::{Counter, Key};
+use crate::tui::run_tab::Focus;
+use crate::tui::timings::View;
+use crate::tui::tree::{Failure, Row, Status, SuiteNode, TestNode};
 
 /// Spinner frames for running tests.
 pub(super) const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -104,7 +104,7 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
     ));
     let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
     let first = top.get();
-    let pane = crate::mouse::Pane::Tree;
+    let pane = crate::tui::mouse::Pane::Tree;
     app.hits
         .list(area, pane, |n| rows.get(first + n).copied().flatten());
     let block = Block::bordered().title(title);
@@ -276,7 +276,8 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
         ),
     };
 
-    app.hits.list(area, crate::mouse::Pane::Detail, |_| None);
+    app.hits
+        .list(area, crate::tui::mouse::Pane::Detail, |_| None);
     let mut block = Block::bordered().title(format!(" {title} "));
     if app.tab.focus == Focus::Detail {
         block = block.border_style(Style::new().cyan());
@@ -553,9 +554,9 @@ mod tests {
     use apitest::report::{SuiteReport, TestReport};
 
     use super::*;
-    use crate::app::tests::{finished, key};
-    use crate::sample::{self, TESTS, id};
-    use crate::ui::tests::screen;
+    use crate::tui::app::tests::{finished, key};
+    use crate::tui::sample::{self, TESTS, id};
+    use crate::tui::ui::tests::screen;
 
     /// A request of `void_invoice` with `status`, `validation`, an
     /// operation and a trace id.

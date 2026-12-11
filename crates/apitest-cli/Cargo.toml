@@ -36,15 +36,37 @@ anyhow.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 clap = { version = "4.6", features = ["derive"] }
-apitest-tui = { workspace = true, optional = true }
+# The TUI's dependencies, behind the `tui` feature.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"], optional = true }
+hdrhistogram = { version = "7.6", default-features = false, optional = true }
+notify = { version = "8", optional = true }
+ratatui = { version = "0.30", optional = true }
+serde = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
+unicode-width = { version = "0.2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"], optional = true }
 
 [features]
 default = ["tui"]
 ## `apitest tui`, the full-screen runner, and the `cargo-apitest` binary.
 ## Pulls in ratatui; build with `--no-default-features` to leave them out.
-tui = ["dep:apitest-tui"]
+tui = [
+    "dep:aws-lc-rs",
+    "dep:hdrhistogram",
+    "dep:notify",
+    "dep:ratatui",
+    "dep:rustix",
+    "dep:serde",
+    "dep:tempfile",
+    "dep:unicode-width",
+    "tokio/process",
+    "tokio/io-util",
+]
 
 [dev-dependencies]
+apitest = { workspace = true, features = ["axum"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json", "query"] }
 
 [lints]

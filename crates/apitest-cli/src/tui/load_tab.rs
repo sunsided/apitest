@@ -10,7 +10,7 @@ use apitest::suite::Suite;
 
 /// How the Load tab's runs run, as `apitest load`'s profile flags say.
 #[derive(Debug, Clone)]
-pub struct LoadProfile {
+pub(crate) struct LoadProfile {
     /// How the virtual users are scheduled.
     pub executor: Executor,
     /// The pass criteria every load run is checked against.

@@ -24,8 +24,8 @@ use apitest::call::{parse_header, path_query};
 use apitest::runner::RunConfig;
 use apitest::suite::Suite;
 
-use crate::app::{Action, App};
-use crate::json_tree::{self, Folds};
+use crate::tui::app::{Action, App};
+use crate::tui::json_tree::{self, Folds};
 use send::{Outcome, Request};
 
 /// The most calls the history keeps; the oldest go first.
@@ -628,14 +628,14 @@ mod tests {
     use ratatui::crossterm::event::KeyEvent;
 
     use super::*;
-    use crate::app::Tab;
-    use crate::app::tests::key;
+    use crate::tui::app::Tab;
+    use crate::tui::app::tests::key;
 
     /// An app on the Call tab of services `hub` and `mail`, actors `admin`
     /// on `hub` and `any` on none, and contract `hub` with `GET /a` and
     /// `GET /b`.
     fn app() -> App {
-        let doc = crate::contracts::tests::spec("1.0.0", &["a", "b"]);
+        let doc = crate::tui::contracts::tests::spec("1.0.0", &["a", "b"]);
         let spec = apitest::contract::Spec::from_value(&doc, String::new()).unwrap();
         let suite = Suite::new("s").contract(apitest::Contract::from_spec("hub", spec));
         let mut cfg = RunConfig::default()
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(call.shown_path("/p"), "/p");
 
         app.call.form.headers = vec!["Authorization: Bearer abc".into()];
-        let shown = crate::ui::tests::screen(&app, Instant::now(), 100, 20);
+        let shown = crate::tui::ui::tests::screen(&app, Instant::now(), 100, 20);
         assert!(
             shown.contains("Authorization: Bearer ***") && !shown.contains("abc"),
             "{shown}"
@@ -843,7 +843,7 @@ mod tests {
             (app.call.shown, app.call.form.path.as_str()),
             (Some(0), "/one")
         );
-        let shown = crate::ui::tests::screen(&app, Instant::now(), 100, 20);
+        let shown = crate::tui::ui::tests::screen(&app, Instant::now(), 100, 20);
         assert!(shown.contains("•200") && shown.contains(" 404 "), "{shown}");
         assert!(
             shown.contains("/two?token=***") && !shown.contains("t0k"),
@@ -911,7 +911,7 @@ mod tests {
             app.call.received(Err("down".into()));
         }
         assert_eq!(app.call.history.len(), HISTORY);
-        let shown = crate::ui::tests::screen(&app, Instant::now(), 100, 20);
+        let shown = crate::tui::ui::tests::screen(&app, Instant::now(), 100, 20);
         assert!(shown.contains("down") && shown.contains("error"), "{shown}");
     }
 
