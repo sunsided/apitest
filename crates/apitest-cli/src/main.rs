@@ -961,8 +961,38 @@ fn scenario(test: &str, profile: &Profile) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// The suite of `apitest load` that holds the scenario's test, after the
+/// drift check, with the `requires:` of its `suites:` entry put on `cfg`.
+fn load_suite(
+    args: &LoadArgs,
+    project: Option<&ProjectConfig>,
+    cfg: &mut RunConfig,
+    scenario: &Scenario,
+) -> Result<Suite> {
+    let suites = load_suites(
+        &args.file,
+        &LoadOptions {
+            js_workers: max_vus(&scenario.executor).max(1),
+            ..LoadOptions::default()
+        },
+    )?;
+    unique_names(
+        suites
+            .iter()
+            .map(|s| (s.name.as_str(), args.file.as_path())),
+    )?;
+    drift::check_targets(cfg, &suites, project)?;
+    let s = pick_suite(suites, args.suite.as_deref())?;
+    if let Some(p) = project {
+        cfg.suite_requires = p.suite_requires([(&s.name, &args.file)]);
+    }
+
+    Ok(s)
+}
+
 /// `apitest load`: runs one test as a load scenario and checks its thresholds.
-/// Every variable the configured actors use must resolve first. The first
+/// Every variable the configured actors use must resolve first. A suite that
+/// misses a variable it needs (`requires:`) is skipped, which fails the run. The first
 /// Ctrl-C stops the scenario as in `apitest run` and fails the run.
 async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     // Before the config: it holds the sink, which must go first for the
@@ -979,24 +1009,15 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
 
     let scenario = scenario(&args.test, &args.profile)?;
 
-    let suites = load_suites(
-        &args.file,
-        &LoadOptions {
-            js_workers: max_vus(&scenario.executor).max(1),
-            ..LoadOptions::default()
-        },
-    )?;
-    unique_names(
-        suites
-            .iter()
-            .map(|s| (s.name.as_str(), args.file.as_path())),
-    )?;
-    drift::check_targets(&cfg, &suites, project.as_ref())?;
-    let s = pick_suite(suites, args.suite.as_deref())?;
+    let s = load_suite(&args, project.as_ref(), &mut cfg, &scenario)?;
 
     cancel_on_ctrl_c(cfg.cancel.clone());
     let color = use_color(color, &std::io::stdout());
-    let session = lifecycle::begin(project.as_ref(), &cfg, color).await?;
+    // A suite that misses a variable is skipped by `run_load`; nothing to set up for it.
+    let session = match cfg.suite_unmet(&s) {
+        Some(_) => None,
+        None => lifecycle::begin(project.as_ref(), &cfg, color).await?,
+    };
     let setup = match &session {
         Some(session) => session.setup(&cfg).await,
         None => Ok(()),

@@ -42,7 +42,7 @@
 //! ```mermaid
 //! flowchart LR
 //!     file[.feature] --> parse[gherkin parser]
-//!     parse --> tags[feature tags: contracts]
+//!     parse --> tags[feature tags: contracts, requires]
 //!     parse --> expand[scenarios and outline rows]
 //!     expand --> filter{--tags}
 //!     filter --> plan[match steps against Steps]
@@ -140,7 +140,8 @@ struct Compiler {
 impl Compiler {
     /// The suite of `feature`; relative contract paths resolve against `base`.
     fn compile(mut self, feature: &Feature, base: &Path) -> Result<Suite> {
-        let mut suite = Suite::new(feature.name.trim());
+        let requires = tags::requires(&feature.tags).with_context(|| self.file.clone())?;
+        let mut suite = Suite::new(feature.name.trim()).requires(requires);
         for c in tags::contracts(&feature.tags, base).with_context(|| self.file.clone())? {
             suite.add_contract(c);
         }
@@ -157,7 +158,7 @@ impl Compiler {
                 .chain(rule.background.iter().flat_map(|b| &b.steps))
                 .collect();
             let place = format!("rule '{}'", rule.name.trim());
-            tags::no_contract_tags(&rule.tags, &place).with_context(|| self.file.clone())?;
+            tags::no_feature_tags(&rule.tags, &place).with_context(|| self.file.clone())?;
             let tags: Vec<String> = feature.tags.iter().chain(&rule.tags).cloned().collect();
             for sc in &rule.scenarios {
                 self.scenario(&mut suite, Some(rule.name.trim()), &bg, sc, &tags)?;
@@ -188,9 +189,9 @@ impl Compiler {
         inherited: &[String],
     ) -> Result<()> {
         let place = format!("scenario '{}'", sc.name.trim());
-        tags::no_contract_tags(&sc.tags, &place).with_context(|| self.file.clone())?;
+        tags::no_feature_tags(&sc.tags, &place).with_context(|| self.file.clone())?;
         for inst in plan::expand(sc).with_context(|| self.file.clone())? {
-            tags::no_contract_tags(&inst.tags, &format!("the examples of {place}"))
+            tags::no_feature_tags(&inst.tags, &format!("the examples of {place}"))
                 .with_context(|| self.file.clone())?;
             let steps = background.iter().copied().chain(&sc.steps);
             let planned = plan::plan(
@@ -389,7 +390,7 @@ Feature: f
 
         let tagged =
             "Feature: f\n  @contract:a=a.yaml\n  Scenario: s\n    Then the status is 200\n";
-        assert!(err(tagged, &none).contains("contract tags belong on the feature"));
+        assert!(err(tagged, &none).contains("contract and requires tags belong on the feature"));
 
         // A scenario `--tags` leaves out is still matched against the steps.
         let skipped = "Feature: f\n  @slow\n  Scenario: s\n    When \"a\" frobnicates\n";
@@ -397,6 +398,36 @@ Feature: f
             tags: Some("not @slow".into()),
         };
         assert!(err(skipped, &only_fast).contains("undefined step"));
+    }
+
+    /// `@requires(..)` on the feature declares the suite's variables and is
+    /// no test tag; a malformed one, or one with a space, fails the load.
+    #[test]
+    fn requires_tags_declare_the_suite_variables() {
+        let body = "Feature: f\n  Scenario: s\n    Given \"a\" is an anonymous actor on \"svc\"\n";
+        let s = compile(&format!(
+            "@requires(A_APITEST,B_APITEST) @smoke @requires(C_APITEST)\n{body}"
+        ))
+        .unwrap();
+        assert_eq!(s.requires, ["A_APITEST", "B_APITEST", "C_APITEST"]);
+        assert_eq!(s.tests[0].opts.tags, ["smoke"]);
+        assert_eq!(compile(body).unwrap().requires, Vec::<String>::new());
+
+        for bad in ["@requires(A,)", "@requires(A", "@requires()"] {
+            let err = format!("{:#}", compile(&format!("{bad}\n{body}")).err().unwrap());
+            assert!(
+                err.contains("expected @requires(NAME,NAME2), without spaces"),
+                "{err}"
+            );
+        }
+
+        assert!(compile(&format!("@requires(A, B)\n{body}")).is_err());
+        let scenario = "Feature: f\n  @requires(A)\n  Scenario: s\n    Given \"a\" is an anonymous actor on \"svc\"\n";
+        let err = format!("{:#}", compile(scenario).err().unwrap());
+        assert!(
+            err.contains("contract and requires tags belong on the feature"),
+            "{err}"
+        );
     }
 
     #[test]

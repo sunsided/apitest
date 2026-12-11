@@ -462,3 +462,24 @@ Feature: retargeting values
     }
     assert!(other_seen.lock().unwrap().is_empty());
 }
+
+/// A feature tagged `@requires(..)` is skipped with the names and the
+/// project's hint while one is missing, and runs once they are set.
+#[tokio::test]
+async fn a_requires_tag_skips_the_feature_while_a_variable_is_missing() {
+    let suite = inline(
+        "@requires(GHERKIN_TOKEN_APITEST)\nFeature: f\n  Scenario: s\n    Given \"a\" is an anonymous actor on \"svc\"\n",
+    );
+    let mut c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+    c.requires.hint = Some("run task test".into());
+    let report = run_suite(&suite, &c).await;
+    assert!(
+        matches!(&report.tests[0].outcome, Outcome::Skipped { reason }
+            if reason == "missing required variables: GHERKIN_TOKEN_APITEST; hint: run task test"),
+        "{:?}",
+        report.tests[0].outcome
+    );
+
+    let report = run_suite(&suite, &c.var("GHERKIN_TOKEN_APITEST", "g-12345678")).await;
+    report.assert_passed();
+}

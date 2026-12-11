@@ -14,8 +14,11 @@ All script code is synchronous: a request blocks and returns the response. Every
 | Create a suite | `let s = suite("billing");` | `const s = suite("billing");` | `s = apitest.Suite("billing")` |
 | What the file must produce | The script must evaluate to a suite or an array of suites. End it with `s` or `[a, b]`. | Nothing is exported. Every `suite(..)` call registers a suite. A file with no `suite(..)` call is an error. | Nothing. The `Suite` object is used directly. |
 | Several suites per file | Yes, return an array. | Yes, call `suite(..)` several times. | Yes, create several `Suite` objects. |
-| Return value of builder methods | Nothing. Write one statement per call. | The builder, so calls can be chained. | `contract` returns the suite. Decorators return the decorated function. |
+| Return value of builder methods | Nothing. Write one statement per call. | The builder, so calls can be chained. | `contract` and `requires` return the suite. Decorators return the decorated function. |
+| Required variables | `s.requires(["API_TOKEN"]);` | `s.requires(["API_TOKEN"])` | `s.requires(["API_TOKEN"])` |
 | Runtime | One shared engine. | Embedded QuickJS, not Node.js. No `require`, no npm packages, no Node built-ins. Each worker evaluates the whole file once. | The CPython interpreter that imported `apitest`. HTTP calls release the GIL. |
+
+- `requires` declares the variables the suite reads (through `cx.env`), adding to the `requires:` of its `suites:` entry in `apitest.nova`. While one is missing or empty, the suite is skipped: each test with `missing required variables: NAME; hint: …` as its reason, the hint being the entry's or else the project's. A load run of one of its tests runs nothing and ends `SKIPPED`, which does not pass. Python has no `apitest.nova`, so its hint is the general one. Gherkin features use the tag `@requires(API_TOKEN,ADMIN_TOKEN)`, Rust suites `Suite::requires`.
 
 ### Contracts
 

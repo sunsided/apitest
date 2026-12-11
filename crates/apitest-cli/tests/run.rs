@@ -718,6 +718,181 @@ fn missing_suite_variables_skip_only_that_suite() {
     );
 }
 
+/// A `requiring` project whose `admin.rhai` also declares `EXTRA_APITEST`
+/// itself, with a JS suite `vault.js` that declares `VAULT_TOKEN_APITEST`.
+fn declaring(name: &str) -> Project {
+    let p = requiring(name);
+    let nova = std::fs::read_to_string(p.0.join("apitest.nova")).unwrap();
+    std::fs::write(p.0.join("apitest.nova"), format!("{nova}  - vault.js\n")).unwrap();
+    std::fs::write(
+        p.0.join("admin.rhai"),
+        r#"
+        let s = suite("admin");
+        s.requires(["EXTRA_APITEST", "ADMIN_TOKEN_APITEST"]);
+        s.test("uses the admin token", |cx| { print("admin ran"); });
+        s
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("vault.js"),
+        r#"suite("vault").requires(["VAULT_TOKEN_APITEST"]).test("reads", (cx) => console.log("vault ran"));"#,
+    )
+    .unwrap();
+    p
+}
+
+/// The reason each suite's only test was skipped for, by suite name, or
+/// its status when it was not skipped.
+fn outcomes(report: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
+    let suites = report.as_array().unwrap();
+    suites
+        .iter()
+        .map(|s| {
+            let outcome = &s["tests"][0]["outcome"];
+            let text = outcome["reason"].as_str().or(outcome["status"].as_str());
+            (s["suite"].as_str().unwrap().into(), text.unwrap().into())
+        })
+        .collect()
+}
+
+/// Variables a Rhai or JS suite file declares itself skip only that suite,
+/// with the project's hint unless its `suites:` entry has one. Those of the
+/// file and of the entry are merged, and a suite that declares nothing runs.
+#[test]
+fn suite_files_declare_their_own_variables() {
+    let p = declaring("suite-file-required");
+    let base = [
+        "--var",
+        "KEY=k-12345678",
+        "--var",
+        "API_TOKEN_APITEST=t-12345678",
+        "--json",
+        "report.json",
+    ];
+    let o = apitest_run(&p.0, &base);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let by_suite = outcomes(&p.0.join("report.json"));
+    assert_eq!(by_suite["leak"], "passed", "{by_suite:?}");
+    assert_eq!(
+        by_suite["admin"],
+        "missing required variables: ADMIN_TOKEN_APITEST, EXTRA_APITEST; hint: ask the vault"
+    );
+    assert_eq!(
+        by_suite["vault"],
+        "missing required variables: VAULT_TOKEN_APITEST; hint: run through task test"
+    );
+
+    let all = [
+        &base[..],
+        &[
+            "--var",
+            "ADMIN_TOKEN_APITEST=a-12345678",
+            "--var",
+            "EXTRA_APITEST=x",
+        ],
+        &["--var", "VAULT_TOKEN_APITEST=v-12345678"],
+    ]
+    .concat();
+    let o = apitest_run(&p.0, &all);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("admin ran") && err.contains("vault ran"),
+        "{err}"
+    );
+}
+
+/// Runs `apitest load FILE -t TEST --iterations 1 --json load.json` in `dir`
+/// with `KEY`, `API_TOKEN_APITEST` and `vars` set; the exit code and stdout.
+fn load(dir: &Path, file: &str, test: &str, vars: &[&str]) -> (Option<i32>, String) {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(dir)
+        .args([
+            "load",
+            file,
+            "-t",
+            test,
+            "--iterations",
+            "1",
+            "--json",
+            "load.json",
+        ])
+        .args([
+            "--var",
+            "KEY=k-12345678",
+            "--var",
+            "API_TOKEN_APITEST=t-12345678",
+        ])
+        .args(vars.iter().flat_map(|v| ["--var", v]))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    (
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
+/// `apitest load` skips a scenario whose suite misses a variable, from the
+/// suite file or its `suites:` entry: nothing runs, not even the project's
+/// setup, and the run says `SKIPPED` with the reason and fails.
+#[test]
+fn load_skips_a_scenario_whose_suite_misses_a_variable() {
+    let p = declaring("load-required");
+    let nova = std::fs::read_to_string(p.0.join("apitest.nova")).unwrap();
+    std::fs::write(
+        p.0.join("apitest.nova"),
+        format!("{nova}setup:\n  - run: echo setup>>log.txt\n"),
+    )
+    .unwrap();
+
+    let (code, out) = load(
+        &p.0,
+        "admin.rhai",
+        "uses the admin token",
+        &["EXTRA_APITEST=x"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains(
+            "- skipped: missing required variables: ADMIN_TOKEN_APITEST; hint: ask the vault"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("SKIPPED"), "{out}");
+    assert!(!out.contains("scenario "), "{out}");
+    assert!(!p.0.join("log.txt").exists());
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.0.join("load.json")).unwrap()).unwrap();
+    assert!(
+        json["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("ADMIN_TOKEN_APITEST"),
+        "{json}"
+    );
+
+    let (code, out) = load(&p.0, "vault.js", "reads", &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("VAULT_TOKEN_APITEST; hint: run through task test"),
+        "{out}"
+    );
+
+    let (code, out) = load(
+        &p.0,
+        "vault.js",
+        "reads",
+        &["VAULT_TOKEN_APITEST=v-12345678"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("PASSED") && !out.contains("skipped"), "{out}");
+}
+
 /// Ctrl-C (SIGINT) stops `apitest load` like `apitest run`: the running
 /// iteration's cleanup and the project teardown still run, the partial
 /// report says `CANCELLED` and the exit code is 1.

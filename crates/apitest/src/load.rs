@@ -539,6 +539,11 @@ pub struct LoadReport {
     pub drift: Vec<DriftReport>,
     /// Why the run stopped before or between scenarios, if it did.
     pub setup_error: Option<String>,
+    /// Why no scenario ran: a variable the suite needs is missing
+    /// ([`RunConfig::suite_unmet`]). Such a run did not pass. Not serialized
+    /// when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
     /// Failures of cleanups, VU tasks and `after_all` hooks.
     pub teardown_errors: Vec<String>,
     /// One report per scenario that ran, in plan order.
@@ -555,7 +560,7 @@ impl LoadReport {
     pub fn redact(&mut self, r: &crate::redact::Redactor) {
         r.redact_in_place(&mut self.suite);
         self.drift.iter_mut().for_each(|d| d.redact(r));
-        if let Some(e) = &mut self.setup_error {
+        for e in self.setup_error.iter_mut().chain(&mut self.skipped) {
             r.redact_in_place(e);
         }
 
@@ -574,11 +579,13 @@ impl LoadReport {
         }
     }
 
-    /// `true` if setup and teardown succeeded and every threshold held. A
-    /// [cancelled](Self::cancelled) run can pass on what it measured.
+    /// `true` if the scenarios ran, setup and teardown succeeded and every
+    /// threshold held. A [cancelled](Self::cancelled) run can pass on what it
+    /// measured; a [skipped](Self::skipped) one measured nothing and does not.
     #[must_use]
     pub fn passed(&self) -> bool {
-        self.setup_error.is_none()
+        self.skipped.is_none()
+            && self.setup_error.is_none()
             && self.teardown_errors.is_empty()
             && self
                 .scenarios
@@ -587,7 +594,7 @@ impl LoadReport {
     }
 
     /// Human-readable summary: drift, per-scenario statistics, thresholds,
-    /// and the verdict `PASSED`, `FAILED` or `CANCELLED`.
+    /// and the verdict `PASSED`, `FAILED`, `CANCELLED` or `SKIPPED`.
     #[must_use]
     pub fn render(&self) -> String {
         use std::fmt::Write;
@@ -611,6 +618,10 @@ impl LoadReport {
             let _ = writeln!(s, "  ✗ setup failed: {e}");
         }
 
+        if let Some(reason) = &self.skipped {
+            let _ = writeln!(s, "  - skipped: {reason}");
+        }
+
         for sc in &self.scenarios {
             render_scenario(&mut s, sc);
         }
@@ -620,6 +631,7 @@ impl LoadReport {
         }
 
         let verdict = match (self.cancelled, self.passed()) {
+            _ if self.skipped.is_some() => "SKIPPED",
             (true, _) => "CANCELLED",
             (false, true) => "PASSED",
             (false, false) => "FAILED",
@@ -676,7 +688,8 @@ fn render_scenario(s: &mut String, sc: &ScenarioReport) {
 /// Never fails: problems end up in [`LoadReport::setup_error`] and
 /// [`LoadReport::teardown_errors`]. `after_all` hooks and suite cleanups run whenever
 /// the suite scope was created, even if setup failed. Secrets and redaction
-/// patterns ([`RunConfig::redactor`]) are masked in the report.
+/// patterns ([`RunConfig::redactor`]) are masked in the report. A suite that
+/// misses a variable it needs runs nothing and is [`LoadReport::skipped`].
 pub async fn run_load(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
     let mut report = run_load_unmasked(plan, cfg).await;
     report.redact(&cfg.redactor);
@@ -690,10 +703,15 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         suite: suite.name.clone(),
         drift: vec![],
         setup_error: None,
+        skipped: cfg.suite_unmet(&suite),
         teardown_errors: vec![],
         scenarios: vec![],
         cancelled: false,
     };
+    if report.skipped.is_some() {
+        return report;
+    }
+
     if let Some(error) = interactive_scenario(plan) {
         report.setup_error = Some(error);
         return report;

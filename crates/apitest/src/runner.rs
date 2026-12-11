@@ -71,7 +71,8 @@ pub struct RunConfig {
     /// with the others before a run ([`RunConfig::check_variables`]).
     pub requires: Requires,
     /// Variables each suite needs, by suite name (`requires:` of a `suites:`
-    /// entry). A suite whose variables are missing is skipped, not failed.
+    /// entry), on top of those its file declares. A suite whose variables are
+    /// missing is skipped, not failed ([`RunConfig::suite_unmet`]).
     pub suite_requires: BTreeMap<String, Requires>,
     /// Masks secrets and patterns in logs, errors and reports. Clones share it.
     pub redactor: crate::redact::Redactor,
@@ -936,17 +937,14 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
 }
 
 /// The reports of the `selected` tests of a suite that must not start: the
-/// run was cancelled, or a variable of its [`RunConfig::suite_requires`] is
-/// missing (each test skipped with the names and the hint).
+/// run was cancelled, or a variable it needs is missing (each test skipped
+/// with the names and the hint, see [`RunConfig::suite_unmet`]).
 fn not_started(suite: &Suite, cfg: &RunConfig, selected: &[usize]) -> Option<Vec<TestReport>> {
     if cfg.cancel.is_cancelled() {
         return Some(cancelled_reports(suite, selected, cfg));
     }
 
-    let reason = cfg
-        .suite_requires
-        .get(&suite.name)
-        .and_then(|r| cfg.unmet(r))?;
+    let reason = cfg.suite_unmet(suite)?;
     Some(skipped_reports(suite, selected, &reason))
 }
 

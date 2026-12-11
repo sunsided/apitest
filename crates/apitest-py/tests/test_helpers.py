@@ -70,6 +70,29 @@ def test_totp_gives_rfc_6238_codes_and_masks_the_secret():
     assert "secret was ***" in leak["message"] and secret not in leak["message"]
 
 
+def test_a_suite_that_misses_a_declared_variable_is_skipped():
+    s = apitest.Suite("needs").requires(["PY_TOKEN_APITEST"])
+    ran = []
+
+    @s.test
+    def counts(cx):
+        ran.append(cx.env("PY_TOKEN_APITEST"))
+
+    report = s.run("http://127.0.0.1:9", quiet=True)
+    outcome = report["tests"][0]["outcome"]
+    assert outcome["status"] == "skipped", outcome
+    assert outcome["reason"].startswith("missing required variables: PY_TOKEN_APITEST; hint:"), outcome
+    load = s.load("counts", "http://127.0.0.1:9", iterations=1, vus=1)
+    assert not load["passed"] and "PY_TOKEN_APITEST" in load["skipped"], load
+    assert ran == []
+
+    report = s.run("http://127.0.0.1:9", vars={"PY_TOKEN_APITEST": "p-12345678"}, quiet=True)
+    assert report["tests"][0]["outcome"]["status"] == "passed", report
+    assert ran == ["p-12345678"]
+    with pytest.raises(ValueError, match="empty"):
+        s.requires([""])
+
+
 def test_relative_contract_paths_resolve_against_the_calling_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     s = apitest.Suite("paths")

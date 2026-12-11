@@ -615,6 +615,17 @@ impl PySuite {
             .collect()
     }
 
+    /// Declares variables the suite needs; while one is missing or empty, its
+    /// tests are skipped.
+    fn requires(&self, names: Vec<String>) -> PyResult<()> {
+        if names.iter().any(String::is_empty) {
+            return Err(PyValueError::new_err("requires: a variable name is empty"));
+        }
+
+        self.inner.lock().unwrap().requires.extend(names);
+        Ok(())
+    }
+
     /// Pins the spec at `path` as contract `name`; `live_spec` is compared
     /// against it before the run, under `mode` (`tolerant` or `strict`).
     /// `service` names the service the operations are sent to.

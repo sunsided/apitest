@@ -5,6 +5,7 @@
 //!
 //! ```rhai
 //! let s = suite("billing");
+//! s.requires(["API_USER", "API_PASS"]);   // skipped, not failed, while one is missing
 //! s.contract("billing", "../specs/billing-1.0.yaml", #{ live_spec: "/openapi.json" });
 //!
 //! s.fixture("token", "suite", |cx| {
@@ -95,6 +96,8 @@ struct RSuite {
     hooks: Vec<(HookKind, FnPtr)>,
     /// Tests in registration order.
     tests: Vec<RTestDef>,
+    /// Variables the suite needs (`s.requires([..])`).
+    requires: Vec<String>,
 }
 
 /// Turns any displayable error into a Rhai runtime error, keeping the cause chain.
@@ -175,13 +178,27 @@ fn build_engine(base_dir: &Path) -> Engine {
     engine
 }
 
-/// Registers `suite(..)` and the `contract`, `fixture` and `test` builders.
+/// Registers `suite(..)` and the `requires`, `contract`, `fixture` and `test` builders.
 fn register_suite_api(engine: &mut Engine) {
     engine
         .register_type_with_name::<RSuite>("Suite")
         .register_fn("suite", |name: &str| RSuite {
             name: name.into(),
             ..Default::default()
+        })
+        .register_fn("requires", |s: &mut RSuite, vars: Array| -> RResult<()> {
+            for v in vars {
+                let name = v
+                    .into_string()
+                    .map_err(|t| err(format!("requires: expected variable names, got {t}")))?;
+                if name.is_empty() {
+                    return Err(err("requires: a variable name is empty"));
+                }
+
+                s.requires.push(name);
+            }
+
+            Ok(())
         })
         .register_fn("contract", |s: &mut RSuite, name: &str, path: &str| {
             s.contracts.push((name.into(), path.into(), Map::new()));
@@ -821,7 +838,7 @@ fn callback(rt: &Arc<Runtime>, f: FnPtr) -> crate::suite::CtxFn<()> {
 ///
 /// The suite keeps `rt` alive for as long as it exists.
 fn convert(d: RSuite, rt: &Arc<Runtime>, base: &Path) -> Result<Suite> {
-    let mut s = Suite::new(&d.name);
+    let mut s = Suite::new(&d.name).requires(d.requires);
     for (name, path, opts) in d.contracts {
         s.add_contract(convert_contract(&name, &path, &opts, base)?);
     }
