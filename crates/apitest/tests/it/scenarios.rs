@@ -1480,8 +1480,8 @@ fn rhai_dir(name: &str) -> std::path::PathBuf {
 }
 
 /// Rhai imports resolve against the suite file's directory, whatever the
-/// working directory, and a top-level import is usable inside test closures
-/// and inside imported modules.
+/// working directory, and a top-level import, also one followed by a comment,
+/// is usable inside test closures and inside imported modules.
 #[tokio::test(flavor = "multi_thread")]
 async fn rhai_imports_resolve_next_to_the_suite_and_reach_closures() {
     let dir = rhai_dir("imports");
@@ -1495,10 +1495,12 @@ async fn rhai_imports_resolve_next_to_the_suite_and_reach_closures() {
     std::fs::write(
         &file,
         r#"import "lib/util" as u;
+import "lib/base" as c; // a trailing comment
 let s = suite("imports");
 let top = u::two();
 s.test("module in a closure", |cx| {
     assert_eq(u::two(), 2, "top-level import");
+    assert_eq(c::one(), 1, "top-level import with a trailing comment");
     assert_eq(top, 2, "captured");
     import "lib/base" as b;
     assert_eq(b::one(), 1, "import inside the closure");
