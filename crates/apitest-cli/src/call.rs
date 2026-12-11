@@ -154,6 +154,9 @@ fn run_config(a: &Args, redactor: &Redactor) -> Result<(RunConfig, String)> {
         ..RunConfig::default()
     };
     let mut cfg = project.apply(base)?;
+    // `requires:` is for the scripts of runs; a call runs none, and the
+    // `${NAME}`s its actors use are still checked.
+    cfg.requires = apitest::runner::Requires::default();
     a.request.apply(&mut cfg, Some(&project))?;
 
     Ok((cfg, source.display().to_string()))
