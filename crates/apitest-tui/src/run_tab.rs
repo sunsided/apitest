@@ -1,6 +1,8 @@
 //! The Run tab's own state: which row is selected, which pane has the
 //! focus, the filter, and what its keys ask for.
 
+use std::cell::Cell;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use apitest::runner::Selection;
@@ -54,6 +56,10 @@ pub(crate) struct RunTab {
     pub(crate) runs_pane: bool,
     /// The selected row of the runs pane, from the newest run.
     pub(crate) run_row: usize,
+    /// The first shown line of the suite tree; updated while drawing.
+    pub(crate) tree_top: Cell<usize>,
+    /// The first shown row of the runs pane; updated while drawing.
+    pub(crate) runs_top: Cell<usize>,
 }
 
 impl RunTab {

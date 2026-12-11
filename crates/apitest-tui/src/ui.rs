@@ -22,6 +22,7 @@ mod contracts;
 mod env;
 mod history;
 mod run;
+mod scroll;
 mod timings;
 
 /// Draws `app` as of `now` into `f`.

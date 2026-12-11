@@ -11,6 +11,7 @@ use apitest::Outcome;
 use apitest::events::RunOutcome;
 
 use super::run::{duration, float, truncate};
+use super::scroll;
 use crate::app::App;
 use crate::baseline::{Key, Value};
 use crate::history::{Entry, RecordedSelection};
@@ -49,8 +50,17 @@ pub(super) fn runs_pane(f: &mut Frame, area: Rect, app: &App) {
         lines
     };
 
-    let visible = usize::from(area.height.saturating_sub(2)).max(1);
-    let offset = u16::try_from(app.tab.run_row.saturating_sub(visible - 1)).unwrap_or(0);
+    let visible = usize::from(area.height.saturating_sub(2));
+    let top = &app.tab.runs_top;
+    let len = app.runs.entries.len();
+    top.set(scroll::follow(
+        top.get(),
+        app.tab.run_row,
+        len,
+        visible,
+        scroll::MARGIN,
+    ));
+    let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
     let mut block = Block::bordered().title(" Runs ");
     if focused {
         block = block.border_style(Style::new().cyan());
