@@ -95,6 +95,12 @@ If a run is still going, it is cancelled first and its cleanups run before the n
 
 `--watch` starts the TUI in watch mode, and `w` turns it on and off. Every change reloads through the same path as the start (config, `.env` files, variable check, suites, drift targets), since a changed suite file must be loaded again to run its new code. A failing reload shows its error and starts nothing. The project's `setup:` steps ran once before the UI opened and are not run again. The watcher watches each file's directory, because editors often save by replacing the file, and passes on writes, creations and removals of exactly the watched files. A rerun of some suites records only those suites as the run's suite set, so it is never a full run.
 
+### Prompts of interactive tests
+
+Under the interactive policy `ask`, interactive tests run in the TUI as they do in `apitest run` ([#85](https://github.com/sunsided/apitest/issues/85)). The terminal belongs to the UI, so the runner's `RunConfig::prompter` is the TUI's own: it sends each `Prompt` over a channel to the event loop with a oneshot for the `Verdict`, and the loop shows it as a modal over the Run tab. The modal has the keys of the terminal prompt (continue or yes, fail with an optional note, skip, abort the run, the last response; at a retry, retry), a text field at an `ask`, and at an `ask_secret` a field that shows `•` only. The tree marks the waiting test `⏸ waiting for you`. While the modal is open it takes every key: `q` and Ctrl-C only say to answer first or abort with `a`, since quitting would leave the test waiting. A prompt whose test stopped waiting (its `timeout_ms`, or a body dropped after `cancel_grace`) closes by itself. When watch mode cancels the run, the loop closes the open prompt; the prompter then fails, and in a cancelled run that ends the test as `cancelled` at once, with its cleanups, instead of after the grace period.
+
+The event stream carries each prompt as a step `<kind>: <message>` (`StepStarted` when it opens, `StepFinished` with the time paused when it is answered), so other consumers of `--events` see a test wait for a person too. The message is redacted at the boundary like every step name; the answer is not in the events, only in the report's step verdict (`answer: <text>` redacted, `provided` for a secret). This replaces the `PauseStarted`/`PauseFinished` events #85 sketched: the kind is the name's prefix and the verdict arrives with `TestFinished`.
+
 ### Timings
 
 Every test, step, fixture, hook, cleanup and request is timed by the runner already, or will be with the [event stream](#event-stream). The TUI collects them into three views (`t` cycles through them):
@@ -204,6 +210,7 @@ pub struct RequestEvent {
 | `runner::setup_fixtures`, `run_hooks`, `run_test` | `ScopeStarted`/`Finished` for fixtures, hooks, test setup and teardown | a few lines each |
 | `runner::schedule` | `TestWaiting` before taking locks and a permit, `TestStarted` after | small |
 | `runner::run_one` | `TestFinished` | one line |
+| `Ctx::prompt` | `StepStarted`/`StepFinished` for each pause, confirm, ask and retry prompt | a few lines |
 | `dsl::step` | `StepStarted` **before** the work (today a step is only recorded when it ends), `StepFinished` | small, plus a task-local step stack for `parent` |
 | `http::Ctx::send` | `Request`, next to the existing `Metrics::record_http` | small; keep the unrendered `path` |
 | `Ctx::unwind` | `CleanupFinished` | small |

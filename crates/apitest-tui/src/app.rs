@@ -13,6 +13,7 @@ use crate::baseline::{Baselines, Shown, Thresholds, unusable};
 use crate::driver::RunResult;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
 use crate::model::RunInfo;
+use crate::prompt::{Asked, Modal, Mode};
 use crate::run_tab::{Focus, Request, RunTab};
 use crate::timings::Timings;
 use crate::tree::Tree;
@@ -69,6 +70,9 @@ pub(crate) struct App {
     files: HashMap<String, PathBuf>,
     /// Whether the help screen is open.
     pub(crate) help: bool,
+    /// The prompt of an interactive test, waiting for the person; it takes
+    /// every key while it is open.
+    pub(crate) modal: Option<Modal>,
     /// Set by `q` during a run: quit once it finished.
     pub(crate) quitting: bool,
     /// A notice for the status line.
@@ -112,6 +116,7 @@ impl App {
             tab: RunTab::default(),
             files,
             help: false,
+            modal: None,
             quitting: false,
             notice: None,
             watch: None,
@@ -143,6 +148,11 @@ impl App {
     pub(crate) fn on_key(&mut self, key: KeyEvent) -> Action {
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.modal.is_some() {
+            self.modal_key(key, ctrl_c);
+            return Action::None;
+        }
+
         if self.help {
             self.help = false;
             return Action::None;
@@ -174,6 +184,50 @@ impl App {
         }
 
         Action::None
+    }
+
+    /// A key while a prompt is open: it goes to the prompt. Quitting would
+    /// leave the test waiting, so `q` at the keys and Ctrl-C only say how
+    /// to end the prompt.
+    fn modal_key(&mut self, key: KeyEvent, ctrl_c: bool) {
+        let Some(modal) = &mut self.modal else {
+            return;
+        };
+
+        let q = modal.mode == Mode::Menu && key.code == KeyCode::Char('q');
+        if ctrl_c || q {
+            self.notice = Some("answer the prompt first; a aborts the run".into());
+            return;
+        }
+
+        if let Some(verdict) = modal.on_key(key)
+            && let Some(modal) = self.modal.take()
+        {
+            modal.answer(verdict);
+        }
+    }
+
+    /// A test asks the person: its prompt opens over everything else.
+    pub(crate) fn prompt(&mut self, asked: Asked) {
+        self.help = false;
+        self.modal = Some(Modal::new(asked));
+    }
+
+    /// Closes the open prompt unanswered; the test's prompt fails.
+    pub(crate) fn withdraw_prompt(&mut self) {
+        self.modal = None;
+    }
+
+    /// Closes the open prompt if its test no longer waits for it.
+    pub(crate) fn drop_withdrawn_prompt(&mut self) {
+        if self.modal.as_ref().is_some_and(Modal::withdrawn) {
+            self.modal = None;
+        }
+    }
+
+    /// Whether test `id` waits for the person at the open prompt.
+    pub(crate) fn waiting_on(&self, id: &str) -> bool {
+        self.modal.as_ref().is_some_and(|m| m.prompt.test == id)
     }
 
     /// `e`: the file of `suite`, if it came from exactly one.
@@ -268,6 +322,7 @@ impl App {
 
     /// The run's stream closed: without `RunFinished`, the run crashed.
     pub(crate) fn stream_closed(&mut self, at: Instant) {
+        self.withdraw_prompt();
         self.run.end(
             at,
             RunOutcome::Crashed {
@@ -279,6 +334,7 @@ impl App {
 
     /// The run task ended with `result`, after its stream.
     pub(crate) fn run_done(&mut self, result: RunResult) {
+        self.withdraw_prompt();
         match result {
             Ok(errors) if !errors.is_empty() => {
                 self.notice = Some(format!(
@@ -567,6 +623,32 @@ pub(crate) mod tests {
         assert!(!app.help && !app.done());
         app.on_key(key('q'));
         assert!(app.done());
+    }
+
+    /// A prompt closes the help screen and takes the next key; it closes
+    /// by itself once its test stops waiting.
+    #[test]
+    fn a_prompt_takes_the_keys_until_its_test_stops_waiting() {
+        let mut app = App::new(Selection::All, HashMap::new());
+        app.on_key(key('?'));
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let prompt = apitest::prompt::Prompt {
+            kind: apitest::prompt::PromptKind::Pause,
+            test: "s::t".into(),
+            step: None,
+            message: "look".into(),
+            last_response: None,
+        };
+        app.prompt(Asked { prompt, reply });
+        assert!(!app.help && app.waiting_on("s::t") && !app.waiting_on("s::u"));
+        app.on_key(key('?'));
+        assert!(!app.help);
+        app.drop_withdrawn_prompt();
+        assert!(app.modal.is_some());
+
+        drop(rx);
+        app.drop_withdrawn_prompt();
+        assert!(app.modal.is_none());
     }
 
     /// `e` on a suite without a single file and `f` without failures leave
