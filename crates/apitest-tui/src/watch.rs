@@ -32,7 +32,7 @@ impl Watched {
     /// suites rerun, else everything selected.
     pub(crate) fn only_suites(&self, changed: &BTreeSet<PathBuf>) -> bool {
         let suites: BTreeSet<PathBuf> = self.suites.iter().map(|p| absolute(p)).collect();
-        changed.iter().all(|p| suites.contains(p))
+        !changed.is_empty() && changed.iter().all(|p| suites.contains(p))
     }
 
     /// Every watched file, absolute.
@@ -223,6 +223,7 @@ mod tests {
         let a = absolute(&a);
         assert!(watched.only_suites(&[a.clone()].into()));
         assert!(!watched.only_suites(&[a.clone(), absolute(&nova)].into()));
+        assert!(!watched.only_suites(&BTreeSet::new()));
         assert_eq!(watched.all().len(), 3);
 
         let files = [
@@ -238,7 +239,7 @@ mod tests {
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(absolute(Path::new("x.rhai")), here.join("x.rhai"));
         let missing = Path::new("/no/such/dir/x.rhai");
-        assert_eq!(absolute(missing), missing);
+        assert_eq!(absolute(missing), std::path::absolute(missing).unwrap());
     }
 
     #[test]
@@ -275,5 +276,25 @@ mod tests {
         let seen = tokio::time::timeout(Duration::from_secs(10), w.rx.recv()).await;
         assert_eq!(seen.unwrap(), Some(absolute(&file)));
         w.stop();
+    }
+
+    /// A save that writes a temporary file and renames it over the watched
+    /// one, as vim and `sed -i` do, is seen as a change of the watched file.
+    #[tokio::test]
+    async fn the_watcher_sees_a_rename_over_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("apitest.nova");
+        std::fs::write(&file, "1").unwrap();
+        let mut w = Watcher::default();
+        w.start(&Watched {
+            suites: vec![],
+            config: vec![file.clone()],
+        })
+        .unwrap();
+        let swap = tmp.path().join(".apitest.nova.swp");
+        std::fs::write(&swap, "2").unwrap();
+        std::fs::rename(&swap, &file).unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(10), w.rx.recv()).await;
+        assert_eq!(seen.unwrap(), Some(absolute(&file)));
     }
 }
