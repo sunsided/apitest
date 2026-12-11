@@ -143,6 +143,8 @@ impl App {
     /// The state before the first run, which runs `base`, of suites
     /// loaded from `files`.
     pub(crate) fn new(base: Selection, files: HashMap<String, PathBuf>) -> Self {
+        let mut call = CallTab::default();
+        call.save_targets(&files);
         Self {
             env: EnvTab::default(),
             selection: base.clone(),
@@ -162,7 +164,7 @@ impl App {
             tab: RunTab::default(),
             screen: Tab::Run,
             contracts: Contracts::default(),
-            call: CallTab::default(),
+            call,
             load: LoadTab::default(),
             files,
             help: false,
@@ -419,6 +421,7 @@ impl App {
     /// what a full run covers from now on.
     pub(crate) fn reloaded(&mut self, basis: BTreeSet<String>, files: HashMap<String, PathBuf>) {
         self.basis = basis;
+        self.call.save_targets(&files);
         self.files = files;
     }
 

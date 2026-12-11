@@ -8,8 +8,11 @@
 //! Only masked text comes back from it.
 
 pub(crate) mod send;
+pub(crate) mod step;
 
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -75,6 +78,32 @@ pub(crate) struct Form {
     pub(crate) body: String,
 }
 
+impl Form {
+    /// The request the form describes.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a service, and on a header that doesn't parse.
+    pub(crate) fn request(&self) -> Result<Request, String> {
+        let f = self;
+        if f.service.is_empty() {
+            return Err("no service to call: add one under `services:` in apitest.nova".into());
+        }
+
+        let headers = f.headers.iter().map(|h| parse_header(h));
+        Ok(Request {
+            service: f.service.clone(),
+            actor: f.actor.clone(),
+            op: f.op.clone(),
+            method: f.method.trim().to_ascii_uppercase(),
+            path: f.path.trim().to_string(),
+            query: path_query(&format!("/?{}", f.query.trim())),
+            headers: headers.collect::<Result<_, _>>()?,
+            body: f.body.clone(),
+        })
+    }
+}
+
 /// A row of the form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Field {
@@ -94,6 +123,8 @@ pub(crate) enum Field {
     Header(usize),
     /// The body, edited in the editor.
     Body,
+    /// The suite `S` saves the shown call to, a choice.
+    SaveTo,
 }
 
 /// The pane that takes the keys.
@@ -153,6 +184,11 @@ pub(crate) struct CallTab {
     pub(crate) response_top: Cell<usize>,
     /// Masks what the tab shows; the run configuration's.
     pub(crate) redactor: Redactor,
+    /// The suites `S` can save to, by name, and their files: those loaded
+    /// from one Rhai, JavaScript or Gherkin file.
+    pub(crate) targets: Vec<(String, PathBuf)>,
+    /// The suite `S` saves to, an index into `targets`.
+    pub(crate) target: usize,
 }
 
 impl CallTab {
@@ -206,7 +242,19 @@ impl CallTab {
         ];
         f.extend((0..=self.form.headers.len()).map(Field::Header));
         f.push(Field::Body);
+        f.push(Field::SaveTo);
         f
+    }
+
+    /// Takes the suites `S` can save to from `files`, the file of each
+    /// suite by name; the chosen one stays if it still can.
+    pub(crate) fn save_targets(&mut self, files: &HashMap<String, PathBuf>) {
+        let chosen = self.targets.get(self.target).map(|(n, _)| n.clone());
+        let ok = files.iter().filter(|(_, p)| step::Lang::of(p).is_some());
+        self.targets = ok.map(|(n, p)| (n.clone(), p.clone())).collect();
+        self.targets.sort();
+        let at = chosen.and_then(|c| self.targets.iter().position(|(n, _)| *n == c));
+        self.target = at.unwrap_or(0);
     }
 
     /// The selected row.
@@ -270,6 +318,7 @@ impl CallTab {
                     self.form.path = op.path;
                 }
             }
+            Field::SaveTo => self.target = next(Some(self.target), self.targets.len()),
             _ => {}
         }
     }
@@ -301,30 +350,6 @@ impl CallTab {
         }
 
         self.form.headers.retain(|h| !h.trim().is_empty());
-    }
-
-    /// The request the form describes.
-    ///
-    /// # Errors
-    ///
-    /// Fails without a service, and on a header that doesn't parse.
-    pub(crate) fn request(&self) -> Result<Request, String> {
-        let f = &self.form;
-        if f.service.is_empty() {
-            return Err("no service to call: add one under `services:` in apitest.nova".into());
-        }
-
-        let headers = f.headers.iter().map(|h| parse_header(h));
-        Ok(Request {
-            service: f.service.clone(),
-            actor: f.actor.clone(),
-            op: f.op.clone(),
-            method: f.method.trim().to_ascii_uppercase(),
-            path: f.path.trim().to_string(),
-            query: path_query(&format!("/?{}", f.query.trim())),
-            headers: headers.collect::<Result<_, _>>()?,
-            body: f.body.clone(),
-        })
     }
 
     /// Stops the call in flight, if any; it goes nowhere.
@@ -420,6 +445,7 @@ impl App {
             (KeyCode::Tab, p) => self.call.pane = cycle(p, 1),
             (KeyCode::BackTab, p) => self.call.pane = cycle(p, 2),
             (KeyCode::Char('s'), _) => return Some(self.send()),
+            (KeyCode::Char('S'), _) => self.save_step(),
             (KeyCode::Esc, _) if self.call.sending.is_some() => {
                 self.call.cancel();
                 self.notice = Some("call cancelled".into());
@@ -524,7 +550,7 @@ impl App {
             return Action::None;
         }
 
-        match self.call.request() {
+        match self.call.form.request() {
             Ok(req) => {
                 let method = self.call.redactor.redact(&req.method);
                 let label = format!("{method} {}", self.call.shown_path(&req.path));
@@ -538,6 +564,51 @@ impl App {
                 Action::None
             }
         }
+    }
+}
+
+impl App {
+    /// `S`: writes the shown call into the chosen suite's file, as a test
+    /// with the call as its step, expecting the status it got.
+    fn save_step(&mut self) {
+        let call = &self.call;
+        let shown = call.shown.and_then(|i| call.history.get(i));
+        let said = match (call.targets.get(call.target), shown) {
+            (None, _) => {
+                "nothing to save to: no suite comes from one .rhai, .js or .feature file".into()
+            }
+            (
+                _,
+                None
+                | Some(Entry {
+                    outcome: Err(_), ..
+                }),
+            ) => "nothing to save: send a call that gets a response first".into(),
+            (
+                Some((suite, path)),
+                Some(Entry {
+                    form,
+                    outcome: Ok(sent),
+                    ..
+                }),
+            ) => {
+                let saved = (form.request()).and_then(|req| {
+                    let bound = call.choices.actors.iter().any(|(n, s)| {
+                        Some(n) == req.actor.as_ref() && s.as_ref() == Some(&req.service)
+                    });
+                    step::save(path, suite, &req, sent.status, bound, &call.redactor)
+                        .map_err(|e| format!("{e:#}"))
+                });
+                match saved {
+                    Ok(name) => format!(
+                        "saved as test '{name}' of suite {suite} in {}",
+                        path.display()
+                    ),
+                    Err(e) => e,
+                }
+            }
+        };
+        self.notice = Some(self.call.redactor.redact(&said));
     }
 }
 
@@ -711,7 +782,7 @@ mod tests {
         assert_eq!(app.on_key(key('s')), Action::None);
         assert_eq!(app.notice.as_deref(), Some("expected 'Name: value'"));
         app.call.form.service.clear();
-        assert!(app.call.request().unwrap_err().contains("`services:`"));
+        assert!(app.call.form.request().unwrap_err().contains("`services:`"));
     }
 
     #[test]
@@ -798,6 +869,38 @@ mod tests {
         assert_eq!(app.call.rows().len(), 1);
         app.on_key(KeyEvent::from(KeyCode::PageUp));
         assert_eq!(app.call.folds.cursor, 0);
+    }
+
+    /// `S` says why it saves nothing: no suite file to save to comes
+    /// first, then no response to save.
+    #[test]
+    fn s_says_why_it_saves_nothing() {
+        let mut app = app();
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save to:")
+        );
+        let files = [("r".to_string(), PathBuf::from("r.rhai"))].into();
+        app.call.save_targets(&files);
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save: send")
+        );
+        app.on_key(key('s'));
+        app.call.received(Err("down".into()));
+        app.on_key(key('S'));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("nothing to save: send")
+        );
     }
 
     #[test]
