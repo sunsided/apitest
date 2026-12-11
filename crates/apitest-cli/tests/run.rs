@@ -665,6 +665,11 @@ fn sigint_cancels_a_load_run_and_still_tears_down() {
         .filter_map(|e| e["line"].as_str().map(String::from))
         .collect();
     assert!(logs.iter().any(|l| l == "[rhai] cleaned up"), "{err}");
+    let ticks: Vec<serde_json::Value> = events(&err)
+        .into_iter()
+        .filter(|e| e["event"] == "load_tick")
+        .collect();
+    assert_eq!(ticks.last().unwrap()["cancelled"], true, "{err}");
     let log = std::fs::read_to_string(p.0.join("log.txt")).unwrap_or_default();
     assert_eq!(log.trim(), "teardown", "{out}{err}");
 }
@@ -720,6 +725,7 @@ fn load_events_stream_ticks_with_secrets_masked() {
         .collect();
     assert!(ticks.len() >= 2, "{text}");
     let last = ticks.last().unwrap();
+    assert!(last.get("cancelled").is_none(), "{text}");
     let error = last["errors"][0].as_str().unwrap_or_default();
     assert!(error.contains("denied ***"), "{text}");
     let report: serde_json::Value =

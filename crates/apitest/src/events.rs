@@ -184,6 +184,11 @@ pub struct LoadSnapshot {
     /// Up to five distinct iteration error messages so far.
     #[serde(default)]
     pub errors: Vec<String>,
+    /// Set on a scenario's last tick when the run's [`Cancel`](crate::Cancel)
+    /// stopped it; `false` on every other tick and from a stream written
+    /// before the field existed. Not serialized when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 /// Summary statistics of one metric group of a load scenario (HTTP

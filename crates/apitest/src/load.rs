@@ -179,6 +179,7 @@ fn snapshot(
         http_stats: http,
         iteration_stats: iterations,
         errors,
+        cancelled: false,
     }
 }
 
@@ -831,7 +832,7 @@ impl VuShared {
 
 /// Runs one scenario and returns its report plus cleanup errors. With an
 /// event sink set, it sends a [`Event::LoadTick`] every [`LOAD_TICK`] and a
-/// last one with the report's statistics.
+/// last one with the report's statistics, marked if the cancel stopped it.
 async fn run_scenario(
     suite: &Arc<Suite>,
     scx: &Ctx,
@@ -875,15 +876,12 @@ async fn run_scenario(
 
     let wall = started.elapsed();
     let (http, iterations) = metrics.summary(wall);
+    let cancelled = scx.config().cancel.is_cancelled();
     scx.config().emit(|| {
         let errors = metrics.sample_errors();
-        Event::LoadTick(snapshot(
-            &sc.name,
-            wall,
-            http.clone(),
-            iterations.clone(),
-            errors,
-        ))
+        let mut last = snapshot(&sc.name, wall, http.clone(), iterations.clone(), errors);
+        last.cancelled = cancelled;
+        Event::LoadTick(last)
     });
     let thresholds = evaluate_thresholds(thresholds, &http, &iterations);
     let report = ScenarioReport {
