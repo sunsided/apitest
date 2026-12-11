@@ -1,9 +1,13 @@
-//! Run results, console output and standard report formats (`JUnit` XML, JSON).
+//! Run results, console output and standard report formats (`JUnit` XML, JSON,
+//! HTML, Markdown).
 //!
 //! Everything here is plain text: [`SuiteReport::render`], [`junit_xml`] and the
 //! JSON form (via `serde`) are read by CI systems, IDEs and `cargo test`, so they
 //! carry no colours, box drawing or miette glyphs. Terminal output with miette
 //! diagnostics is `SuiteReport::render_terminal` (feature `diagnostics`).
+//! [`html_report`] and [`markdown_report`] are for people, in a browser or on a
+//! pull request; they escape every value and show only what the redacted
+//! reports hold.
 
 use std::fmt::Write as _;
 
@@ -11,6 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::{DriftReport, Severity};
 use crate::redact::Redactor;
+
+mod html;
+mod markdown;
+
+pub use html::html_report;
+pub use markdown::markdown_report;
 
 /// How a test ended. Serialized as `{"status": "passed" | "failed" | "skipped", ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -357,6 +367,206 @@ impl SuiteReport {
     }
 }
 
+/// How many of the slowest tests a [`RunSummary`] keeps.
+pub const SLOWEST: usize = 5;
+
+/// One of the slowest tests of a run, for [`RunSummary::slowest`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlowTest {
+    /// Suite the test belongs to.
+    pub suite: String,
+    /// Test name inside its suite.
+    pub name: String,
+    /// Active time in milliseconds: `duration_ms - paused_ms`.
+    pub ms: f64,
+}
+
+/// Figures of a whole run across its suites, for the summary `apitest run`
+/// prints after the last suite.
+///
+/// Times are active times, `duration_ms - paused_ms`, so a test that waited
+/// for a person neither tops the slowest list nor skews the average; the
+/// waiting is in [`paused_ms`](Self::paused_ms). Skipped tests never ran, so
+/// they count in [`skipped`](Self::skipped) but in no time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSummary {
+    /// Tests that passed, cleanups included.
+    pub passed: usize,
+    /// Tests that failed, or passed with a failed cleanup.
+    pub failed: usize,
+    /// Tests that never ran.
+    pub skipped: usize,
+    /// Sum of the active times of the tests that ran, in milliseconds. More
+    /// than the wall time when tests run in parallel.
+    pub test_ms: f64,
+    /// Time the tests spent waiting for a person, in milliseconds, skipped
+    /// tests included: a person can skip a test at its pause.
+    pub paused_ms: f64,
+    /// Mean active time per test that ran, in milliseconds; `None` if no
+    /// test ran.
+    pub mean_ms: Option<f64>,
+    /// Population standard deviation of the active times, in milliseconds:
+    /// the tests that ran are the whole set, not a sample of it. `None`
+    /// with fewer than two tests, where a spread says nothing.
+    pub std_dev_ms: Option<f64>,
+    /// Up to [`SLOWEST`] tests by active time, slowest first. Ties keep run
+    /// order.
+    pub slowest: Vec<SlowTest>,
+}
+
+impl From<&[SuiteReport]> for RunSummary {
+    fn from(suites: &[SuiteReport]) -> Self {
+        let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+        for s in suites {
+            let (p, f, sk) = s.counts();
+            (passed, failed, skipped) = (passed + p, failed + f, skipped + sk);
+        }
+
+        let ran: Vec<(&SuiteReport, &TestReport)> = suites
+            .iter()
+            .flat_map(|s| s.tests.iter().map(move |t| (s, t)))
+            .filter(|(_, t)| !matches!(t.outcome, Outcome::Skipped { .. }))
+            .collect();
+        let active = |t: &TestReport| (t.duration_ms - t.paused_ms).max(0.0);
+        let times: Vec<f64> = ran.iter().map(|(_, t)| active(t)).collect();
+        let (mean_ms, std_dev_ms) = mean_and_std_dev(&times);
+
+        let mut slowest: Vec<SlowTest> = ran
+            .iter()
+            .map(|(s, t)| SlowTest {
+                suite: s.suite.clone(),
+                name: t.name.clone(),
+                ms: active(t),
+            })
+            .collect();
+        // Stable, so ties keep run order.
+        slowest.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+        slowest.truncate(SLOWEST);
+
+        RunSummary {
+            passed,
+            failed,
+            skipped,
+            // `+ 0.0`: an empty f64 sum is -0.0, which prints as `-0 ms`.
+            test_ms: times.iter().sum::<f64>() + 0.0,
+            // Over all tests: a person can answer a pause with `skip`.
+            paused_ms: suites
+                .iter()
+                .flat_map(|s| &s.tests)
+                .map(|t| t.paused_ms)
+                .sum::<f64>()
+                + 0.0,
+            mean_ms,
+            std_dev_ms,
+            slowest,
+        }
+    }
+}
+
+impl RunSummary {
+    /// The summary as text: a headline with the counts and `wall_ms`, the
+    /// run's wall time, then the mean ± standard deviation and the slowest
+    /// tests. `brief` keeps the headline only (`--quiet`); `color` colours
+    /// the counts like the marks of [`SuiteReport::render_terminal`].
+    #[must_use]
+    pub fn render(&self, wall_ms: f64, brief: bool, color: bool) -> String {
+        let total = self.passed + self.failed + self.skipped;
+        let count = |n: usize, tone: Tone, what: &str| {
+            let text = format!("{n} {what}");
+            if n == 0 {
+                text
+            } else {
+                paint(color, tone, &text)
+            }
+        };
+        let mut s = format!(
+            "Summary: {total} tests ({}, {}, {}) in {}",
+            count(self.passed, Tone::Good, "passed"),
+            count(self.failed, Tone::Bad, "failed"),
+            count(self.skipped, Tone::Note, "skipped"),
+            duration(wall_ms)
+        );
+        let mut extra = vec![];
+        // Compared as printed: the two floats are never exactly equal.
+        if duration(self.test_ms) != duration(wall_ms) {
+            extra.push(format!("tests {}", duration(self.test_ms)));
+        }
+
+        if self.paused_ms > 0.0 {
+            extra.push(format!("paused {}", duration(self.paused_ms)));
+        }
+
+        if !extra.is_empty() {
+            let _ = write!(s, " ({})", extra.join(", "));
+        }
+
+        s.push('\n');
+        if brief {
+            return s;
+        }
+
+        if let Some(per_test) = self.per_test() {
+            let _ = writeln!(s, "  per test: {per_test}");
+        }
+
+        if !self.slowest.is_empty() {
+            s.push_str("  slowest:\n");
+        }
+
+        for (i, t) in self.slowest.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "    {}. {:>8}  {}::{}",
+                i + 1,
+                duration(t.ms),
+                t.suite,
+                t.name
+            );
+        }
+
+        s
+    }
+
+    /// The mean time per test with its standard deviation, `490 ms ± 154 ms`;
+    /// `None` if no test ran.
+    fn per_test(&self) -> Option<String> {
+        let spread = self
+            .std_dev_ms
+            .map(|sd| format!(" ± {}", duration(sd)))
+            .unwrap_or_default();
+        self.mean_ms
+            .map(|mean| format!("{}{spread}", duration(mean)))
+    }
+}
+
+/// The mean and population standard deviation of `xs`: `(None, None)` when
+/// empty, no standard deviation for a single value.
+fn mean_and_std_dev(xs: &[f64]) -> (Option<f64>, Option<f64>) {
+    if xs.is_empty() {
+        return (None, None);
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "test counts are far below 2^52")]
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    if xs.len() < 2 {
+        return (Some(mean), None);
+    }
+
+    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    (Some(mean), Some(var.sqrt()))
+}
+
+/// `ms` for people: `287 ms` below a second, `2.10 s` above.
+fn duration(ms: f64) -> String {
+    // 999.6 ms would print as `1000 ms`.
+    if ms < 999.5 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.0)
+    }
+}
+
 /// What a status mark says, which decides its colour.
 #[derive(Clone, Copy)]
 enum Tone {
@@ -678,4 +888,201 @@ fn esc(s: &str) -> String {
     }
 
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test report of `ms` wall time, `paused` of it waiting for a person.
+    pub(super) fn test(name: &str, outcome: Outcome, ms: f64, paused: f64) -> TestReport {
+        TestReport {
+            name: name.into(),
+            id: name.into(),
+            outcome,
+            duration_ms: ms,
+            paused_ms: paused,
+            teardown_errors: vec![],
+            steps: vec![],
+        }
+    }
+
+    /// A passed test of `ms`.
+    pub(super) fn ok(name: &str, ms: f64) -> TestReport {
+        test(name, Outcome::Passed, ms, 0.0)
+    }
+
+    /// A suite report holding `tests`.
+    pub(super) fn suite(name: &str, tests: Vec<TestReport>) -> SuiteReport {
+        SuiteReport {
+            suite: name.into(),
+            tests,
+            setup_error: None,
+            setup_chain: vec![],
+            teardown_errors: vec![],
+            drift: vec![],
+            notes: vec![],
+            duration_ms: 0.0,
+            not_run: false,
+        }
+    }
+
+    /// The summary of `suites`.
+    fn summary(suites: &[SuiteReport]) -> RunSummary {
+        RunSummary::from(suites)
+    }
+
+    /// Without tests there is no mean, no spread and nothing slow.
+    #[test]
+    fn no_tests_have_no_figures() {
+        let s = summary(&[suite("a", vec![])]);
+        assert_eq!((s.mean_ms, s.std_dev_ms), (None, None));
+        assert_eq!(s.slowest, []);
+        assert_eq!(
+            s.render(0.0, false, false),
+            "Summary: 0 tests (0 passed, 0 failed, 0 skipped) in 0 ms\n"
+        );
+    }
+
+    /// One test has a mean but no standard deviation, and prints no `±`.
+    #[test]
+    fn one_test_has_no_spread() {
+        let s = summary(&[suite("a", vec![ok("t", 40.0)])]);
+        assert_eq!((s.mean_ms, s.std_dev_ms), (Some(40.0), None));
+        assert!(s.render(40.0, false, false).contains("  per test: 40 ms\n"));
+    }
+
+    /// The population standard deviation divides by n, not n - 1.
+    #[test]
+    fn mean_and_population_std_dev() {
+        let times = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
+        let tests = times.iter().map(|&ms| ok("t", ms)).collect();
+        let s = summary(&[suite("a", tests)]);
+        assert_eq!((s.mean_ms, s.std_dev_ms), (Some(5.0), Some(2.0)));
+        assert_eq!(s.test_ms, 40.0);
+    }
+
+    /// Skipped tests count, but in no time; failed tests and tests with a
+    /// failed cleanup ran, so their time counts.
+    #[test]
+    fn skipped_tests_have_no_time() {
+        let mut dirty = ok("dirty", 30.0);
+        dirty.teardown_errors.push("cleanup".into());
+        let s = summary(&[
+            suite(
+                "a",
+                vec![
+                    ok("ok", 10.0),
+                    test(
+                        "bad",
+                        Outcome::Failed {
+                            message: "x".into(),
+                            chain: vec![],
+                        },
+                        20.0,
+                        0.0,
+                    ),
+                ],
+            ),
+            suite(
+                "b",
+                vec![
+                    dirty,
+                    test("skip", Outcome::Skipped { reason: "r".into() }, 900.0, 0.0),
+                ],
+            ),
+        ]);
+        assert_eq!((s.passed, s.failed, s.skipped), (1, 2, 1));
+        assert_eq!(s.mean_ms, Some(20.0));
+        assert!(s.slowest.iter().all(|t| t.name != "skip"));
+    }
+
+    /// A test waiting for a person ranks by its active time; the wait is
+    /// reported apart, also for a test the person skipped at its pause.
+    #[test]
+    fn paused_time_is_subtracted() {
+        let s = summary(&[suite(
+            "a",
+            vec![
+                test("asks", Outcome::Passed, 40_050.0, 40_000.0),
+                ok("slow", 300.0),
+                test(
+                    "skipped at its pause",
+                    Outcome::Skipped { reason: "r".into() },
+                    1_010.0,
+                    1_000.0,
+                ),
+            ],
+        )]);
+        assert_eq!(s.slowest[0].name, "slow");
+        assert_eq!(s.slowest[1].ms, 50.0);
+        assert_eq!((s.test_ms, s.paused_ms), (350.0, 41_000.0));
+        assert!(
+            s.render(42_000.0, true, false)
+                .ends_with("in 42.00 s (tests 350 ms, paused 41.00 s)\n")
+        );
+    }
+
+    /// At most five tests, slowest first, ties in run order; fewer tests
+    /// list them all.
+    #[test]
+    fn slowest_five_with_ties_in_run_order() {
+        let few = summary(&[suite("a", vec![ok("x", 1.0), ok("y", 2.0)])]);
+        assert_eq!(
+            few.slowest
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["y", "x"]
+        );
+
+        let ms = [5.0, 7.0, 7.0, 1.0, 3.0, 7.0, 2.0];
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        let tests = names.iter().zip(ms).map(|(n, ms)| ok(n, ms)).collect();
+        let s = summary(&[suite("s", tests)]);
+        let order: Vec<_> = s.slowest.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(order, ["b", "c", "f", "a", "e"]);
+    }
+
+    /// The full summary: headline, mean ± spread and the numbered slowest
+    /// tests; `brief` keeps the headline, `color` paints the counts.
+    #[test]
+    fn renders_headline_spread_and_slowest() {
+        let s = summary(&[
+            suite("billing", vec![ok("refund", 2_100.0), ok("create", 100.0)]),
+            suite(
+                "signup",
+                vec![test(
+                    "skip",
+                    Outcome::Skipped { reason: "r".into() },
+                    0.0,
+                    0.0,
+                )],
+            ),
+        ]);
+        assert_eq!(
+            s.render(2_200.0, false, false),
+            "Summary: 3 tests (2 passed, 0 failed, 1 skipped) in 2.20 s\n\
+             \x20 per test: 1.10 s ± 1.00 s\n\
+             \x20 slowest:\n\
+             \x20   1.   2.10 s  billing::refund\n\
+             \x20   2.   100 ms  billing::create\n"
+        );
+        assert_eq!(s.render(2_200.0, true, false).lines().count(), 1);
+
+        let colored = s.render(2_200.0, true, true);
+        assert!(
+            colored.contains("\x1b[32m2 passed\x1b[0m, 0 failed, \x1b[33m1 skipped\x1b[0m"),
+            "{colored}"
+        );
+    }
+
+    /// Durations switch from milliseconds to seconds where `ms` would
+    /// print four digits.
+    #[test]
+    fn durations_switch_to_seconds() {
+        assert_eq!(duration(999.4), "999 ms");
+        assert_eq!(duration(999.6), "1.00 s");
+        assert_eq!(duration(12_400.0), "12.40 s");
+    }
 }

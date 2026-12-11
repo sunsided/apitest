@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use super::run::{SPINNER, duration, truncate};
+use super::scroll;
 use crate::call_tab::send::Sent;
 use crate::call_tab::{CallTab, Field, Pane};
 
@@ -29,18 +30,36 @@ pub(super) fn draw(f: &mut Frame, area: Rect, call: &CallTab, now: Instant) {
     let block = pane(" Request ", call.pane == Pane::Form);
     f.render_widget(Paragraph::new(form(call, width)).block(block), top);
     let block = pane(" History ", call.pane == Pane::History);
-    f.render_widget(Paragraph::new(history(call)).block(block), bottom);
+    let lines = history(call);
+    let height = usize::from(bottom.height.saturating_sub(2));
+    let row = call.history_row;
+    let first = scroll::follow(
+        call.history_top.get(),
+        row,
+        lines.len(),
+        height,
+        scroll::MARGIN,
+    );
+    call.history_top.set(first);
+    f.render_widget(scrolled(lines, first).block(block), bottom);
 
     let cols = usize::from(right.width.saturating_sub(2));
     let (title, lines, cursor) = response(call, now, cols);
     let inner = usize::from(right.height.saturating_sub(2));
-    // Keep the selected row of the body on screen.
-    let scroll = cursor.map_or(0, |c| (c + 1).saturating_sub(inner));
+    let top = call.response_top.get();
+    // Unfocused, the view stays where it was left.
+    let first = match cursor {
+        Some(c) => scroll::follow(top, c, lines.len(), inner, scroll::MARGIN),
+        None => top.min(lines.len().saturating_sub(inner)),
+    };
+    call.response_top.set(first);
     let block = pane(&title, call.pane == Pane::Response);
-    let text = Paragraph::new(lines)
-        .block(block)
-        .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0));
-    f.render_widget(text, right);
+    f.render_widget(scrolled(lines, first).block(block), right);
+}
+
+/// `lines` shown from line `first` on.
+fn scrolled(lines: Vec<Line<'static>>, first: usize) -> Paragraph<'static> {
+    Paragraph::new(lines).scroll((u16::try_from(first).unwrap_or(u16::MAX), 0))
 }
 
 /// A bordered pane titled `title`, its border highlighted while it takes

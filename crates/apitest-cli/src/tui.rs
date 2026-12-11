@@ -8,15 +8,16 @@ use clap::ColorChoice;
 
 use apitest::config::ProjectConfig;
 use apitest::contract::SpecSource;
+use apitest::load::Threshold;
 use apitest::redact::Redactor;
 use apitest::runner::{RunConfig, selects_tests};
 use apitest::script::LoadOptions;
 use apitest::suite::Suite;
-use apitest_tui::{Loaded, Watch, Watched};
+use apitest_tui::{LoadProfile, Loaded, Watch, Watched};
 
 use crate::{
-    Common, drift, extra_project, lifecycle, load_tagged, project_or_below, run_config,
-    suite_files, use_color,
+    Common, Profile, drift, executor, extra_project, lifecycle, load_tagged, project_or_below,
+    run_config, suite_files, use_color,
 };
 
 /// Arguments of `apitest tui`.
@@ -49,6 +50,24 @@ pub(crate) struct Args {
     /// or a local spec file changes. `w` turns it on and off.
     #[arg(long)]
     watch: bool,
+    /// How the Load tab's runs run, as for `apitest load`. Last: its help
+    /// heading holds for the flags after it.
+    #[command(flatten)]
+    load: Profile,
+}
+
+/// The Load tab's profile from the profile flags.
+///
+/// # Errors
+///
+/// Fails on a stage, duration or threshold that does not parse.
+fn load_profile(p: &Profile) -> Result<LoadProfile> {
+    let thresholds = p.thresholds.iter().map(|t| Threshold::parse(t));
+    Ok(LoadProfile {
+        executor: executor(p)?,
+        thresholds: thresholds.collect::<Result<_>>()?,
+        validate_every: p.validate_every,
+    })
 }
 
 /// The directory runs are kept in: `--history-dir`, else `.apitest/runs`
@@ -178,6 +197,7 @@ fn reloader(
 /// Fails without a terminal or under a coding agent, and on everything
 /// `apitest run` fails on before its first test.
 pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    let load_profile = load_profile(&args.load)?;
     let (project, loaded) = load(&mut args, redactor)?;
     let history = history_dir(&args, project.as_ref());
     let Loaded {
@@ -229,6 +249,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
             paths,
             reload,
         }),
+        load: load_profile,
     })
     .await;
     let torn_down = match session {
@@ -237,4 +258,59 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     };
 
     ui.map(|()| torn_down)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use apitest::load::Executor;
+
+    /// The profile flags of a `tui` command line.
+    fn profile(args: &[&str]) -> super::Profile {
+        use clap::Parser as _;
+
+        let line = ["apitest", "tui"].iter().chain(args);
+        match crate::Cli::try_parse_from(line).map(|cli| cli.cmd) {
+            Ok(crate::Cmd::Tui(args)) => args.load,
+            Ok(_) => panic!("not a tui command"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// `apitest tui` takes `apitest load`'s profile flags for its Load tab,
+    /// with the same defaults, and fails on a threshold that doesn't parse.
+    #[test]
+    fn the_load_tab_takes_the_profile_flags_of_load() {
+        let p = super::load_profile(&profile(&[])).unwrap();
+        assert!(matches!(
+            p.executor,
+            Executor::ConstantVus { vus: 10, duration } if duration == Duration::from_secs(10)
+        ));
+        assert!(p.thresholds.is_empty());
+        assert_eq!(p.validate_every, 100);
+
+        let flags = [
+            "--vus",
+            "3",
+            "--iterations",
+            "50",
+            "--threshold",
+            "http.p95 < 300ms",
+            "--validate-every",
+            "7",
+        ];
+        let p = super::load_profile(&profile(&flags)).unwrap();
+        assert!(matches!(
+            p.executor,
+            Executor::Iterations {
+                vus: 3,
+                iterations: 50
+            }
+        ));
+        assert_eq!(p.thresholds[0].expr, "http.p95 < 300ms");
+        assert_eq!(p.validate_every, 7);
+
+        assert!(super::load_profile(&profile(&["--threshold", "p95 300"])).is_err());
+    }
 }

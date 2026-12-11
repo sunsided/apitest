@@ -20,18 +20,19 @@ mod vars;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, ColorChoice, Parser, Subcommand};
 
-use apitest::config::ProjectConfig;
+use apitest::config::{ProjectConfig, Reports};
 use apitest::contract::{Contract, DriftReport, Spec};
 use apitest::diagnostic;
 use apitest::events::observe_run;
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_duration, run_load};
 use apitest::redact::Redactor;
-use apitest::report::junit_xml;
+use apitest::report::{html_report, junit_xml, markdown_report};
 use apitest::runner::{
     RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
     skip_suite_unasked, update_lockfile,
@@ -236,12 +237,9 @@ struct RunArgs {
     /// Scenarios that don't match are left out.
     #[arg(long)]
     tags: Option<String>,
-    /// Write a `JUnit` XML report.
-    #[arg(long)]
-    junit: Option<PathBuf>,
-    /// Write a JSON report.
-    #[arg(long)]
-    json: Option<PathBuf>,
+    /// Report files to write.
+    #[command(flatten)]
+    reports: ReportArgs,
     /// Record the used API surface into the lockfile. Only a run in which
     /// everything passed writes it; a run of part of the suites or tests
     /// (`--only`, `--tags`, suite files) keeps the usage it did not reach.
@@ -258,6 +256,25 @@ struct RunArgs {
     /// `ndjson=PATH` to a file.
     #[arg(long, value_name = "ndjson[=PATH]", value_parser = events::parse)]
     events: Option<events::EventsOut>,
+}
+
+/// Report files of `apitest run`; each falls back to `reports:` in the
+/// project config.
+#[derive(Args)]
+struct ReportArgs {
+    /// Write a `JUnit` XML report.
+    #[arg(long)]
+    junit: Option<PathBuf>,
+    /// Write a JSON report.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Write a self-contained HTML report.
+    #[arg(long)]
+    html: Option<PathBuf>,
+    /// Write a Markdown summary with Mermaid charts, for PR comments and
+    /// `$GITHUB_STEP_SUMMARY`.
+    #[arg(long)]
+    markdown: Option<PathBuf>,
 }
 
 /// `--vus` when it is not given.
@@ -280,26 +297,6 @@ struct LoadArgs {
     /// Test to use as the scenario.
     #[arg(long, short = 't')]
     test: String,
-    /// Virtual users for constant-VU and iteration runs.
-    // No clap default, so that a given flag can be told from a defaulted one
-    // (see `ignored_flags`); the help names the fallback of `executor`.
-    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
-    vus: Option<usize>,
-    /// Constant-VU duration, e.g. 30s.
-    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
-    duration: Option<String>,
-    /// Shared iteration budget instead of a duration.
-    #[arg(long)]
-    iterations: Option<u64>,
-    /// Ramping stages, e.g. "10s:20,30s:20,10s:0" (duration:target).
-    #[arg(long)]
-    stages: Option<String>,
-    /// Pass/fail criteria, e.g. "http.p95 < 300ms" (repeatable).
-    #[arg(long = "threshold")]
-    thresholds: Vec<String>,
-    /// Validate every n-th contract call.
-    #[arg(long, default_value_t = 100)]
-    validate_every: u64,
     /// Write a JSON report.
     #[arg(long)]
     json: Option<PathBuf>,
@@ -307,6 +304,36 @@ struct LoadArgs {
     /// until `apitest teardown`.
     #[arg(long)]
     keep: bool,
+    /// How the scenario runs. Last: its help heading holds for the flags after it.
+    #[command(flatten)]
+    profile: Profile,
+}
+
+/// How a load run runs: its executor, thresholds and contract sampling.
+/// `apitest load` and the Load tab of `apitest tui` share these flags.
+#[derive(Args, Clone)]
+#[command(next_help_heading = "Load profile")]
+pub(crate) struct Profile {
+    /// Virtual users for constant-VU and iteration runs.
+    // No clap default, so that a given flag can be told from a defaulted one
+    // (see `ignored_flags`); the help names the fallback of `executor`.
+    #[arg(long, help = format!("Virtual users for constant-VU and iteration runs [default: {DEFAULT_VUS}]"))]
+    pub(crate) vus: Option<usize>,
+    /// Constant-VU duration, e.g. 30s.
+    #[arg(long, help = format!("Constant-VU duration, e.g. 30s [default: {DEFAULT_DURATION}]"))]
+    pub(crate) duration: Option<String>,
+    /// Shared iteration budget instead of a duration.
+    #[arg(long)]
+    pub(crate) iterations: Option<u64>,
+    /// Ramping stages, e.g. "10s:20,30s:20,10s:0" (duration:target).
+    #[arg(long)]
+    pub(crate) stages: Option<String>,
+    /// Pass/fail criteria, e.g. "http.p95 < 300ms" (repeatable).
+    #[arg(long = "threshold")]
+    pub(crate) thresholds: Vec<String>,
+    /// Validate every n-th contract call of a load run.
+    #[arg(long, default_value_t = 100)]
+    pub(crate) validate_every: u64,
 }
 
 /// Subcommands of `apitest contract`.
@@ -715,12 +742,20 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         None => Ok(()),
     };
     let (owned, c) = (suites.clone(), cfg.clone());
+    let started = Instant::now();
     let (reports, setup, fixture_errors) = observe_run(&suites, &cfg, async move {
         let out = run_and_print(&owned, &c, setup, selected, color).await;
         let passed = out.2.is_empty() && out.0.iter().all(apitest::SuiteReport::passed);
         (out, passed)
     })
     .await;
+    // Measured here, so the report files agree with the printed summary.
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // Nothing selected: the suites already say so, a summary of zeros adds nothing.
+    if selected {
+        print_summary(&reports, wall_ms, cfg.quiet, color);
+    }
+
     for e in &fixture_errors {
         eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
     }
@@ -735,12 +770,21 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         w.finish()?;
     }
 
-    write_reports(&reports, args.junit, args.json, project.as_ref())?;
+    write_reports(&reports, wall_ms, args.reports, project.as_ref())?;
     update_lock(&cfg, &suites, &reports, partial)?;
 
     // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
     let cancelled = cfg.cancel.cut_short();
     Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// Prints the run summary of `reports` after the last suite, with the
+/// run's wall time `wall_ms`; `brief` (`--quiet`) keeps its headline only.
+fn print_summary(reports: &[apitest::SuiteReport], wall_ms: f64, brief: bool, color: bool) {
+    print!(
+        "{}",
+        apitest::RunSummary::from(reports).render(wall_ms, brief, color)
+    );
 }
 
 /// With `--update-lock`, writes the run's usage to the lockfile if the run
@@ -822,27 +866,39 @@ async fn run_and_print(
     (reports, setup, errors)
 }
 
-/// Writes the `JUnit` and JSON reports of a run, to the paths given on the
-/// command line or else the project's `reports`.
+/// Writes the `JUnit`, JSON, HTML and Markdown reports of a run, to the
+/// paths given on the command line or else the project's `reports`.
+/// `wall_ms` is the run's wall time, for the summaries in HTML and Markdown.
 fn write_reports(
     reports: &[apitest::SuiteReport],
-    junit: Option<PathBuf>,
-    json: Option<PathBuf>,
+    wall_ms: f64,
+    args: ReportArgs,
     project: Option<&ProjectConfig>,
 ) -> Result<()> {
-    let junit =
-        junit.or_else(|| project.and_then(|p| p.reports.junit.as_ref().map(|j| p.resolve(j))));
-    let json = json.or_else(|| project.and_then(|p| p.reports.json.as_ref().map(|j| p.resolve(j))));
-    if let Some(p) = junit {
-        write(&p, &junit_xml(reports))?;
-        eprintln!("wrote {}", p.display());
-    }
+    let path = |flag: Option<PathBuf>, configured: fn(&Reports) -> Option<&PathBuf>| {
+        flag.or_else(|| project.and_then(|p| configured(&p.reports).map(|f| p.resolve(f))))
+    };
+    // Renders a report only when it is asked for.
+    let emit = |path: Option<PathBuf>, render: &dyn Fn() -> Result<String>| -> Result<()> {
+        if let Some(p) = path {
+            write(&p, &render()?)?;
+            eprintln!("wrote {}", p.display());
+        }
 
-    if let Some(p) = json {
-        write(&p, &serde_json::to_string_pretty(reports)?)?;
-        eprintln!("wrote {}", p.display());
-    }
-
+        Ok(())
+    };
+    emit(path(args.junit, |r| r.junit.as_ref()), &|| {
+        Ok(junit_xml(reports))
+    })?;
+    emit(path(args.json, |r| r.json.as_ref()), &|| {
+        Ok(serde_json::to_string_pretty(reports)?)
+    })?;
+    emit(path(args.html, |r| r.html.as_ref()), &|| {
+        Ok(html_report(reports, wall_ms))
+    })?;
+    emit(path(args.markdown, |r| r.markdown.as_ref()), &|| {
+        Ok(markdown_report(reports, wall_ms))
+    })?;
     Ok(())
 }
 
@@ -884,13 +940,13 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
     cfg.check_variables()?;
-    cfg.validate_every = args.validate_every;
+    cfg.validate_every = args.profile.validate_every;
     cfg.quiet = true;
     // A load run never asks: a `pause:` step in setup stops it, one in teardown is passed over.
     cfg.interactive = InteractivePolicy::Skip;
 
-    let mut scenario = Scenario::new(&args.test, executor(&args)?);
-    for t in &args.thresholds {
+    let mut scenario = Scenario::new(&args.test, executor(&args.profile)?);
+    for t in &args.profile.thresholds {
         scenario.thresholds.push(Threshold::parse(t)?);
     }
 
@@ -946,7 +1002,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
 /// Chooses the executor: `--stages` wins over `--iterations`, which wins over
 /// a constant-VU `--duration`. Flags the chosen executor does not read are
 /// named on stderr (see [`ignored_flags`]).
-fn executor(args: &LoadArgs) -> Result<Executor> {
+pub(crate) fn executor(args: &Profile) -> Result<Executor> {
     let ignored = ignored_flags(args);
     if !ignored.is_empty() {
         let by = if args.stages.is_some() {
@@ -979,7 +1035,7 @@ fn executor(args: &LoadArgs) -> Result<Executor> {
 
 /// The executor flags that were given but have no effect: next to `--stages`
 /// all the others, next to `--iterations` the `--duration`.
-fn ignored_flags(args: &LoadArgs) -> Vec<&'static str> {
+fn ignored_flags(args: &Profile) -> Vec<&'static str> {
     let given = [
         ("--vus", args.vus.is_some() && args.stages.is_some()),
         (
@@ -1188,45 +1244,43 @@ mod tests {
             "other",
         ]);
 
-        assert_eq!(args.duration.as_deref(), Some("2m"));
-        assert_eq!(args.vus, Some(50));
+        assert_eq!(args.profile.duration.as_deref(), Some("2m"));
+        assert_eq!(args.profile.vus, Some(50));
         assert_eq!(args.test, "other");
         assert_eq!(
-            args.thresholds,
+            args.profile.thresholds,
             ["http.p95 < 1s", "iterations.error_rate < 1%"]
         );
     }
 
     #[test]
     fn executor_flags_without_effect_are_named() {
-        assert_eq!(super::ignored_flags(&load_args(&[])), [""; 0]);
+        assert_eq!(super::ignored_flags(&load_args(&[]).profile), [""; 0]);
         assert_eq!(
-            super::ignored_flags(&load_args(&["--vus", "5", "--duration", "1m"])),
+            super::ignored_flags(&load_args(&["--vus", "5", "--duration", "1m"]).profile),
             [""; 0]
         );
         // Iterations run on the VUs, but not for a duration.
         assert_eq!(
-            super::ignored_flags(&load_args(&[
-                "--vus",
-                "5",
-                "--iterations",
-                "9",
-                "--duration",
-                "1m"
-            ])),
+            super::ignored_flags(
+                &load_args(&["--vus", "5", "--iterations", "9", "--duration", "1m"]).profile
+            ),
             ["--duration"]
         );
         assert_eq!(
-            super::ignored_flags(&load_args(&[
-                "--stages",
-                "1s:2",
-                "--vus",
-                "5",
-                "--iterations",
-                "9",
-                "--duration",
-                "1m"
-            ])),
+            super::ignored_flags(
+                &load_args(&[
+                    "--stages",
+                    "1s:2",
+                    "--vus",
+                    "5",
+                    "--iterations",
+                    "9",
+                    "--duration",
+                    "1m"
+                ])
+                .profile
+            ),
             ["--vus", "--iterations", "--duration"]
         );
     }

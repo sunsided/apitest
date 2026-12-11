@@ -150,12 +150,16 @@ pub struct RequestEvent {
     pub capture: Option<Capture>,
 }
 
-/// Load-test aggregates of one second.
+/// Load-test aggregates of one scenario so far, sent about once a second
+/// while it runs and once more when it ended.
 ///
-/// Reserved for `load`, which does not send them yet.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// The counters and statistics are cumulative since the scenario started.
+/// The last tick of a scenario carries the same statistics as its
+/// [`ScenarioReport`](crate::load::ScenarioReport). A consumer gets the
+/// throughput of one interval from the difference of two ticks' counts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoadSnapshot {
-    /// Time since the load run started.
+    /// Time since the scenario started.
     pub elapsed_ms: f64,
     /// HTTP requests sent so far.
     pub requests: u64,
@@ -165,6 +169,49 @@ pub struct LoadSnapshot {
     pub iterations: u64,
     /// Iterations that failed so far.
     pub failed_iterations: u64,
+    /// The scenario's name; empty from a stream written before the field
+    /// existed.
+    #[serde(default)]
+    pub scenario: String,
+    /// Statistics of the HTTP requests so far; all zero from a stream
+    /// written before the field existed.
+    #[serde(default)]
+    pub http_stats: Stats,
+    /// Statistics of the iterations so far; all zero from a stream written
+    /// before the field existed.
+    #[serde(default)]
+    pub iteration_stats: Stats,
+    /// Up to five distinct iteration error messages so far.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// Summary statistics of one metric group of a load scenario (HTTP
+/// requests or iterations), as in a [`LoadSnapshot`] and the load report.
+///
+/// All latencies are in milliseconds, derived from a microsecond histogram.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Number of recorded events.
+    pub count: u64,
+    /// Number of failed events (`failed <= count`).
+    pub failed: u64,
+    /// `failed / count` as a fraction in `0.0..=1.0`; `0.0` when nothing was recorded.
+    pub error_rate: f64,
+    /// Events per second of scenario wall-clock time.
+    pub rate_per_s: f64,
+    /// Mean latency in milliseconds.
+    pub mean_ms: f64,
+    /// Median latency in milliseconds.
+    pub p50_ms: f64,
+    /// 90th percentile latency in milliseconds.
+    pub p90_ms: f64,
+    /// 95th percentile latency in milliseconds.
+    pub p95_ms: f64,
+    /// 99th percentile latency in milliseconds.
+    pub p99_ms: f64,
+    /// Highest recorded latency in milliseconds.
+    pub max_ms: f64,
 }
 
 /// How a run ended. Serialized as `{"status": "passed"}`, ...,
@@ -315,7 +362,8 @@ pub enum Event {
         /// The setup error's cause chain, which the report does not serialize.
         setup_chain: Vec<String>,
     },
-    /// Load-test aggregates, once per second during `load`.
+    /// Load-test aggregates of a scenario, about once a second during a
+    /// load run and once more when the scenario ended.
     LoadTick(LoadSnapshot),
     /// Events the sink did not queue so far, cumulative since `RunStarted`.
     Dropped {
@@ -414,6 +462,9 @@ impl Event {
                 outcome: RunOutcome::Crashed { message },
                 ..
             } => vec![message],
+            Event::LoadTick(s) => std::iter::once(&mut s.scenario)
+                .chain(&mut s.errors)
+                .collect(),
             _ => vec![],
         }
     }

@@ -13,7 +13,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-apitest = { workspace = true, features = ["diagnostics"] }
+apitest = { workspace = true, features = ["diagnostics", "load"] }
 anyhow.workspace = true
 hdrhistogram = { version = "7.6", default-features = false }
 notify = "8"

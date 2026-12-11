@@ -10,11 +10,13 @@
 pub(crate) mod send;
 pub(crate) mod step;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Redactor;
 use apitest::call::summary::{hide, is_sensitive};
@@ -165,6 +167,8 @@ pub(crate) struct CallTab {
     /// The call in flight: since when, its label and the form it was
     /// sent from.
     pub(crate) sending: Option<(Instant, String, Form)>,
+    /// The task of the call in flight.
+    pub(crate) task: Option<JoinHandle<Outcome>>,
     /// The calls so far, oldest first.
     pub(crate) history: Vec<Entry>,
     /// The call whose response is shown, an index into `history`.
@@ -173,6 +177,11 @@ pub(crate) struct CallTab {
     pub(crate) folds: Folds,
     /// The selected row of the history, newest first.
     pub(crate) history_row: usize,
+    /// The first history row shown; drawing keeps the selection in view.
+    pub(crate) history_top: Cell<usize>,
+    /// The first response line shown; drawing keeps the selected body row
+    /// in view.
+    pub(crate) response_top: Cell<usize>,
     /// Masks what the tab shows; the run configuration's.
     pub(crate) redactor: Redactor,
     /// The suites `S` can save to, by name, and their files: those loaded
@@ -343,6 +352,21 @@ impl CallTab {
         self.form.headers.retain(|h| !h.trim().is_empty());
     }
 
+    /// Stops the call in flight, if any; it goes nowhere.
+    pub(crate) fn cancel(&mut self) {
+        self.sending = None;
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+
+    /// The task of the call in flight ended: with its outcome, or with a
+    /// panic, whose message may quote what was sent and is not shown.
+    pub(crate) fn ended(&mut self, task: Result<Outcome, JoinError>) {
+        self.task = None;
+        self.received(task.unwrap_or_else(|_| Err("the call panicked".into())));
+    }
+
     /// The call in flight ended with `outcome`: it goes to the history and
     /// shows.
     pub(crate) fn received(&mut self, outcome: Outcome) {
@@ -361,6 +385,7 @@ impl CallTab {
         self.shown = Some(self.history.len() - 1);
         self.history_row = 0;
         self.folds = Folds::default();
+        self.response_top.set(0);
     }
 
     /// Header row `text` as shown: a credential by its name
@@ -379,8 +404,10 @@ impl CallTab {
     /// A query (`a=1&token=x`) as shown: the values of credentials by
     /// their name hidden, and the rest masked.
     pub(crate) fn shown_query(&self, query: &str) -> String {
+        // Judged by the key as sent, decoded: `access%5Ftoken` is `access_token`.
+        let decoded = |k: &str| path_query(&format!("/?{k}=")).pop().map(|(k, _)| k);
         let pairs = query.split('&').map(|pair| match pair.split_once('=') {
-            Some((k, _)) if is_sensitive(k) => format!("{k}=***"),
+            Some((k, _)) if decoded(k).is_some_and(|k| is_sensitive(&k)) => format!("{k}=***"),
             _ => pair.to_string(),
         });
         self.redactor.redact(&pairs.collect::<Vec<_>>().join("&"))
@@ -420,9 +447,8 @@ impl App {
             (KeyCode::Char('s'), _) => return Some(self.send()),
             (KeyCode::Char('S'), _) => self.save_step(),
             (KeyCode::Esc, _) if self.call.sending.is_some() => {
-                self.call.sending = None;
+                self.call.cancel();
                 self.notice = Some("call cancelled".into());
-                return Some(Action::CancelCall);
             }
             (_, Pane::Form) => return self.form_key(key),
             (_, Pane::Response) => return self.response_key(key),
@@ -508,6 +534,7 @@ impl App {
                 call.form = call.history[at].form.clone();
                 call.shown = Some(at);
                 call.folds = Folds::default();
+                call.response_top.set(0);
             }
             _ => return None,
         }
@@ -747,7 +774,7 @@ mod tests {
             app.notice.as_deref(),
             Some("a call is in progress; Esc cancels it")
         );
-        assert_eq!(app.on_key(KeyEvent::from(KeyCode::Esc)), Action::CancelCall);
+        assert_eq!(app.on_key(KeyEvent::from(KeyCode::Esc)), Action::None);
         app.call.received(Err("late".into()));
         assert!(app.call.history.is_empty());
 
