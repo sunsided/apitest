@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/sunsided/apitest/compare/v0.2.0...v0.2.1) - 2026-12-11
+
+### Changed
+
+- Show the slowest tests by name in the Markdown report ([#220](https://github.com/sunsided/apitest/pull/220))
+
+### Fixed
+
+- Fix a race in the outlives-cargo kill test ([#221](https://github.com/sunsided/apitest/pull/221))
+
 ## [0.2.0](https://github.com/sunsided/apitest/releases/tag/v0.2.0) - 2026-12-11
 
 ### Added
