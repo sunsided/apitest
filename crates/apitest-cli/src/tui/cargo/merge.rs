@@ -220,7 +220,7 @@ impl Merge {
             return vec![];
         };
         if !self.build.is_empty() {
-            *fingerprint = salted(fingerprint, &self.build);
+            *fingerprint = with_build(fingerprint, &self.build);
             fingerprint_inputs.extend(self.build.iter().cloned());
         }
         let c = self.conns.entry(conn).or_default();
@@ -570,16 +570,13 @@ fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
     events
 }
 
-/// The ids of the tests `events` finished, in order, for the tests.
 /// `fingerprint` with `build` folded in: SHA-256 over both, as hex.
 ///
 /// # Cryptography note
 ///
-/// As for the process's own fingerprint, the hash only tells runs with
-/// the same measuring conditions apart and protects nothing; the build
-/// flags hold no secret. SHA-256 keeps a sufficient margin against
-/// Grover's algorithm, so it stays adequate once quantum computers arrive.
-fn salted(fingerprint: &str, build: &[(String, String)]) -> String {
+/// A fingerprint, not a protection: it only tells runs with the same
+/// measuring conditions apart, and the build flags hold no secret.
+fn with_build(fingerprint: &str, build: &[(String, String)]) -> String {
     use std::fmt::Write as _;
 
     let mut text = format!("{fingerprint}\n");
@@ -594,6 +591,7 @@ fn salted(fingerprint: &str, build: &[(String, String)]) -> String {
     })
 }
 
+/// The ids of the tests `events` finished, in order, for the tests.
 #[cfg(test)]
 fn finished_ids(events: &[Event]) -> Vec<String> {
     events

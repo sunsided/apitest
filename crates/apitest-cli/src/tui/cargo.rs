@@ -382,7 +382,9 @@ pub(crate) struct Listed {
     filtered: bool,
 }
 
-/// What a merged run's file records besides its events.
+/// What a merged run's file records besides its events. Only a
+/// `--cargo` run has one, so [`Record::apply`] sets the cargo-only fields
+/// unconditionally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     /// The merge's findings.

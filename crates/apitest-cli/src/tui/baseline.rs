@@ -277,7 +277,11 @@ fn why_none(earlier: &[&RunFile], basis: &Basis, shown: &Shown) -> String {
     }
 
     if !earlier.iter().any(|r| basis.covers(r)) {
-        return "suite set changed".into();
+        return match basis.mode {
+            Mode::InProcess => "suite set changed",
+            Mode::Cargo => "compiled tests changed",
+        }
+        .into();
     }
 
     let Some(full) = earlier.iter().rev().find(|r| unusable(r, basis).is_none()) else {
@@ -658,6 +662,11 @@ pub(crate) mod tests {
             Baselines::of(&runs(files), basis, &live(&now)).label
         };
         assert_eq!(label(vec![built(&|_| {})], &cargo), "vs median of 1");
+        let other = built(&|r| r.compiled = BTreeSet::from(["x".to_string()]));
+        assert_eq!(
+            label(vec![other], &cargo),
+            "no baseline · compiled tests changed"
+        );
         let flagged = built(&|r| {
             r.rustflags_env = BTreeMap::from([("RUSTFLAGS".into(), "-Ctarget-cpu=native".into())]);
         });
