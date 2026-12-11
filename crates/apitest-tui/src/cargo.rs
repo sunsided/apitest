@@ -15,7 +15,8 @@
 //! The run ends when cargo exits and every connection closed, or 2 s
 //! after cargo exited; then the merge sends the combined suites and
 //! `RunFinished`, and the run task hands back what the run's file records
-//! besides ([`Record`]).
+//! besides ([`Record`]). [`run_headless`] runs the same without the UI,
+//! for `cargo apitest run`.
 
 mod listen;
 mod merge;
@@ -254,7 +255,7 @@ pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
     let (program, invocations) = (cargo.program.clone(), cargo.invocations(select));
     let (socket_dir, c) = (cargo.socket_dir.clone(), cancel.clone());
     let task = tokio::spawn(async move {
-        let facts = follow(&program, invocations, socket_dir, &c, &tx).await;
+        let (facts, _) = follow(&program, invocations, socket_dir, &c, &tx).await;
         Done {
             cargo: Some(Record { facts, selection }),
             ..Done::default()
@@ -267,19 +268,40 @@ pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
     }
 }
 
+/// Runs every test `cargo` selects without the UI, as the UI's run does:
+/// binds the listener, runs cargo, and merges what the test processes
+/// send. Returns the merged events in order, and the last lines cargo and
+/// its processes printed. Without a test process the events are those of
+/// a failed `[cargo]::build` test if cargo failed, else none. Cancelling
+/// `cancel` interrupts cargo.
+pub async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>, Vec<String>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let invocations = cargo.invocations(&Selection::All);
+    let socket_dir = cargo.socket_dir.clone();
+    let (_, output) = follow(&cargo.program, invocations, socket_dir, cancel, &tx).await;
+    drop(tx);
+    let mut events = vec![];
+    while let Some(e) = rx.recv().await {
+        events.push(e);
+    }
+
+    (events, output)
+}
+
 /// What a connection's reader sends: an event, or `None` once it closed.
 type Msg = (usize, Option<Event>);
 
 /// The run itself: listens, runs `invocations` of `program` one after the
 /// other until one is cancelled, sends the merged events to `tx`, and
-/// returns what the run's file records besides.
+/// returns what the run's file records besides and the last lines of
+/// output.
 async fn follow(
     program: &OsString,
     invocations: Vec<Vec<String>>,
     socket_dir: Option<PathBuf>,
     cancel: &Cancel,
     tx: &mpsc::UnboundedSender<Event>,
-) -> Facts {
+) -> (Facts, Vec<String>) {
     let started = Instant::now();
     let output = Output::default();
     let listener = match Listener::bind(socket_dir) {
@@ -329,15 +351,16 @@ async fn follow(
         run.send(events);
     }
 
+    let lines = output.take();
     let exit = Exit {
         cancelled: run.cancelled,
         failed: failed && !run.cancelled,
-        output: output.take(),
+        output: lines.clone(),
     };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let (events, facts) = std::mem::take(&mut run.merge).finish(exit, ms);
     run.send(events);
-    facts
+    (facts, lines)
 }
 
 /// The state of a run while it follows its processes.
@@ -615,6 +638,39 @@ pub(crate) mod tests {
             if line.starts_with("listening for the test processes failed"))));
         assert!(!events.iter().any(|e| matches!(e, Event::Log { line, .. }
             if line.contains("no-such-cargo"))));
+        assert!(matches!(
+            events.last(),
+            Some(Event::RunFinished {
+                outcome: apitest::events::RunOutcome::Failed,
+                ..
+            })
+        ));
+    }
+
+    /// A headless run with [`TEST_PROCESS`] in cargo's place returns the
+    /// merged events: the suite's report and a failed `RunFinished`.
+    #[tokio::test]
+    async fn a_headless_run_returns_the_merged_events() {
+        let sockets = tempfile::tempdir().unwrap();
+        let c = Cargo {
+            program: std::env::current_exe().unwrap().into(),
+            subcommand: vec![],
+            targets: vec![],
+            args: vec![TEST_PROCESS.into(), "--exact".into()],
+            test_args: vec![],
+            socket_dir: cfg!(unix).then(|| sockets.path().to_path_buf()),
+        };
+        let (events, _) = run_headless(&c, &Cancel::default()).await;
+
+        let suites: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::SuiteFinished { report, .. } => Some(report),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(suites.len(), 1, "{events:?}");
+        assert_eq!(suites[0].tests.len(), 2);
         assert!(matches!(
             events.last(),
             Some(Event::RunFinished {
