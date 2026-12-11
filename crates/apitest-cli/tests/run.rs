@@ -561,3 +561,55 @@ fn run_summary_follows_the_last_suite() {
         .collect();
     assert_eq!(tail.len(), 1, "{out}");
 }
+
+/// `--markdown` and `reports.html` write both summaries from the redacted
+/// reports: the failure is there with its secret masked, and the odd test
+/// name is escaped in each.
+#[test]
+fn html_and_markdown_reports_are_escaped_and_redacted() {
+    let p = project("html-md");
+    std::fs::write(
+        p.0.join("apitest.nova"),
+        "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\nsuites:\n  - leak.rhai\n\
+         reports:\n  html: out/report.html\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("leak.rhai"),
+        r#"
+        let s = suite("leak");
+        s.test("<script> | `x`", |cx| { throw "denied for " + cx.env("KEY") + "\nsecond line"; });
+        s.test("passes", |cx| {});
+        s
+        "#,
+    )
+    .unwrap();
+
+    let o = apitest_run(
+        &p.0,
+        &["--var", "KEY=k-secret-123", "--markdown", "out/summary.md"],
+    );
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+
+    let read = |f: &str| std::fs::read_to_string(p.0.join("out").join(f)).unwrap();
+    let (html, md) = (read("report.html"), read("summary.md"));
+    for text in [&html, &md] {
+        assert!(!text.contains("k-secret-123"), "{text}");
+    }
+
+    assert!(html.contains("denied for ***"), "{html}");
+    assert!(md.contains("denied for \\*\\*\\*"), "{md}");
+
+    assert!(
+        html.contains("&lt;script&gt; | `x`") && !html.contains("<script"),
+        "{html}"
+    );
+    assert!(md.starts_with("## apitest: failed\n"), "{md}");
+    assert!(
+        md.contains("- **leak::\\<script\\> \\| \\`x\\`**: "),
+        "{md}"
+    );
+    assert!(!md.contains("second line"), "{md}");
+    assert!(md.contains("xychart-beta horizontal"), "{md}");
+}

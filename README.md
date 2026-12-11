@@ -18,7 +18,7 @@ API testing and load testing in Rust, with:
 - **Functional and load runs from the same tests.** Any test can be a load scenario: constant VUs, a shared iteration budget, or ramping stages. You get HDR latency histograms and k6-style thresholds (`http.p95 < 300ms`).
 - **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @apitest/cli`.
 - **In-process servers over real TCP.** `TestServer::axum(router)` (or `TestServer::spawn` for any framework) serves your app on an ephemeral port. Tests go through the whole ingress path: socket, HTTP, middleware, routing, extractors. Handlers are never called directly.
-- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON. Contract drift and suite setup/teardown failures show up as their own test cases.
+- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary with Mermaid charts for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
 - **NOVA for config.** `apitest.nova` (project config) and `apitest.lock.nova` use [NOVA](https://novafile.dev/), with schemas in [`crates/apitest/schemas/`](https://github.com/sunsided/apitest/tree/main/crates/apitest/schemas) (`apitest-config.novs`, `apitest-lock.novs`). Both files are validated against them on load, with every issue reported by path. OpenAPI documents stay YAML/JSON because that's their standard format.
 
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
@@ -1152,6 +1152,42 @@ Summary: 42 tests (40 passed, 1 failed, 1 skipped) in 12.40 s (tests 20.10 s, pa
 ```
 
 The headline gives the counts over all suites and the run's wall time, from the run fixtures' setup to their teardown (the `setup:` and `teardown:` steps of `apitest.nova` are not part of it). In parentheses follow the summed test time when it differs from the wall time (tests running in parallel), and the time tests spent waiting for a person at a [pause](https://github.com/sunsided/apitest#interactive-runs). Test times leave that waiting out: the mean, the standard deviation and the up to five slowest tests use `duration_ms - paused_ms`, so a test that waited for an answer does not top the list. Skipped tests never ran and count in no time. The standard deviation is the population one, over the tests that ran; with a single test, no `±` is shown. Ties keep run order. `--quiet` keeps the headline only, and `--color` applies as for the suite lines. The figures come from `apitest::RunSummary::from(&reports[..])`; the JSON report does not carry them yet, since its top level is the array of suites.
+
+### HTML and Markdown reports
+
+Besides `--junit` and `--json`, `apitest run` writes two reports for people. Both are built from the same masked reports as `--json`, so all formats agree, and neither holds response bodies.
+
+- `--html report.html` (or `reports.html` in `apitest.nova`): one self-contained page with no scripts, fonts or network fetches. It shows the run summary, the slowest tests as bars, and every suite and test with its outcome, duration, steps and failure messages. Suites and tests collapse with `<details>`, and failed ones start open.
+- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a Mermaid pie chart, and each failure with the first line of its message. GitHub renders the charts in pull-request comments and in the job summary.
+
+```text
+reports:
+  junit: ../target/apitest/junit.xml
+  html: ../target/apitest/report.html
+  markdown: ../target/apitest/summary.md
+```
+
+The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup, code or math, and chart labels lose their quotes, backticks and line breaks. A test name that starts with `@` can still mention a GitHub user when the summary is posted as a comment.
+
+apitest only writes the file. To show it in a GitHub Actions run, append it to the job summary, and to post it on the pull request, use `gh pr comment`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+steps:
+  - run: apitest run --markdown summary.md
+  - name: Show the summary
+    if: ${{ !cancelled() }}
+    run: cat summary.md >> "$GITHUB_STEP_SUMMARY"
+  - name: Comment on the pull request
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    run: gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --body-file summary.md
+```
+
+The `if:` lines matter: a failed run exits 1, and that is when the summary is most useful.
 
 ### Cancelling a run
 
