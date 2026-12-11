@@ -130,6 +130,24 @@ fn apitest_setup_leaves_the_setup_for_later_runs() {
     assert!(p.has_state());
 }
 
+/// `apitest setup` refuses to start while a declared variable is missing:
+/// exit 2 with the hint, and no step runs.
+#[test]
+fn apitest_setup_needs_the_required_variables() {
+    let config =
+        format!("requires:\n  vars: [SEED_TOKEN_APITEST]\n  hint: \"run task seed\"\n{STEPS}");
+    let p = project("setup-requires", &config);
+
+    let o = apitest(&p.0, &["setup"]);
+    assert_eq!(o.status.code(), Some(2), "{}", output(&o));
+    let out = output(&o);
+    assert!(
+        out.contains("missing required variables: SEED_TOKEN_APITEST; hint: run task seed"),
+        "{out}"
+    );
+    assert!(p.log().is_empty() && !p.has_state());
+}
+
 /// Records a run that never reached its teardown, whose teardown logs `stale`.
 fn abort_a_run(p: &Project) {
     std::fs::create_dir_all(p.0.join(".apitest")).unwrap();
