@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Sets the version of @apitest/cli and of all its platform optionalDependencies.
+// Sets the version of @sunsided/apitest and of all its platform optionalDependencies.
 //   node npm/scripts/set-version.mjs 0.3.1      (e.g. from a v0.3.1 git tag)
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -16,4 +16,4 @@ const pkg = JSON.parse(readFileSync(file, "utf8"));
 pkg.version = version;
 for (const dep of Object.keys(pkg.optionalDependencies ?? {})) pkg.optionalDependencies[dep] = version;
 writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
-console.log(`@apitest/cli → ${version}`);
+console.log(`@sunsided/apitest → ${version}`);

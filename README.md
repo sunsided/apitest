@@ -16,7 +16,7 @@ API testing and load testing in Rust, with:
 - **Contract pinning.** Suites bind to a checked-in OpenAPI document via `operationId`. Requests and responses are validated against it. Before any test runs, the service's *live* spec is diffed against the pin, limited to the operations and fields the suites actually use (recorded in `apitest.lock.nova`). Instead of, or besides, the live spec you can pick named comparison specs (files or URLs, e.g. what dev, QA and prod run, or your local branch), so the check doesn't need a running service. Incompatible changes fail loudly, reported per target.
 - **One core, five frontends.** Suites can be written in **Rust, Rhai, JavaScript (QuickJS) or Python**, or as **Gherkin `.feature` files** with a generic step library. Every frontend gets the same semantics and the same runner, and the scripting ones the same `cx` API. Fixture values are JSON, so a Rust fixture can feed a JS test.
 - **Functional and load runs from the same tests.** Any test can be a load scenario: constant VUs, a shared iteration budget, or ramping stages. You get HDR latency histograms and k6-style thresholds (`http.p95 < 300ms`).
-- **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @apitest/cli`.
+- **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @sunsided/apitest`.
 - **In-process servers over real TCP.** `TestServer::axum(router)` (or `TestServer::spawn` for any framework) serves your app on an ephemeral port. Tests go through the whole ingress path: socket, HTTP, middleware, routing, extractors. Handlers are never called directly.
 - **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary with Mermaid charts for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
 - **NOVA for config.** `apitest.nova` (project config) and `apitest.lock.nova` use [NOVA](https://novafile.dev/), with schemas in [`crates/apitest/schemas/`](https://github.com/sunsided/apitest/tree/main/crates/apitest/schemas) (`apitest-config.novs`, `apitest-lock.novs`). Both files are validated against them on load, with every issue reported by path. OpenAPI documents stay YAML/JSON because that's their standard format.
@@ -81,7 +81,7 @@ crates/apitest      the library
 crates/apitest-macros  #[apitest::test], #[apitest::fixture], #[apitest::suite]
 crates/apitest-cli  the `apitest` binary (clap); depends on apitest with rhai, js, cucumber, load, diagnostics
 crates/apitest-py   pyo3 extension (`apitest._native`) + the `apitest` Python package (maturin)
-npm/                @apitest/cli: launcher + per-platform binary packages + TypeScript types for JS suites
+npm/                @sunsided/apitest: launcher + per-platform binary packages + TypeScript types for JS suites
 demo/               billing service specs (v1.0 pinned, v1.1 compatible, v2.0 breaking), suites in Rhai/JS/Gherkin, apitest.nova
 ```
 
@@ -1404,7 +1404,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 
 ## npm
 
-`npx @apitest/cli run suites/` or `npm i -D @apitest/cli`. It's the native binary, delivered the way esbuild, Biome and SWC do it: a launcher package plus per-platform packages selected through `optionalDependencies` (`os`/`cpu`/`libc`), with no postinstall script and no download at runtime. It also ships `types/index.d.ts`, so JS suites get autocompletion and type checking (`// @ts-check` + `/// <reference types="@apitest/cli" />`). Suites still run in QuickJS, not Node. Details, local testing and the release flow are in [`npm/README.md`](https://github.com/sunsided/apitest/blob/main/npm/README.md). The `@apitest` npm scope still needs to be claimed (`apitest` on npm is someone else's package).
+`npx @sunsided/apitest run suites/` or `npm i -D @sunsided/apitest`. It's the native binary, delivered the way esbuild, Biome and SWC do it: a launcher package plus per-platform packages selected through `optionalDependencies` (`os`/`cpu`/`libc`), with no postinstall script and no download at runtime. It also ships `types/index.d.ts`, so JS suites get autocompletion and type checking (`// @ts-check` + `/// <reference types="@sunsided/apitest" />`). Suites still run in QuickJS, not Node. Details, local testing and the release flow are in [`npm/README.md`](https://github.com/sunsided/apitest/blob/main/npm/README.md).
 
 ## Open questions / next steps
 

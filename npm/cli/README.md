@@ -1,11 +1,11 @@
-# @apitest/cli
+# @sunsided/apitest
 
 API tests, load tests and OpenAPI contract pinning: the native `apitest` binary
 plus TypeScript types for JavaScript suites.
 
 ```bash
-npx @apitest/cli run suites/billing.js --base-url http://localhost:8080
-npm i -D @apitest/cli    # pin the version in package.json / package-lock.json
+npx @sunsided/apitest run suites/billing.js --base-url http://localhost:8080
+npm i -D @sunsided/apitest    # pin the version in package.json / package-lock.json
 ```
 
 Only the binary for your platform is installed (via `optionalDependencies`); there
@@ -16,7 +16,7 @@ your own build.
 
 ```js
 // @ts-check
-/// <reference types="@apitest/cli" />
+/// <reference types="@sunsided/apitest" />
 const s = suite("billing");
 s.test("health", (cx) => { cx.http("GET", "/health").expect(200); });
 ```
@@ -27,6 +27,6 @@ synchronously (like k6): no `require`, no npm packages, no Node built-ins.
 ## Programmatic use
 
 ```js
-const { binaryPath } = require("@apitest/cli");
+const { binaryPath } = require("@sunsided/apitest");
 require("node:child_process").execFileSync(binaryPath(), ["run"], { stdio: "inherit" });
 ```
