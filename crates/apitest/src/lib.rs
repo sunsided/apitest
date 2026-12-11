@@ -79,7 +79,7 @@ pub use context::{Ctx, Scope};
 pub use contract::{Compat, Contract};
 pub use http::{RequestOpts, Response};
 pub use redact::Redactor;
-pub use report::{Outcome, SuiteReport, TestReport};
+pub use report::{Outcome, RunSummary, SlowTest, SuiteReport, TestReport};
 pub use runner::{Cancel, RunConfig, Selection, run_suite, run_suites};
 pub use serve::TestServer;
 pub use suite::{Concurrency, Suite, TestOpts};

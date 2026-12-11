@@ -20,6 +20,7 @@ mod vars;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, ColorChoice, Parser, Subcommand};
@@ -715,12 +716,18 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         None => Ok(()),
     };
     let (owned, c) = (suites.clone(), cfg.clone());
+    let started = Instant::now();
     let (reports, setup, fixture_errors) = observe_run(&suites, &cfg, async move {
         let out = run_and_print(&owned, &c, setup, selected, color).await;
         let passed = out.2.is_empty() && out.0.iter().all(apitest::SuiteReport::passed);
         (out, passed)
     })
     .await;
+    // Nothing selected: the suites already say so, a summary of zeros adds nothing.
+    if selected {
+        print_summary(&reports, started, cfg.quiet, color);
+    }
+
     for e in &fixture_errors {
         eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
     }
@@ -741,6 +748,16 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
     let cancelled = cfg.cancel.cut_short();
     Ok(torn_down && !cancelled && reports.iter().all(apitest::SuiteReport::passed))
+}
+
+/// Prints the run summary of `reports` after the last suite, with the wall
+/// time since `started`; `brief` (`--quiet`) keeps its headline only.
+fn print_summary(reports: &[apitest::SuiteReport], started: Instant, brief: bool, color: bool) {
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    print!(
+        "{}",
+        apitest::RunSummary::from(reports).render(wall_ms, brief, color)
+    );
 }
 
 /// With `--update-lock`, writes the run's usage to the lockfile if the run
