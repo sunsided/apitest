@@ -6,6 +6,7 @@
 //! `apitest contract check` calls, masked by the run. A watch-mode reload
 //! reruns, so its check replaces the shown one.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -125,6 +126,8 @@ pub(crate) struct Contracts {
     pub(crate) problems: Vec<String>,
     /// The selected row.
     pub(crate) row: usize,
+    /// The first shown row of the matrix; updated while drawing.
+    pub(crate) top: Cell<usize>,
     /// The selected target.
     pub(crate) col: usize,
     /// How far the detail pane is scrolled.

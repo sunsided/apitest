@@ -127,7 +127,7 @@ mod tests {
             .collect();
         let shown = rows.join("\n");
         for want in [
-            " apitest   Run   Call   Contracts  [Env]",
+            " apitest   Run   Call   Contracts   Load  [Env]",
             "NOPE_APITEST (used by actors.b.auth.token)",
             "│NOPE_APITEST  (missing)",
             "│PW_APITEST    ***        --var",

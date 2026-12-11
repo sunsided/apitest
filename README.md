@@ -18,7 +18,7 @@ API testing and load testing in Rust, with:
 - **Functional and load runs from the same tests.** Any test can be a load scenario: constant VUs, a shared iteration budget, or ramping stages. You get HDR latency histograms and k6-style thresholds (`http.p95 < 300ms`).
 - **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @apitest/cli`.
 - **In-process servers over real TCP.** `TestServer::axum(router)` (or `TestServer::spawn` for any framework) serves your app on an ephemeral port. Tests go through the whole ingress path: socket, HTTP, middleware, routing, extractors. Handlers are never called directly.
-- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON. Contract drift and suite setup/teardown failures show up as their own test cases.
+- **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary with Mermaid charts for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
 - **NOVA for config.** `apitest.nova` (project config) and `apitest.lock.nova` use [NOVA](https://novafile.dev/), with schemas in [`crates/apitest/schemas/`](https://github.com/sunsided/apitest/tree/main/crates/apitest/schemas) (`apitest-config.novs`, `apitest-lock.novs`). Both files are validated against them on load, with every issue reported by path. OpenAPI documents stay YAML/JSON because that's their standard format.
 
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
@@ -1138,9 +1138,60 @@ Suite names must be unique. Reports, `JUnit`, the event stream, harness ids (`su
 
 Exit codes: 0 passed, 1 tests or thresholds failed or the run was cancelled, 2 usage or config error, 130 after a second Ctrl-C.
 
+### Run summary
+
+After the last suite, `apitest run` prints a summary of the whole run:
+
+```text
+Summary: 42 tests (40 passed, 1 failed, 1 skipped) in 12.40 s (tests 20.10 s, paused 41.00 s)
+  per test: 490 ms ± 154 ms
+  slowest:
+    1.   2.10 s  billing::refund settles after the webhook
+    2.   1.84 s  signup::confirm email link
+    3.   920 ms  billing::create and fetch invoice
+```
+
+The headline gives the counts over all suites and the run's wall time, from the run fixtures' setup to their teardown (the `setup:` and `teardown:` steps of `apitest.nova` are not part of it). In parentheses follow the summed test time when it differs from the wall time (tests running in parallel), and the time tests spent waiting for a person at a [pause](https://github.com/sunsided/apitest#interactive-runs). Test times leave that waiting out: the mean, the standard deviation and the up to five slowest tests use `duration_ms - paused_ms`, so a test that waited for an answer does not top the list. Skipped tests never ran and count in no time. The standard deviation is the population one, over the tests that ran; with a single test, no `±` is shown. Ties keep run order. `--quiet` keeps the headline only, and `--color` applies as for the suite lines. The figures come from `apitest::RunSummary::from(&reports[..])`; the JSON report does not carry them yet, since its top level is the array of suites.
+
+### HTML and Markdown reports
+
+Besides `--junit` and `--json`, `apitest run` writes two reports for people. Both are built from the same masked reports as `--json`, so all formats agree, and neither holds response bodies.
+
+- `--html report.html` (or `reports.html` in `apitest.nova`): one self-contained page with no scripts, fonts or network fetches. It shows the run summary, the slowest tests as bars, and every suite and test with its outcome, duration, steps and failure messages. Suites and tests collapse with `<details>`, and failed ones start open.
+- `--markdown summary.md` (or `reports.markdown`): the run summary as a table, the slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a Mermaid pie chart, and each failure (up to 50) with the first line of its message. GitHub renders the charts in pull-request comments and in the job summary.
+
+```text
+reports:
+  junit: ../target/apitest/junit.xml
+  html: ../target/apitest/report.html
+  markdown: ../target/apitest/summary.md
+```
+
+The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup, code or math, and chart labels lose their quotes, backticks and line breaks. An `@` is followed by an invisible word joiner, so a test named `@someone` mentions no one when the summary is posted as a comment.
+
+apitest only writes the file. To show it in a GitHub Actions run, append it to the job summary, and to post it on the pull request, use `gh pr comment`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+steps:
+  - run: apitest run --markdown summary.md
+  - name: Show the summary
+    if: ${{ !cancelled() }}
+    run: cat summary.md >> "$GITHUB_STEP_SUMMARY"
+  - name: Comment on the pull request
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    run: gh pr comment "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --body-file summary.md
+```
+
+The `if:` lines matter: a failed run exits 1, and that is when the summary is most useful.
+
 ### Cancelling a run
 
-The first Ctrl-C in `apitest run` cancels the run: no further test starts, running tests get 5 seconds to finish their fixtures, `before_each` hooks, setup and body and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. A fixture dropped during its setup registers no teardown, as on a timeout; suite and run setup are not dropped and run to `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A Ctrl-C that comes after the last test ended changes neither. Answering `a` at a [pause prompt](https://github.com/sunsided/apitest#interactive-runs) cancels the run the same way, after failing the test that paused, so the run exits 1 even when that was the last test. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. A Ctrl-C does not stop `apitest load` yet.
+The first Ctrl-C in `apitest run` cancels the run: no further test starts, running tests get 5 seconds to finish their fixtures, `before_each` hooks, setup and body and are then dropped (a script callback stops at its next `sleep` or request), and every cleanup of every open scope runs as usual, each bounded by `hook_timeout`. A fixture dropped during its setup registers no teardown, as on a timeout; suite and run setup are not dropped and run to `hook_timeout`. Tests that did not run or were dropped report `Skipped { reason: "cancelled" }`, `--events` ends with `RunFinished { outcome: cancelled }`, and the exit code is 1. A Ctrl-C that comes after the last test ended changes neither. Answering `a` at a [pause prompt](https://github.com/sunsided/apitest#interactive-runs) cancels the run the same way, after failing the test that paused, so the run exits 1 even when that was the last test. A second Ctrl-C exits at once with 130, leaving the cleanups that did not run yet. In Rust, keep a clone of `RunConfig::cancel` and call `cancel()` on it; `RunConfig::cancel_grace` sets the grace period. The same token stops `load::run_load`: no new iteration or scenario starts, running iterations get the grace period, and the teardowns run; iterations it dropped are not counted. A Ctrl-C does not stop `apitest load` yet.
 
 ### Terminal diagnostics
 
@@ -1199,13 +1250,15 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 | `e` | Open the selected suite's file in `$VISUAL` or `$EDITOR` |
 | `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or the runs pane or scroll the detail pane, switch panes, fold suites; `Enter` in the runs pane opens a run |
 | `Esc` | Back from an opened run to the live one |
-| `1` `2` `3` `5` | Switch to the Run tab, the Call tab, the Contracts tab or the Env tab |
+| `1` `2` `3` `4` `5` | Switch to the Run tab, the Call tab, the Contracts tab, the Load tab or the Env tab |
 | `?` | Help |
-| `q` | Quit; during a run it waits for the run to finish |
+| `q` | Quit; during a run it waits for the run to finish, and a load run is stopped first |
 
 **Call tab.** `2` is an interactive [`apitest call`](#one-off-requests-apitest-call). A form on the left picks a service from `services:`, an actor (as `--as`) and an operation of a pinned spec, which fills in its method and path (fill in the `{placeholders}` yourself), and takes the method, the path, the query (`a=1&b=2`), one `Name: value` header per row and a JSON body. `↑` `↓` move between the rows, `←` `→` pick a service, actor or operation, and `Enter` types into a row (`Enter` keeps it, `Esc` undoes) or opens the body in `$VISUAL` or `$EDITOR`. `s` sends the request on a task of its own, with a spinner and the time so far, and `Esc` cancels it; a call gives up after 30 s. The response pane shows the status, the time, and with an operation whether the response matches the pinned spec, then the request and response headers and the body as a JSON tree that `←` `→` `Enter` fold. The history below the form keeps the last 100 calls of the session; `Enter` there brings one back into the form and shows its response. `Tab` moves between the form, the response and the history. The rules are those of `apitest call`: only listed services, an actor only when picked and configured, no default login, and a project without `services:` can't call anything. Everything shown passes through the redactor: credentials by their name (`Authorization`, `Cookie`, `X-Api-Key`, `access_token`, …) are hidden in the form, also while typed, and in the request lines, and their values and the actor's credentials are masked in the response.
 
 **Contracts tab.** `3` shows a matrix of the pinned contracts (rows) against the selected drift targets (columns: the targets the drift check compares against, `live` unless `--against` or `drift.against` choose others), with `ok`, `compatible` or `breaking` in each cell, or `—` where the contract has no spec for that target. Each row also shows the pinned spec's version, the lockfile's pin (`stale` once the spec file changed since, until `apitest contract pin`) and the coverage: how many of the spec's operations the lockfile records as used. The pane below shows the selected cell: where the spec and its pin are, the drift findings grouped by severity, with the scope they were judged on (the used surface, or every operation without recorded usage), and which operations are used and which are not. The findings are the drift check of the latest run, the same check `apitest contract check` runs, already masked; a rerun of some suites replaces only their contracts' cells, and in watch mode a changed spec reruns and updates the tab. `↑` `↓` `←` `→` select a cell, `PgUp` `PgDn` scroll the findings, and `u` runs everything and writes the lockfile if the run passes, as `apitest run --update-lock` does, after asking (`y` goes ahead, any other key cancels).
+
+**Load tab.** `4` lists every loaded test, and `Enter` runs the selected one as a load scenario, as `apitest load -t` does: quiet, never asking (an interactive test is refused with `apitest load`'s message), with its own suite fixtures and hooks. `apitest tui` takes the profile flags of `apitest load` for it (`--vus`, `--duration`, `--iterations`, `--stages`, `--threshold`, `--validate-every`, with the same defaults), so it runs 10 VUs for 10 s unless told otherwise. While it runs, the tab refreshes about once a second from the run's `LoadTick` events: count, failures, rate and p50, p95, p99 and max for HTTP requests and iterations, a throughput sparkline (requests per second in each interval), a latency sparkline (p95 so far), the failed iterations and requests with up to five error samples, and each threshold with ✓ or ✗ against the numbers so far. Once it ends, the thresholds, setup and teardown errors and the `PASSED` or `FAILED` verdict are the ones `apitest load` prints. `x` stops it: no new iteration starts, running ones get the cancel grace period, the VU and suite teardowns run, and iterations the stop dropped are not counted. No run starts while a load run goes on; a file change in watch mode reruns once it ended. A JS suite runs its VUs on the runtimes it was loaded with (`js_workers`), so more VUs than runtimes wait for one; `apitest load` gives each VU its own.
 
 **Env tab.** `5` shows every variable the configuration uses: each `${NAME}` in the actors, signing keys and JWKS URLs, and every name set by `--var`, a `.env` file or `vars:`. Each row has the value, where it comes from (`--var`, `environment`, the `.env` file, `vars:`) and the sources it hides, such as `--var  hides .env, vars:`. Values pass through the redactor, and a secret is shown as `***`: a value used by a secret field (a password, token, client secret or HMAC key), a name such as `API_TOKEN`, or a match of a `redact:` pattern. Missing and empty variables are red. The tab is read-only.
 
@@ -1283,6 +1336,7 @@ load billing-js
 - `suite` fixtures run once, `vu` fixtures once per VU (for example a login per simulated user), `test` fixtures once per iteration.
 - The JS frontend gives every worker its own QuickJS runtime, and the load runner sizes the pool to the VU count, so JS VUs run in parallel (k6's model). Python releases the GIL during HTTP. Rhai shares one engine (`sync` feature) across blocking threads.
 - `http.error_rate` counts transport errors and 5xx; `iterations.error_rate` counts failed iterations.
+- With an event sink (`RunConfig::events`), `load::run_load` sends a `LoadTick` about once a second per scenario: its name, the counts, rates and percentiles of HTTP requests and iterations so far, and up to five error samples, masked. The last tick of a scenario carries the same statistics as its report. Requests send no events of their own under load. `apitest load` has no `--events` flag; the [TUI's Load tab](#terminal-ui-apitest-tui) reads the ticks.
 
 ## Python bindings
 
@@ -1336,7 +1390,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. It reruns on file changes in watch mode, and asks the prompts of interactive tests in a modal. It has a Call tab that sends one-off requests like `apitest call`, a Contracts tab with the drift matrix and coverage, and an Env tab with the variables and their sources. Still to come: a key to stop a run, saving a call as a step, and a view for load. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. It reruns on file changes in watch mode, and asks the prompts of interactive tests in a modal. It has a Call tab that sends one-off requests like `apitest call`, a Contracts tab with the drift matrix and coverage, a Load tab that runs a test as a load scenario with live charts, and an Env tab with the variables and their sources. Still to come: a key to stop a run, and saving a call as a step. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License

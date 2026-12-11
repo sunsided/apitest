@@ -13,6 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use apitest::diagnostic::render_chain;
 use apitest::events::{RequestEvent, Validation};
 
+use super::scroll;
 use crate::app::App;
 use crate::baseline::{Counter, Key};
 use crate::run_tab::Focus;
@@ -87,8 +88,16 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
     } else {
         " Suites ".into()
     };
-    let visible = usize::from(area.height.saturating_sub(2)).max(1);
-    let offset = u16::try_from(at.saturating_sub(visible - 1)).unwrap_or(0);
+    let visible = usize::from(area.height.saturating_sub(2));
+    let top = &app.tab.tree_top;
+    top.set(scroll::follow(
+        top.get(),
+        at,
+        lines.len(),
+        visible,
+        scroll::MARGIN,
+    ));
+    let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
     let block = Block::bordered().title(title);
     f.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), area);
 }
@@ -645,6 +654,57 @@ mod tests {
         }
 
         assert!(!shown.contains("something else"), "{shown}");
+    }
+
+    /// At the bottom of a tree taller than its pane, three rows up moves
+    /// the selection, not the view: the rows below it stay on screen.
+    #[test]
+    fn moving_up_from_the_bottom_keeps_the_rows_below_in_view() {
+        use apitest::events::{RunId, SuitePlan, TestPlan};
+        use apitest::runner::Selection;
+        use apitest::suite::Concurrency;
+
+        let mut app = App::new(Selection::All, std::collections::HashMap::new());
+        let t0 = Instant::now();
+        app.run_started(t0);
+        let tests = (0..30)
+            .map(|i| TestPlan {
+                id: format!("big::t{i:02}"),
+                name: format!("t{i:02}"),
+                concurrency: Concurrency::Serial,
+                resources: vec![],
+            })
+            .collect();
+        let started = Event::RunStarted {
+            version: 1,
+            run: RunId("r".into()),
+            fingerprint: String::new(),
+            fingerprint_inputs: vec![],
+            host: "h".into(),
+            suites: vec![SuitePlan {
+                suite: "big".into(),
+                tests,
+            }],
+        };
+        app.on_event(&started, t0);
+
+        for _ in 0..30 {
+            app.on_key(key('j'));
+            screen(&app, t0, 100, 24);
+        }
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 29)));
+        let bottom = app.tab.tree_top.get();
+        assert!(bottom > 0);
+        for _ in 0..3 {
+            app.on_key(key('k'));
+        }
+        let shown = screen(&app, t0, 100, 24);
+        assert_eq!(app.tab.tree_top.get(), bottom);
+        assert_eq!(app.tab.current(&app.tree), Some(Row::Test(0, 26)));
+        // The tree's rows, not the detail pane's or the timeline's.
+        for below in ["t27", "t28", "t29"] {
+            assert!(shown.contains(&format!("│  · {below}  ")), "{shown}");
+        }
     }
 
     #[test]
