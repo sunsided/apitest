@@ -57,6 +57,20 @@ fn py_to_anyhow(py: Python<'_>, e: &PyErr) -> anyhow::Error {
     }
 }
 
+/// Calls `f()` with the GIL; its exception travels inside the error.
+fn call(f: &Py<PyAny>) -> anyhow::Result<Py<PyAny>> {
+    Python::attach(|py| f.call0(py)).map_err(anyhow::Error::new)
+}
+
+/// The Python exception inside `e` as it was raised, else `e` as a
+/// `RuntimeError`.
+fn py_err(e: &anyhow::Error) -> PyErr {
+    e.downcast_ref::<PyErr>().map_or_else(
+        || rt_err(e),
+        |inner| Python::attach(|py| inner.clone_ref(py)),
+    )
+}
+
 /// Wraps a Python callable `f(cx) -> value` into a core callback.
 fn py_value_fn(f: Py<PyAny>) -> CtxFn<Value> {
     let f = Arc::new(f);
@@ -370,6 +384,29 @@ impl PyCtx {
         timeout_ms: Option<u64>,
     ) -> PyResult<String> {
         self.prompt(py, PromptKind::AskSecret, question, timeout_ms)
+    }
+
+    /// Runs `work()` as a named step: logged, timed and listed in the report,
+    /// nested inside the step that runs it. Returns what `work` returns and
+    /// re-raises its exception.
+    fn step(&self, py: Python<'_>, name: &str, work: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let (sync, work) = (self.sync.clone(), work.unbind());
+        py.detach(|| sync.step(name, || call(&work)))
+            .map_err(|e| py_err(&e))
+    }
+
+    /// Like `step`, but when `work` raises in a run that asks, a person can
+    /// run it again (as `name (attempt n)`), fail it with a note, skip the
+    /// test or abort the run. In other runs it is `step`.
+    fn step_retry(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        work: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let (sync, work) = (self.sync.clone(), work.unbind());
+        py.detach(|| sync.step_retry(name, || call(&work)))
+            .map_err(|e| py_err(&e))
     }
 
     /// The current TOTP code for an `otpauth://totp/...` enrollment URI.

@@ -166,6 +166,7 @@ fn build_engine(base_dir: &Path) -> Engine {
     register_hook_api(&mut engine);
     register_ctx_state_api(&mut engine);
     register_prompt_api(&mut engine);
+    register_step_api(&mut engine);
     register_ctx_request_api(&mut engine);
     register_assertion_api(&mut engine);
     register_data_api(&mut engine);
@@ -281,6 +282,39 @@ fn register_prompt_api(engine: &mut Engine) {
                 },
             );
     }
+}
+
+/// Registers `step(name, || ..)` and `step_retry(name, || ..)`, which return
+/// the closure's value. Free functions, like `eventually`: a method of a
+/// `cx` that the closure captures would hold it locked while the closure
+/// uses it.
+fn register_step_api(engine: &mut Engine) {
+    engine
+        .register_fn(
+            "step",
+            |ctx: NativeCallContext, name: &str, f: FnPtr| -> RResult<Dynamic> {
+                running(&ctx)?.step(name, || call(&ctx, &f)).map_err(err)
+            },
+        )
+        .register_fn(
+            "step_retry",
+            |ctx: NativeCallContext, name: &str, f: FnPtr| -> RResult<Dynamic> {
+                running(&ctx)?
+                    .step_retry(name, || call(&ctx, &f))
+                    .map_err(err)
+            },
+        );
+}
+
+/// The context of the running callback.
+fn running(ctx: &NativeCallContext) -> RResult<super::SyncCtx> {
+    super::callback_cx()
+        .ok_or_else(|| format!("{}: only inside a test, hook or fixture", ctx.fn_name()).into())
+}
+
+/// Calls the closure `f` without arguments, its error as a core error.
+fn call(ctx: &NativeCallContext, f: &FnPtr) -> Result<Dynamic> {
+    f.call_within_context(ctx, ()).map_err(|e| anyhow!("{e}"))
 }
 
 /// Registers the `Ctx` type and its scope, variable, logging and auth methods.

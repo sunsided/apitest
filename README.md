@@ -1073,7 +1073,7 @@ When the step fails in a run that asks, the person sees its error and chooses:
    [Enter/r] retry  [f] fail…  [s] skip  [l] last response  [a] abort run
 ```
 
-Retry runs the step again as `refund mail arrived (attempt 2)`, and so on until it passes or the person stops. `f` lets the step fail with its own error and the person's note, while `s` and `a` act as they do at a pause. Each attempt is a step record, and each prompt is a step `retry: <error>` with its verdict (`retry`, `fail: <note>`, `skip` or `abort`). The prompt is redacted, and the time spent at it counts as paused. Under `skip` or `fail`, and in `apitest load`, nobody is asked: the step fails at its first error, like `step`.
+Retry runs the step again as `refund mail arrived (attempt 2)`, and so on until it passes or the person stops. `f` lets the step fail with its own error and the person's note, while `s` and `a` act as they do at a pause. Each attempt is a step record, and each prompt is a step `retry: <error>` with its verdict (`retry`, `fail: <note>`, `skip` or `abort`). The prompt is redacted, and the time spent at it counts as paused. Under `skip` or `fail`, and in `apitest load`, nobody is asked: the step fails at its first error, like `step`. The script frontends have it too: `step_retry(name, || ..)` in Rhai, `cx.stepRetry(name, () => ..)` in JavaScript and `cx.step_retry(name, fn)` in Python, next to their `step` (see the [script API](https://github.com/sunsided/apitest/blob/main/docs/script-api.md)).
 
 ## CLI
 

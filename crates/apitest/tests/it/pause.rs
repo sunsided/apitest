@@ -971,6 +971,119 @@ mod retry {
         }
     }
 
+    /// Rhai and JavaScript steps: named, nested, with their value and
+    /// error; `step_retry` asks after a failure, names the step at the
+    /// prompt and records every attempt.
+    #[tokio::test]
+    async fn script_steps() {
+        let rhai = r#"
+            let s = suite("people");
+            s.test("check", #{ interactive: true }, |cx| {
+                let n = step("outer", || {
+                    step("inner", || 1) + 1
+                });
+                assert_eq(n, 2);
+                let tries = [];
+                let got = step_retry("send", || {
+                    tries.push(1);
+                    if tries.len() < 2 { throw "boom"; }
+                    cx.pause("inside");
+                    tries.len()
+                });
+                assert_eq(got, 2);
+            });
+            s
+        "#;
+        let js = r#"
+            const s = suite("people");
+            s.test("check", { interactive: true }, (cx) => {
+                const n = cx.step("outer", () => cx.step("inner", () => 1) + 1);
+                assertEq(n, 2);
+                let tries = 0;
+                const got = cx.stepRetry("send", () => {
+                    tries++;
+                    if (tries < 2) throw new Error("boom");
+                    cx.pause("inside");
+                    return tries;
+                });
+                assertEq(got, 2);
+            });
+        "#;
+        let load = |js_src: bool| {
+            if js_src {
+                apitest::script::js::load_str(js, Path::new("."), 1).unwrap()
+            } else {
+                apitest::script::rhai::load_str(rhai, Path::new(".")).unwrap()
+            }
+        };
+        for js_src in [false, true] {
+            let (cfg, seen) = cfg_with(vec![Verdict::Continue, Verdict::Continue]);
+            let report = run_suite(&load(js_src)[0], &cfg).await;
+            assert_script_trail(only(&report), &seen.lock().unwrap());
+        }
+    }
+
+    /// `t` passed with the step records of [`script_steps`], and its
+    /// prompts named the step they ran in.
+    fn assert_script_trail(t: &TestReport, seen: &[Prompt]) {
+        assert_eq!(t.outcome, Outcome::Passed, "{t:?}");
+        let names = trail(t);
+        assert_eq!(names[0], ("inner".into(), None, false), "{names:?}");
+        assert_eq!(names[1], ("outer".into(), None, false), "{names:?}");
+        assert_eq!(names[2].0, "send", "{names:?}");
+        assert!(names[2].2, "{names:?}");
+        assert!(names[3].0.starts_with("retry: "), "{names:?}");
+        assert!(names[3].0.contains("boom"), "{names:?}");
+        assert_eq!(names[3].1.as_deref(), Some("retry"));
+        assert_eq!(names[4].0, "pause: inside", "{names:?}");
+        assert_eq!(
+            names[5],
+            ("send (attempt 2)".into(), None, false),
+            "{names:?}"
+        );
+        assert_eq!(seen[0].kind, PromptKind::Retry);
+        assert_eq!(seen[0].step.as_deref(), Some("send"));
+        assert_eq!(seen[1].step.as_deref(), Some("send (attempt 2)"));
+    }
+
+    /// At a script's retry prompt, fail ends the step with its error and the
+    /// note; a run that does not ask fails at the first error, unasked.
+    #[tokio::test]
+    async fn script_steps_fail() {
+        let rhai = r#"
+            let s = suite("people");
+            s.test("check", |cx| { step_retry("send", || { throw "boom"; }); });
+            s
+        "#;
+        let js = r#"
+            const s = suite("people");
+            s.test("check", (cx) => { cx.stepRetry("send", () => { throw new Error("boom"); }); });
+        "#;
+        for js_src in [false, true] {
+            let load = || {
+                if js_src {
+                    apitest::script::js::load_str(js, Path::new("."), 1).unwrap()
+                } else {
+                    apitest::script::rhai::load_str(rhai, Path::new(".")).unwrap()
+                }
+            };
+            let (cfg, seen) = cfg_with(vec![Verdict::Fail(Some("down".into()))]);
+            let report = run_suite(&load()[0], &cfg).await;
+            let outcome = format!("{:?}", only(&report).outcome);
+            assert!(outcome.contains("not retried: down"), "{outcome}");
+            assert!(outcome.contains("boom"), "{outcome}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            let (mut cfg, seen) = cfg_with(vec![]);
+            cfg.interactive = InteractivePolicy::Skip;
+            let report = run_suite(&load()[0], &cfg).await;
+            let t = only(&report);
+            assert!(format!("{:?}", t.outcome).contains("boom"), "{t:?}");
+            assert_eq!(t.steps.len(), 1, "{t:?}");
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
     /// Outside a running context `step_retry` is a plain step.
     #[tokio::test]
     async fn outside_a_run_it_is_a_step() {

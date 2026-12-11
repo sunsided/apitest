@@ -315,3 +315,27 @@ def test_signing_keys_come_from_a_jwks():
     outcomes = {t["name"]: t["outcome"] for t in report["tests"]}
     assert outcomes["signed"]["status"] == "passed", outcomes
     assert "is invalid over:" in outcomes["forged"]["message"], outcomes
+
+
+def test_steps_are_named_nested_and_reraise():
+    s = apitest.Suite("steps")
+    tries = []
+
+    @s.test
+    def stepped(cx):
+        assert cx.step("outer", lambda: cx.step("inner", lambda: 1) + 1) == 2
+        with pytest.raises(KeyError):
+            cx.step("missing", lambda: {}["x"])
+
+        def send():
+            tries.append(1)
+            raise ValueError("boom")
+
+        cx.step_retry("send", send)
+
+    report = s.run("http://127.0.0.1:9", quiet=True, interactive="skip")
+    test = report["tests"][0]
+    assert test["outcome"]["status"] == "failed", report
+    assert "boom" in test["outcome"]["message"]
+    assert [st["name"] for st in test["steps"]] == ["inner", "outer", "missing", "send"]
+    assert len(tries) == 1

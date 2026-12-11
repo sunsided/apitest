@@ -96,6 +96,19 @@ function __resp([json, bytes]) {
   };
   return r;
 }
+// A named step: logged, timed and reported; returns what `f` returns.
+function __step(n, name, f) {
+  if (typeof f !== "function") throw new TypeError("step: expected a function");
+  n.stepBegin(name);
+  let r;
+  try { r = f(); } catch (e) {
+    const message = e?.message ?? e;
+    n.stepEnd(String(message));
+    throw new Error(`step '${name}' failed: ${message}`, { cause: e });
+  }
+  n.stepEnd(null);
+  return r;
+}
 function __cx(n) {
   return {
     get: (k) => JSON.parse(n.get(k)),
@@ -113,6 +126,14 @@ function __cx(n) {
     confirm: (m, o) => { n.prompt("confirm", String(m), JSON.stringify(o ?? {})); },
     ask: (m, o) => n.prompt("ask", String(m), JSON.stringify(o ?? {})),
     askSecret: (m, o) => n.prompt("ask_secret", String(m), JSON.stringify(o ?? {})),
+    step: (name, f) => __step(n, String(name), f),
+    stepRetry: (name, f) => {
+      for (let attempt = 1; ; attempt++) {
+        try { return __step(n, attempt === 1 ? String(name) : `${name} (attempt ${attempt})`, f); } catch (e) {
+          if (!n.retry(String(name), String(e?.message ?? e))) throw e;
+        }
+      }
+    },
     auth: (a) => n.auth(JSON.stringify(a)),
     http: (m, p, o) => __resp(n.http(m, p, JSON.stringify(o ?? {}))),
     call: (c, op, o) => __resp(n.call(c, op, JSON.stringify(o ?? {}))),
@@ -444,6 +465,7 @@ fn install_scope_natives<'js>(
 
     install_totp_natives(ctx, n, sync)?;
     install_prompt_native(ctx, n, sync)?;
+    install_step_natives(ctx, n, sync)?;
 
     let s = sync.clone();
     n.set(
@@ -481,6 +503,38 @@ fn install_prompt_native<'js>(
                 };
                 let opts = parse_json(&ctx, &o)?;
                 s.prompt(kind, &m, &opts).map_err(|e| throw(&ctx, &e))
+            },
+        )?,
+    )
+}
+
+/// Installs `stepBegin(name)`, `stepEnd(error | null)` and
+/// `retry(name, error)` behind `cx.step` and `cx.stepRetry`; `retry` says
+/// whether a person wants the failed step run again.
+fn install_step_natives<'js>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    sync: &SyncCtx,
+) -> rquickjs::Result<()> {
+    let s = sync.clone();
+    n.set(
+        "stepBegin",
+        Function::new(ctx.clone(), move |name: String| s.step_begin(&name))?,
+    )?;
+
+    let s = sync.clone();
+    n.set(
+        "stepEnd",
+        Function::new(ctx.clone(), move |error: Option<String>| s.step_end(error))?,
+    )?;
+
+    let s = sync.clone();
+    n.set(
+        "retry",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: String, error: String| -> rquickjs::Result<bool> {
+                s.retry(&name, &error).map_err(|e| throw(&ctx, &e))
             },
         )?,
     )

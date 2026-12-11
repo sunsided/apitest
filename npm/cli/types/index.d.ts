@@ -148,6 +148,10 @@ declare namespace apitest {
     ask(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): string;
     /** Like `ask`, read without echo. The answer is masked as a secret and recorded only as "provided"; a value under 4 characters is not masked where the test itself writes it. */
     askSecret(question: string, opts?: { timeoutMs?: number; timeout_ms?: number }): string;
+    /** Runs `fn` as a named step: logged, timed and listed in the report, inside the step that runs it. Returns what `fn` returns; throws `step '<name>' failed: …` with the error as `cause`. */
+    step<T>(name: string, fn: () => T): T;
+    /** Like `step`, but when `fn` throws in a run that asks, a person can run it again (as `<name> (attempt n)`), fail it with a note, skip the test or abort the run. In other runs it is `step`. */
+    stepRetry<T>(name: string, fn: () => T): T;
     /** Any credentials for the rest of this scope. */
     auth(auth: Auth): void;
     /** Raw request. Relative paths are resolved against the base URL. */

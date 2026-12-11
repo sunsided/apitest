@@ -165,6 +165,8 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 | Ask a person yes/no; no fails the test with their note | `cx.confirm(question)`, options as for `pause` | `cx.confirm(question, opts)` | `cx.confirm(question, timeout_ms=None)` |
 | Ask a person for text; returns what they typed | `cx.ask(question)`, options as for `pause` | `cx.ask(question, opts)` | `cx.ask(question, timeout_ms=None)` |
 | Ask a person for a secret, read without echo; returns what they typed | `cx.ask_secret(question)`, options as for `pause` | `cx.askSecret(question, opts)` | `cx.ask_secret(question, timeout_ms=None)` |
+| Run a named step: logged, timed and listed in the report, inside the step that runs it; returns the function's value | `step(name, \|\| { .. })` (a function, not a `cx` method) | `cx.step(name, () => ..)` | `cx.step(name, lambda: ..)` (re-raises the exception as it was) |
+| A step a person can run again after it failed (see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)); in a run that does not ask, a step | `step_retry(name, \|\| { .. })` | `cx.stepRetry(name, () => ..)` | `cx.step_retry(name, lambda: ..)` |
 | Slash-separated path of the current scope, for example `suite/test` | not available | not available | `cx.path` (a property) |
 
 `cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.
@@ -287,7 +289,6 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 These helpers exist in the Rust API but not in the script frontends:
 
 - Actors (`Actor`) with their own service, headers and credentials. Scripts can use the `as` and `service` request options instead.
-- `step`, which names, times and reports a part of a test, and `step_retry`, which a person can run again after it failed (see [Interactive runs](https://github.com/sunsided/apitest#interactive-runs)).
 - `rollback` and `undo`, which register the request that reverts a call. Scripts use `cx.defer`.
 - Partial JSON matching: `expect_json`, `json_includes` and `assert_json!`.
 - Typed body access by JSON pointer: `Response::get`, `Response::pointer` and `Response::json`.
