@@ -339,9 +339,13 @@ impl Merge {
         let mut outcome = self.outcome(&exit);
         let mut events = vec![];
         let red = |t: &TestReport| !t.passed() && !matches!(t.outcome, Outcome::Skipped { .. });
+        // A failed setup or teardown already shows why, though its tests are only skipped.
+        let shown = |r: &SuiteReport| {
+            r.setup_error.is_some() || !r.teardown_errors.is_empty() || r.tests.iter().any(red)
+        };
         if outcome == RunOutcome::Failed
             && exit.failed
-            && !self.suites.iter().any(|s| s.report.tests.iter().any(red))
+            && !self.suites.iter().any(|s| shown(&s.report))
         {
             // A test binary whose harness setup failed never connects.
             let message = "cargo failed, but no apitest test did: a test binary whose setup failed, \
@@ -1086,8 +1090,8 @@ mod tests {
     }
 
     /// Setup errors of a suite get a line per process with its tests;
-    /// cargo failing fails a run whose processes passed, and, with no
-    /// failed test, adds `[cargo]::exit`.
+    /// cargo failing fails a run whose processes passed, and the setup
+    /// error, not an extra `[cargo]::exit`, shows why.
     #[test]
     fn setup_errors_are_tagged_and_cargo_failing_fails() {
         let mut m = Merge::default();
@@ -1116,7 +1120,7 @@ mod tests {
             Some("no db (tests: s::a)\nno db (tests: s::b)")
         );
         assert_eq!(outcome(&out), RunOutcome::Failed);
-        assert_eq!(finished_ids(&out), ["[cargo]::exit"]);
+        assert!(finished_ids(&out).is_empty());
     }
 
     /// Cargo failing while every merged test passed, as when another test
