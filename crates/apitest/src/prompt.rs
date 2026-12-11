@@ -683,7 +683,8 @@ impl Ctx {
         let (mut label, result) = conclude(kind, verdict.transpose(), timeout);
         if label == "error" && cfg.cancel.is_cancelled() {
             // The prompter gave up because the run was cancelled (a UI closes
-            // its prompt then): the test ends as the cancel ends it.
+            // its prompt then): the test ends as the cancel ends it. A timeout
+            // is `Ok(None)` ("timeout"), never `Err`, so it still fails the test.
             cfg.cancel.mark_cut_short();
             label = crate::runner::CANCELLED.into();
         }
