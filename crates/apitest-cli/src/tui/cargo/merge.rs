@@ -1120,7 +1120,7 @@ mod tests {
             Some("no db (tests: s::a)\nno db (tests: s::b)")
         );
         assert_eq!(outcome(&out), RunOutcome::Failed);
-        assert!(finished_ids(&out).is_empty());
+        assert_eq!(finished_ids(&out), Vec::<String>::new());
     }
 
     /// Cargo failing while every merged test passed, as when another test
