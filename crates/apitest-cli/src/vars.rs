@@ -62,7 +62,7 @@ impl Flags {
     /// The `.env` files to read: none with `--no-env-file`, else the
     /// `--env-file`s (relative to the current directory, each required), else
     /// the project's (see [`ProjectConfig::env_files`]).
-    fn env_files(&self, project: Option<&ProjectConfig>) -> Vec<EnvFile> {
+    pub(crate) fn env_files(&self, project: Option<&ProjectConfig>) -> Vec<EnvFile> {
         if self.no_env_file {
             return vec![];
         }

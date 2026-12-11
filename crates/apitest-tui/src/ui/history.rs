@@ -91,6 +91,11 @@ fn run_row(app: &App, e: &Entry) -> String {
         RunOutcome::Crashed { .. } => "crashed",
     };
     let selection = match &run.selection {
+        // A watch-mode rerun of some of the loaded suites.
+        RecordedSelection::All if run.suites.is_subset(&app.basis) && run.suites != app.basis => {
+            let n = run.suites.len();
+            format!("{n} suite{}", if n == 1 { "" } else { "s" })
+        }
         RecordedSelection::All => "all".to_string(),
         RecordedSelection::Matching(_) => "--only".into(),
         RecordedSelection::Exact(ids) => format!("{} picked", ids.len()),

@@ -30,6 +30,11 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Run everything again",
     },
     Binding {
+        keys: "w",
+        bar: Some("watch"),
+        help: "Watch mode on or off: rerun when a suite file, apitest.nova, a .env file or a spec changes",
+    },
+    Binding {
         keys: "/",
         bar: Some("filter"),
         help: "Filter the tree by test name, like --only (Enter keeps it, Esc clears it)",
@@ -86,10 +91,17 @@ pub(crate) const RUN_TAB: &[Binding] = &[
     },
 ];
 
-/// The key bar: `r rerun · f failed · … · q quit`.
-pub(crate) fn bar(map: &[Binding]) -> String {
+/// The key bar: `r rerun · f failed · … · q quit`. `w` shows whether
+/// watch mode is on (`watch`), and is left out without watch mode.
+pub(crate) fn bar(map: &[Binding], watch: Option<bool>) -> String {
     map.iter()
-        .filter_map(|b| b.bar.map(|label| format!("{} {label}", b.keys)))
+        .filter_map(|b| match (b.keys, b.bar, watch) {
+            ("w", _, None) | (_, None, _) => None,
+            ("w", Some(label), Some(on)) => {
+                Some(format!("w {label}: {}", if on { "on" } else { "off" }))
+            }
+            (keys, Some(label), _) => Some(format!("{keys} {label}")),
+        })
         .collect::<Vec<_>>()
         .join(" · ")
 }
