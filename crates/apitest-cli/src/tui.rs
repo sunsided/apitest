@@ -368,7 +368,8 @@ pub(crate) struct CargoUi {
 
 /// `apitest tui --cargo` and `cargo apitest`: no suites to load and no
 /// project steps; `cargo` builds and runs the test targets, and watch mode
-/// watches the crate sources under the root of `ui`.
+/// watches the crate sources under the root of `ui` and those of the path
+/// dependencies outside it.
 ///
 /// # Errors
 ///
@@ -377,14 +378,15 @@ pub(crate) struct CargoUi {
 pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
     cargo::check_listener(cargo.socket_dir.clone())?;
 
-    let root = ui.root;
-    let paths = sources(&root)?;
+    let mut roots = vec![ui.root];
+    roots.extend(path_deps(&cargo.program, &roots[0]));
+    let paths = sources(&roots)?;
     let reload = move || {
         Ok(Loaded {
             suites: vec![],
             cfg: RunConfig::default(),
             files: HashMap::new(),
-            paths: sources(&root)?,
+            paths: sources(&roots)?,
         })
     };
     event_loop::run(event_loop::Options {
@@ -408,17 +410,54 @@ pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
     Ok(true)
 }
 
-/// The crate sources under `root` that watch mode watches under --cargo:
+/// The directories of the path dependencies outside `root` that the
+/// packages of its workspace declare, from `cargo metadata --no-deps`;
+/// none when that fails.
+///
+/// shortcut: path dependencies of path dependencies are not followed;
+/// drop `--no-deps` and walk the resolve if they turn up.
+fn path_deps(program: &std::ffi::OsStr, root: &Path) -> Vec<PathBuf> {
+    let out = std::process::Command::new(program)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => outside(&o.stdout, root),
+        _ => vec![],
+    }
+}
+
+/// The `path` of each dependency in the `cargo metadata` output `json`
+/// that lies outside `root`, once each.
+fn outside(json: &[u8], root: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return vec![];
+    };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let packages = meta["packages"].as_array().into_iter().flatten();
+    let mut dirs: Vec<PathBuf> = packages
+        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+        .filter_map(|d| d["path"].as_str().map(PathBuf::from))
+        .filter(|d| !d.starts_with(&root))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// The crate sources under `roots` that watch mode watches under --cargo:
 /// every `.rs` file and `Cargo.toml`, outside hidden directories and
 /// cargo's target directories (they hold a `CACHEDIR.TAG`). `Cargo.lock`
 /// is left out: cargo rewrites it while it builds.
 ///
 /// # Errors
 ///
-/// Fails when `root` can't be read.
-fn sources(root: &Path) -> Result<Watched> {
+/// Fails when a root can't be read.
+fn sources(roots: &[PathBuf]) -> Result<Watched> {
     let mut config = vec![];
-    let mut dirs = vec![root.to_path_buf()];
+    let mut dirs = roots.to_vec();
     while let Some(dir) = dirs.pop() {
         if dir.join("CACHEDIR.TAG").exists() {
             continue;
@@ -524,7 +563,7 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
 
-        let mut found: Vec<String> = super::sources(root)
+        let mut found: Vec<String> = super::sources(std::slice::from_ref(root))
             .unwrap()
             .config
             .iter()
@@ -538,6 +577,28 @@ mod tests {
         found.sort();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(found, ["Cargo.toml", "src/lib.rs", "tests/api.rs"]);
+    }
+
+    /// Path dependencies outside the root are watched too; those inside
+    /// it and registry ones are not added again.
+    #[test]
+    fn path_dependencies_outside_the_root_are_watched() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let inside = root.join("crate/inner");
+        let json = serde_json::json!({ "packages": [
+            { "dependencies": [
+                { "name": "shared", "path": "/elsewhere/shared" },
+                { "name": "inner", "path": inside },
+                { "name": "serde" },
+            ] },
+            { "dependencies": [{ "name": "shared", "path": "/elsewhere/shared" }] },
+        ] });
+        let dirs = super::outside(json.to_string().as_bytes(), &root);
+        assert_eq!(dirs, [std::path::PathBuf::from("/elsewhere/shared")]);
+        assert_eq!(
+            super::outside(b"not json", &root),
+            Vec::<std::path::PathBuf>::new()
+        );
     }
 
     /// `apitest tui` takes `apitest load`'s profile flags for its Load tab,

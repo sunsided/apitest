@@ -14,7 +14,7 @@ use super::run::{duration, float, truncate};
 use super::scroll;
 use crate::tui::app::App;
 use crate::tui::baseline::{Key, Value};
-use crate::tui::history::{Entry, RecordedSelection};
+use crate::tui::history::{Entry, Mode, RecordedSelection};
 use crate::tui::run_tab::Focus;
 
 /// Sparkline bars, lowest first.
@@ -106,7 +106,11 @@ fn run_row(app: &App, e: &Entry) -> String {
     };
     let selection = match &run.selection {
         // A watch-mode rerun of some of the loaded suites.
-        RecordedSelection::All if run.suites.is_subset(&app.basis) && run.suites != app.basis => {
+        RecordedSelection::All
+            if app.basis.mode == Mode::InProcess
+                && run.suites.is_subset(&app.basis.set)
+                && run.suites != app.basis.set =>
+        {
             let n = run.suites.len();
             format!("{n} suite{}", if n == 1 { "" } else { "s" })
         }
@@ -230,7 +234,7 @@ mod tests {
     use super::*;
     use crate::tui::app::tests::key;
     use crate::tui::baseline::tests::runs;
-    use crate::tui::baseline::{Baselines, Shown};
+    use crate::tui::baseline::{Baselines, Basis, Shown};
     use crate::tui::history::tests::run_file;
     use crate::tui::history::{History, RunFile};
     use crate::tui::sample::{self, TESTS, id};
@@ -311,8 +315,10 @@ mod tests {
             fingerprint: Some(""),
             inputs: &[],
             host: Some("h"),
+            rustflags: &std::collections::BTreeMap::new(),
         };
-        app.baselines = Baselines::of(&app.runs, &BTreeSet::from(["billing".into()]), &shown);
+        let basis = Basis::suites(BTreeSet::from(["billing".into()]));
+        app.baselines = Baselines::of(&app.runs, &basis, &shown);
         app
     }
 

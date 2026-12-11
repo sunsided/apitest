@@ -123,6 +123,9 @@ pub(crate) struct Merge {
     fingerprints: BTreeMap<String, FingerprintEntry>,
     /// The tests started on each host.
     hosts: BTreeMap<String, Vec<String>>,
+    /// What cargo's build flags resolve to, added to every process's
+    /// fingerprint: the processes don't know how they were built.
+    pub(crate) build: Vec<(String, String)>,
 }
 
 impl Merge {
@@ -216,6 +219,10 @@ impl Merge {
         else {
             return vec![];
         };
+        if !self.build.is_empty() {
+            *fingerprint = with_build(fingerprint, &self.build);
+            fingerprint_inputs.extend(self.build.iter().cloned());
+        }
         let c = self.conns.entry(conn).or_default();
         c.fingerprint = Some((fingerprint.clone(), host.clone()));
         c.planned = suites
@@ -561,6 +568,27 @@ fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
         ms,
     });
     events
+}
+
+/// `fingerprint` with `build` folded in: SHA-256 over both, as hex.
+///
+/// # Cryptography note
+///
+/// A fingerprint, not a protection: it only tells runs with the same
+/// measuring conditions apart, and the build flags hold no secret.
+fn with_build(fingerprint: &str, build: &[(String, String)]) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = format!("{fingerprint}\n");
+    for (k, v) in build {
+        // Writing into a `String` cannot fail.
+        let _ = writeln!(text, "{k}\0{v}");
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    digest.as_ref().iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
 }
 
 /// The ids of the tests `events` finished, in order, for the tests.

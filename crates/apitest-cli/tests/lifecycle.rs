@@ -265,6 +265,39 @@ fn a_step_sees_the_run_variables_and_its_output_is_masked() {
     assert!(!output(&o).contains("s3cr3t-value"), "{}", output(&o));
 }
 
+/// `apitest setup` and `apitest teardown` mask the secrets of actor templates
+/// and of `requires:` in their steps' output, also with an actor whose
+/// variable is unset.
+#[cfg(unix)]
+#[test]
+fn apitest_setup_and_teardown_mask_the_secrets_their_steps_echo() {
+    let p = project(
+        "masked",
+        "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\n  \
+         other:\n    headers:\n      X-Api-Key: \"${UNSET_APITEST}\"\n\
+         requires:\n  vars: [API_TOKEN_APITEST]\n\
+         setup:\n  - run: echo \"setup key=$KEY token=$API_TOKEN_APITEST\"\n\
+         teardown:\n  - run: echo \"teardown key=$KEY token=$API_TOKEN_APITEST\"\n",
+    );
+    let vars = [
+        "--var",
+        "KEY=s3cr3t-key",
+        "--var",
+        "API_TOKEN_APITEST=s3cr3t-token",
+    ];
+
+    for (cmd, line) in [
+        ("setup", "setup key=*** token=***"),
+        ("teardown", "teardown key=*** token=***"),
+    ] {
+        let o = apitest(&p.0, &[&[cmd][..], &vars].concat());
+        let out = output(&o);
+        assert!(o.status.success(), "{out}");
+        assert!(out.contains(line), "{out}");
+        assert!(!out.contains("s3cr3t"), "{out}");
+    }
+}
+
 #[test]
 fn a_second_run_at_the_same_time_is_refused() {
     let p = project("busy", STEPS);
