@@ -1051,6 +1051,8 @@ async fn vu_loop(
         let started = Instant::now();
         let (result, cleanup, _steps, _paused) = run_test(&shared.suite, &vu, test).await;
         if matches!(&result, Err(Outcome::Skipped { reason }) if reason == CANCELLED) {
+            // Not an iteration result, but a failed cleanup must still show.
+            errors.extend(cleanup);
             continue;
         }
 
@@ -1176,8 +1178,8 @@ mod tests {
         assert!(!json.contains(SECRET) && json.contains("bad ***"), "{json}");
     }
 
-    /// A suite whose test `t` takes 10 ms, with a VU fixture whose teardown
-    /// counts in `torn_down`.
+    /// A suite whose test `t` never ends on its own and whose cleanup
+    /// fails, with a VU fixture whose teardown counts in `torn_down`.
     fn slow_suite(torn_down: &Arc<AtomicUsize>) -> Suite {
         let torn_down = torn_down.clone();
         Suite::new("s")
@@ -1193,15 +1195,17 @@ mod tests {
                     }
                 },
             )
-            .test("t", |_cx| async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            .test("t", |cx| async move {
+                cx.defer("undo", |_| async { anyhow::bail!("undo failed") });
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 Ok(())
             })
     }
 
-    /// A cancel ends a long constant or ramping scenario at once: no
-    /// iteration counts as failed, every VU's teardown runs, and later
-    /// scenarios don't start.
+    /// A cancel ends a long constant or ramping scenario at once: the
+    /// iterations it dropped don't count as failed, but their failed
+    /// cleanups show, every VU's teardown runs, and later scenarios don't
+    /// start.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancel_stops_the_scenario_and_its_cleanups_run() {
         let long = Duration::from_secs(60);
@@ -1228,7 +1232,8 @@ mod tests {
             let plan = LoadPlan::new(slow_suite(&torn_down))
                 .scenario(Scenario::new("t", executor.clone()))
                 .scenario(Scenario::new("t", executor.clone()));
-            let cfg = RunConfig::default().quiet(true);
+            let mut cfg = RunConfig::default().quiet(true);
+            cfg.cancel_grace = Duration::ZERO;
             let cancel = cfg.cancel.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1240,9 +1245,14 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "{executor:?}");
             assert_eq!(report.scenarios.len(), 1, "{executor:?}");
             let sc = &report.scenarios[0];
-            assert!(sc.iterations.count > 0, "{executor:?}");
-            assert_eq!(sc.iterations.failed, 0, "{:?}", sc.sample_errors);
+            // Both iterations were dropped, so none counts.
+            assert_eq!(sc.iterations.count, 0, "{:?}", sc.sample_errors);
             assert_eq!(torn_down.load(Ordering::SeqCst), 2, "{executor:?}");
+            let undone = report
+                .teardown_errors
+                .iter()
+                .filter(|e| e.contains("undo failed"));
+            assert_eq!(undone.count(), 2, "{:?}", report.teardown_errors);
         }
     }
 
