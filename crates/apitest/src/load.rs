@@ -17,7 +17,7 @@
 //! ```
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -26,16 +26,29 @@ use serde::Serialize;
 
 use crate::context::{Ctx, Scope, Shared};
 use crate::contract::DriftReport;
+use crate::events::{Event, LoadSnapshot};
+use crate::report::Outcome;
 use crate::runner::{
-    RunConfig, check_drift, make_shared, run_hooks, run_test, setup_fixtures, suite_setup,
+    CANCELLED, RunConfig, check_drift, make_shared, run_hooks, run_test, setup_fixtures,
+    suite_setup,
 };
 use crate::suite::{HookKind, Suite, TestCase};
+
+pub use crate::events::Stats;
 
 /// How many distinct iteration error messages a scenario keeps as samples.
 const MAX_SAMPLE_ERRORS: usize = 5;
 
 /// How often the ramping executor re-evaluates its VU target.
 const RAMP_TICK: Duration = Duration::from_millis(50);
+
+/// How often a running scenario sends a [`Event::LoadTick`], with an event
+/// sink set. Shorter in this crate's tests, so they stay fast.
+const LOAD_TICK: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(1)
+};
 
 /// Converts a count or a microsecond latency to `f64` for statistics.
 #[expect(
@@ -140,33 +153,33 @@ impl Metrics {
     fn sample_errors(&self) -> Vec<String> {
         self.errors.lock().unwrap().clone()
     }
+
+    /// The counters so far of scenario `scenario`, which started `elapsed` ago.
+    fn snapshot(&self, scenario: &str, elapsed: Duration) -> LoadSnapshot {
+        let (http, iterations) = self.summary(elapsed);
+        snapshot(scenario, elapsed, http, iterations, self.sample_errors())
+    }
 }
 
-/// Summary statistics of one metric group (HTTP requests or iterations).
-///
-/// All latencies are in milliseconds, derived from a microsecond histogram.
-#[derive(Debug, Clone, Serialize)]
-pub struct Stats {
-    /// Number of recorded events.
-    pub count: u64,
-    /// Number of failed events (`failed <= count`).
-    pub failed: u64,
-    /// `failed / count` as a fraction in `0.0..=1.0`; `0.0` when nothing was recorded.
-    pub error_rate: f64,
-    /// Events per second of scenario wall-clock time.
-    pub rate_per_s: f64,
-    /// Mean latency in milliseconds.
-    pub mean_ms: f64,
-    /// Median latency in milliseconds.
-    pub p50_ms: f64,
-    /// 90th percentile latency in milliseconds.
-    pub p90_ms: f64,
-    /// 95th percentile latency in milliseconds.
-    pub p95_ms: f64,
-    /// 99th percentile latency in milliseconds.
-    pub p99_ms: f64,
-    /// Highest recorded latency in milliseconds.
-    pub max_ms: f64,
+/// A [`LoadSnapshot`] of scenario `scenario` after `elapsed`, from its statistics.
+fn snapshot(
+    scenario: &str,
+    elapsed: Duration,
+    http: Stats,
+    iterations: Stats,
+    errors: Vec<String>,
+) -> LoadSnapshot {
+    LoadSnapshot {
+        elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        requests: http.count,
+        failed_requests: http.failed,
+        iterations: iterations.count,
+        failed_iterations: iterations.failed,
+        scenario: scenario.to_string(),
+        http_stats: http,
+        iteration_stats: iterations,
+        errors,
+    }
 }
 
 impl Stats {
@@ -305,6 +318,19 @@ impl Threshold {
             op: op.into(),
             value,
         })
+    }
+
+    /// Evaluates the threshold against the statistics of a scenario, such
+    /// as those of a [`LoadSnapshot`] while it runs. An unknown metric
+    /// fails with an `actual` of `NaN`, as in the report.
+    #[must_use]
+    pub fn check(&self, http: &Stats, iterations: &Stats) -> ThresholdResult {
+        let (actual, passed) = self.eval(http, iterations).unwrap_or((f64::NAN, false));
+        ThresholdResult {
+            expr: self.expr.clone(),
+            actual,
+            passed,
+        }
     }
 
     /// Evaluates the threshold; returns the actual metric value and whether it passed.
@@ -721,9 +747,14 @@ async fn preflight(
     Ok(shared)
 }
 
-/// Runs the plan's scenarios in order; stops at the first scenario naming an unknown test.
+/// Runs the plan's scenarios in order; stops at the first scenario naming an
+/// unknown test, and once the run is cancelled.
 async fn run_scenarios(plan: &LoadPlan, suite: &Arc<Suite>, scx: &Ctx, report: &mut LoadReport) {
     for scenario in &plan.scenarios {
+        if scx.config().cancel.is_cancelled() {
+            break;
+        }
+
         let Some(idx) = suite.tests.iter().position(|t| t.name == scenario.test) else {
             report.setup_error = Some(format!(
                 "scenario '{}': no test named '{}'",
@@ -784,7 +815,9 @@ impl VuShared {
     }
 }
 
-/// Runs one scenario and returns its report plus cleanup errors.
+/// Runs one scenario and returns its report plus cleanup errors. With an
+/// event sink set, it sends a [`Event::LoadTick`] every [`LOAD_TICK`] and a
+/// last one with the report's statistics.
 async fn run_scenario(
     suite: &Arc<Suite>,
     scx: &Ctx,
@@ -807,12 +840,37 @@ async fn run_scenario(
         metrics: metrics.clone(),
     };
 
+    let ticker = scx.config().events.is_some().then(|| {
+        tokio::spawn(tick(
+            scx.config().clone(),
+            Arc::downgrade(&metrics),
+            sc.name.clone(),
+            started,
+        ))
+    });
+
     let vus = start_vus(&sc.executor, &shared).await;
     let mut teardown_errors = join_vus(vus).await;
     teardown_errors.extend(scenario_cx.unwind().await);
 
+    if let Some(ticker) = ticker {
+        ticker.abort();
+        // Awaited, so no tick of it can follow the last one.
+        let _ = ticker.await;
+    }
+
     let wall = started.elapsed();
     let (http, iterations) = metrics.summary(wall);
+    scx.config().emit(|| {
+        let errors = metrics.sample_errors();
+        Event::LoadTick(snapshot(
+            &sc.name,
+            wall,
+            http.clone(),
+            iterations.clone(),
+            errors,
+        ))
+    });
     let thresholds = evaluate_thresholds(thresholds, &http, &iterations);
     let report = ScenarioReport {
         name: sc.name.clone(),
@@ -825,6 +883,21 @@ async fn run_scenario(
     };
 
     (report, teardown_errors)
+}
+
+/// Sends a [`Event::LoadTick`] of `metrics` every [`LOAD_TICK`] after
+/// `started`, until aborted, or until the scenario and its VUs are gone
+/// (a dropped [`run_load`] does not abort it).
+async fn tick(cfg: RunConfig, metrics: Weak<Metrics>, scenario: String, started: Instant) {
+    let start = tokio::time::Instant::from_std(started) + LOAD_TICK;
+    let mut every = tokio::time::interval_at(start, LOAD_TICK);
+    loop {
+        every.tick().await;
+        let Some(metrics) = metrics.upgrade() else {
+            return;
+        };
+        cfg.emit(|| Event::LoadTick(metrics.snapshot(&scenario, started.elapsed())));
+    }
 }
 
 /// Starts the VUs as the executor prescribes.
@@ -842,11 +915,16 @@ async fn start_vus(executor: &Executor, shared: &VuShared) -> Vec<VuHandle> {
 }
 
 /// Drives the ramping executor through `stages`, then asks every VU to stop.
+/// A cancelled run ends the ramp at once.
 async fn ramp(stages: &[Stage], shared: &VuShared) -> Vec<VuHandle> {
     let mut vus = vec![];
     let mut next_id = 0usize;
     let mut from = 0usize;
     for stage in stages {
+        if shared.scenario.config().cancel.is_cancelled() {
+            break;
+        }
+
         ramp_stage(stage, from, &mut vus, &mut next_id, shared).await;
         from = stage.target;
     }
@@ -859,7 +937,7 @@ async fn ramp(stages: &[Stage], shared: &VuShared) -> Vec<VuHandle> {
 }
 
 /// Moves the active VU count linearly from `from` to `stage.target`, re-checking every
-/// [`RAMP_TICK`] until the stage's duration elapsed.
+/// [`RAMP_TICK`] until the stage's duration elapsed or the run is cancelled.
 async fn ramp_stage(
     stage: &Stage,
     from: usize,
@@ -872,7 +950,7 @@ async fn ramp_stage(
         let frac =
             (stage_start.elapsed().as_secs_f64() / stage.duration.as_secs_f64().max(1e-9)).min(1.0);
         adjust_vus(vus, ramp_target(from, stage.target, frac), next_id, shared);
-        if frac >= 1.0 {
+        if frac >= 1.0 || shared.scenario.config().cancel.is_cancelled() {
             break;
         }
 
@@ -933,21 +1011,16 @@ fn evaluate_thresholds(
 ) -> Vec<ThresholdResult> {
     thresholds
         .iter()
-        .map(|t| {
-            let (actual, passed) = t.eval(http, iterations).unwrap_or((f64::NAN, false));
-            ThresholdResult {
-                expr: t.expr.clone(),
-                actual,
-                passed,
-            }
-        })
+        .map(|t| t.check(http, iterations))
         .collect()
 }
 
 /// Body of one VU: sets up `vu` fixtures, then runs iterations until stopped.
 ///
-/// Stops when asked to, at `deadline`, or when the shared iteration budget runs out.
-/// A failed VU setup is recorded as one failed iteration of zero duration. Returns
+/// Stops when asked to, at `deadline`, when the shared iteration budget runs
+/// out, or when the run is cancelled. A failed VU setup is recorded as one
+/// failed iteration of zero duration. An iteration or VU setup that the
+/// cancel dropped is not recorded: it says nothing about the service. Returns
 /// the VU scope's cleanup errors.
 async fn vu_loop(
     shared: VuShared,
@@ -955,23 +1028,35 @@ async fn vu_loop(
     stop: Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> Vec<String> {
+    let cancel = shared.scenario.config().cancel.clone();
+    if cancel.is_cancelled() {
+        return vec![];
+    }
+
     let vu = shared.scenario.child_vu(id);
     let mut errors = vec![];
     if let Err(e) = setup_fixtures(&shared.suite, &vu, Scope::Vu).await {
-        shared
-            .metrics
-            .record_iter(Duration::ZERO, Some(format!("vu setup: {e:#}")));
+        if !cancel.is_cancelled() {
+            shared
+                .metrics
+                .record_iter(Duration::ZERO, Some(format!("vu setup: {e:#}")));
+        }
+
         errors.extend(vu.unwind().await);
         return errors;
     }
 
     let test: &TestCase = &shared.suite.tests[shared.test_idx];
-    while may_start_iteration(&stop, deadline, shared.budget.as_deref()) {
+    while !cancel.is_cancelled() && may_start_iteration(&stop, deadline, shared.budget.as_deref()) {
         let started = Instant::now();
         let (result, cleanup, _steps, _paused) = run_test(&shared.suite, &vu, test).await;
+        if matches!(&result, Err(Outcome::Skipped { reason }) if reason == CANCELLED) {
+            continue;
+        }
+
         let err = match (result, cleanup.is_empty()) {
-            (Err(crate::report::Outcome::Failed { message, .. }), _) => Some(message),
-            (Err(crate::report::Outcome::Skipped { reason }), _) => Some(reason),
+            (Err(Outcome::Failed { message, .. }), _) => Some(message),
+            (Err(Outcome::Skipped { reason }), _) => Some(reason),
             (Ok(()), false) => Some(cleanup.join("; ")),
             _ => None,
         };
@@ -998,4 +1083,189 @@ fn may_start_iteration(
         b.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::events::{EventReceiver, EventSink};
+
+    /// A secret the redactor knows, put into iteration errors.
+    const SECRET: &str = "tick-s3cr3t";
+
+    /// The `LoadTick`s queued in `rx`, in order.
+    fn ticks(rx: &mut EventReceiver) -> Vec<LoadSnapshot> {
+        std::iter::from_fn(|| rx.try_recv())
+            .filter_map(|e| match e {
+                Event::LoadTick(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A service with a `/ok` that answers 200 and a `/fail` that answers 500.
+    #[cfg(feature = "axum")]
+    async fn server() -> crate::TestServer {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let app = axum::Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/fail", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+        crate::TestServer::axum(app).await.unwrap()
+    }
+
+    /// Ticks arrive while a scenario runs, never go back, and the last one
+    /// carries exactly the report's statistics and errors, masked.
+    #[cfg(feature = "axum")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ticks_arrive_and_add_up_to_the_report() {
+        let srv = server().await;
+        let n = Arc::new(AtomicUsize::new(0));
+        let suite = Suite::new("s").test("t", move |cx| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            async move {
+                cx.request("GET", "/ok").expect(200).await?;
+                if i.is_multiple_of(4) {
+                    cx.request("GET", "/fail").expect(500).await?;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                anyhow::ensure!(!i.is_multiple_of(5), "bad {SECRET}");
+                Ok(())
+            }
+        });
+        let executor = Executor::ConstantVus {
+            vus: 2,
+            duration: Duration::from_millis(400),
+        };
+        let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+        let (sink, mut rx) = EventSink::new();
+        let cfg = RunConfig::new(srv.base_url()).quiet(true).events(sink);
+        cfg.redactor.secret(SECRET);
+        let report = run_load(&plan, &cfg).await;
+        let ticks = ticks(&mut rx);
+
+        assert!(ticks.len() >= 3, "{ticks:#?}");
+        for pair in ticks.windows(2) {
+            assert!(pair[0].elapsed_ms <= pair[1].elapsed_ms);
+            assert!(pair[0].requests <= pair[1].requests);
+            assert!(pair[0].iterations <= pair[1].iterations);
+        }
+
+        let sc = &report.scenarios[0];
+        let last = ticks.last().unwrap();
+        assert!(sc.http.failed > 0 && sc.iterations.failed > 0, "{sc:#?}");
+        assert_eq!(last.scenario, "t");
+        assert_eq!(last.http_stats, sc.http);
+        assert_eq!(last.iteration_stats, sc.iterations);
+        assert_eq!(last.errors, sc.sample_errors);
+        assert_eq!(last.elapsed_ms, sc.duration_ms);
+        assert_eq!(
+            (last.requests, last.failed_requests),
+            (sc.http.count, sc.http.failed)
+        );
+        assert_eq!(
+            (last.iterations, last.failed_iterations),
+            (sc.iterations.count, sc.iterations.failed)
+        );
+
+        let json = serde_json::to_string(&ticks).unwrap();
+        assert!(!json.contains(SECRET) && json.contains("bad ***"), "{json}");
+    }
+
+    /// A suite whose test `t` takes 10 ms, with a VU fixture whose teardown
+    /// counts in `torn_down`.
+    fn slow_suite(torn_down: &Arc<AtomicUsize>) -> Suite {
+        let torn_down = torn_down.clone();
+        Suite::new("s")
+            .fixture_with_teardown(
+                "login",
+                Scope::Vu,
+                |_cx| async { Ok(1) },
+                move |_cx| {
+                    let torn_down = torn_down.clone();
+                    async move {
+                        torn_down.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .test("t", |_cx| async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(())
+            })
+    }
+
+    /// A cancel ends a long constant or ramping scenario at once: no
+    /// iteration counts as failed, every VU's teardown runs, and later
+    /// scenarios don't start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_stops_the_scenario_and_its_cleanups_run() {
+        let long = Duration::from_secs(60);
+        let executors = [
+            Executor::ConstantVus {
+                vus: 2,
+                duration: long,
+            },
+            Executor::RampingVus {
+                stages: vec![
+                    Stage {
+                        duration: Duration::from_millis(100),
+                        target: 2,
+                    },
+                    Stage {
+                        duration: long,
+                        target: 2,
+                    },
+                ],
+            },
+        ];
+        for executor in executors {
+            let torn_down = Arc::new(AtomicUsize::new(0));
+            let plan = LoadPlan::new(slow_suite(&torn_down))
+                .scenario(Scenario::new("t", executor.clone()))
+                .scenario(Scenario::new("t", executor.clone()));
+            let cfg = RunConfig::default().quiet(true);
+            let cancel = cfg.cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel();
+            });
+
+            let started = Instant::now();
+            let report = run_load(&plan, &cfg).await;
+            assert!(started.elapsed() < Duration::from_secs(10), "{executor:?}");
+            assert_eq!(report.scenarios.len(), 1, "{executor:?}");
+            let sc = &report.scenarios[0];
+            assert!(sc.iterations.count > 0, "{executor:?}");
+            assert_eq!(sc.iterations.failed, 0, "{:?}", sc.sample_errors);
+            assert_eq!(torn_down.load(Ordering::SeqCst), 2, "{executor:?}");
+        }
+    }
+
+    /// A VU that starts after the cancel sets nothing up and records nothing.
+    #[tokio::test]
+    async fn a_vu_started_after_the_cancel_does_nothing() {
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let plan = LoadPlan::new(slow_suite(&torn_down));
+        let cfg = RunConfig::default().quiet(true);
+        cfg.cancel.cancel();
+        let suite = Arc::new(plan.suite.clone());
+        let shared = make_shared(&suite, &cfg).unwrap();
+        let metrics = Arc::new(Metrics::new());
+        let vu = VuShared {
+            suite,
+            scenario: Ctx::root(shared).child_metrics("t", metrics.clone()),
+            test_idx: 0,
+            budget: None,
+            metrics: metrics.clone(),
+        };
+
+        assert_eq!(vu_loop(vu, 0, Arc::default(), None).await, [""; 0]);
+        assert_eq!(metrics.iter_count.load(Ordering::Relaxed), 0);
+        assert_eq!(torn_down.load(Ordering::SeqCst), 0);
+    }
 }

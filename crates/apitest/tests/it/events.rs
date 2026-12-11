@@ -398,3 +398,19 @@ fn events_without_a_start_offset_still_read() {
     .unwrap();
     assert!(matches!(step, Event::StepFinished { at_ms: None, .. }));
 }
+
+/// A `load_tick` written before ticks carried the scenario, its statistics
+/// and errors still reads, with those empty.
+#[test]
+fn load_ticks_without_statistics_still_read() {
+    let tick: Event = serde_json::from_str(
+        r#"{"event":"load_tick","elapsed_ms":1000.0,"requests":5,"failed_requests":1,"iterations":2,"failed_iterations":0}"#,
+    )
+    .unwrap();
+    let Event::LoadTick(s) = tick else {
+        panic!("not a tick: {tick:?}")
+    };
+    assert_eq!(s.requests, 5);
+    assert!(s.scenario.is_empty() && s.errors.is_empty());
+    assert_eq!(s.http_stats, apitest::events::Stats::default());
+}
