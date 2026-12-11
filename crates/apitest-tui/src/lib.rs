@@ -330,7 +330,7 @@ async fn event_loop(
                     }
                 }
             }
-            Some(asked) = runner.prompts.recv() => app.prompt(asked),
+            Some(asked) = runner.prompts.recv() => open_prompt(app, active.as_ref(), asked),
             event = next_event(active.as_mut()) => {
                 if fold(app, active.as_mut(), event) && let Some(run) = active.take() {
                     app.run_done(run.task.await);
@@ -352,6 +352,15 @@ async fn event_loop(
     }
 
     Ok(())
+}
+
+/// Opens `asked` in `app`, unless the `active` run is cancelled: a prompt
+/// sent just before watch mode cancelled it is dropped, and fails as
+/// cancelled.
+fn open_prompt(app: &mut App, active: Option<&ActiveRun>, asked: prompt::Asked) {
+    if !active.is_some_and(|run| run.cancel.is_cancelled()) {
+        app.prompt(asked);
+    }
 }
 
 /// The next event of the active run; never resolves without one.

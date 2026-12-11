@@ -79,25 +79,30 @@ fn draw_prompt(f: &mut Frame, area: Rect, m: &Modal) {
         Mode::Note => lines.push(Line::from(format!("note (optional): {}▏", m.note))),
         Mode::Menu => {}
     }
-    lines.push(Line::from(m.keys()).cyan());
 
     let width = area.width.saturating_sub(4).min(80);
     let inner = usize::from(width.saturating_sub(2)).max(1);
-    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
-    let popup = area.centered(
-        Constraint::Length(width),
-        Constraint::Length(u16::try_from(rows + 2).unwrap_or(u16::MAX)),
-    );
+    let rows = |l: &Line| l.width().max(1).div_ceil(inner);
+    let keys = Line::from(m.keys()).cyan();
+    let key_rows = u16::try_from(rows(&keys)).unwrap_or(u16::MAX);
+    let text_rows: usize = lines.iter().map(rows).sum();
+    let height = u16::try_from(text_rows + 2)
+        .unwrap_or(u16::MAX)
+        .saturating_add(key_rows)
+        .min(area.height);
+    let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
     f.render_widget(Clear, popup);
     let block = Block::bordered()
         .title(title)
         .border_style(Style::new().fg(color));
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        popup,
-    );
+    // The keys get rows of their own: a message that wraps more than
+    // estimated, or a narrow terminal, cuts the message, never the keys.
+    let [text, below] = Layout::vertical([Constraint::Min(0), Constraint::Length(key_rows)])
+        .areas(block.inner(popup));
+    f.render_widget(block, popup);
+    let wrap = Wrap { trim: false };
+    f.render_widget(Paragraph::new(lines).wrap(wrap), text);
+    f.render_widget(Paragraph::new(keys).wrap(wrap), below);
 }
 
 /// The tab bar on the left; on the right the shown run's status, what it
@@ -248,6 +253,32 @@ pub(crate) mod tests {
         let shown = screen(&app, now, 100, 5);
         assert!(shown.contains("run #1 · crashed"), "{shown}");
         assert!(shown.contains("the run crashed: oops"), "{shown}");
+    }
+
+    /// The keys of a prompt stay whole on an 80-column terminal and in a
+    /// narrow split, also under a message too long for the popup.
+    #[test]
+    fn a_prompt_shows_all_its_keys_when_narrow() {
+        use apitest::prompt::{Prompt, PromptKind};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (kind, width) in [(PromptKind::Ask, 80), (PromptKind::Pause, 60)] {
+            let mut app = App::new(Selection::All, std::collections::HashMap::new());
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            let prompt = Prompt {
+                kind,
+                test: "s::t".into(),
+                step: None,
+                message: "check the inbox ".repeat(60),
+                last_response: None,
+            };
+            app.prompt(crate::prompt::Asked { prompt, reply });
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let shown = screen(&app, Instant::now(), width, 24);
+            // Wrapped where needed: `a abort` and `run` may sit on two rows.
+            let whole = shown.contains("a abort run") || shown.contains("│run ");
+            assert!(shown.contains("a abort") && whole, "{kind}: {shown}");
+        }
     }
 
     #[test]
