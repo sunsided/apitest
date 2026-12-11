@@ -192,7 +192,7 @@ jobs:
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
           for pkg in npm/dist/*/; do npm publish "$pkg" --access public --provenance --tag "$tag"; done
-      - name: Publish @apitest/cli
+      - name: Publish @sunsided/apitest
         run: |
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac

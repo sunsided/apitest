@@ -1,6 +1,6 @@
 "use strict";
 // Programmatic access to the native binary, e.g. from build scripts:
-//   const { binaryPath } = require("@apitest/cli");
+//   const { binaryPath } = require("@sunsided/apitest");
 //   execFileSync(binaryPath(), ["run", "suites/"], { stdio: "inherit" });
 
 const path = require("node:path");

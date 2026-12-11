@@ -14,7 +14,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, bail};
 use clap::{ColorChoice, Parser, Subcommand};
 
-use crate::tui::cargo::Cargo;
+use crate::tui::cargo::{BUILD_SUITE, Cargo};
 use apitest::Cancel;
 use apitest::SuiteReport;
 use apitest::events::{Event, RunOutcome};
@@ -252,10 +252,15 @@ async fn run(args: RunArgs) -> Result<bool> {
     let passed = reports.iter().all(SuiteReport::passed);
     match &outcome {
         RunOutcome::Crashed { message } => eprintln!("{message}"),
-        RunOutcome::Failed if passed => {
+        // The merge adds a failed `[cargo]::exit` test then.
+        RunOutcome::Failed
+            if reports
+                .iter()
+                .any(|r| r.suite == BUILD_SUITE && r.tests.iter().any(|t| t.name == "exit")) =>
+        {
             print_output();
             eprintln!(
-                "cargo failed although every apitest test passed: a test target that doesn't report to apitest may have failed (its output is above); --test runs only the targets named"
+                "cargo failed although no apitest test did: a test binary whose setup failed (it never reports to apitest), or a test target that doesn't report to apitest, may have failed (its output is above); --test runs only the targets named"
             );
         }
         _ => {}
