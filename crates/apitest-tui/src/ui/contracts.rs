@@ -119,15 +119,19 @@ fn detail(c: &Contracts) -> (String, Vec<Line<'static>>) {
     };
 
     lines.extend(pin_lines(row, c.lockfile.is_some()));
+    // With the drift check off, the line above already says why nothing is checked.
+    if c.checked {
+        lines.push(Line::default());
+        lines.extend(match target {
+            Some(t) => drift_lines(c.report(row, t), t),
+            None => vec![Line::from("no drift target is selected").dim()],
+        });
+    }
     lines.push(Line::default());
-    let title = if let Some(t) = target {
-        lines.extend(drift_lines(c.report(row, t), t));
-        format!(" {} @ {t} ", row.name)
-    } else {
-        lines.push(Line::from("no drift target is selected").dim());
-        format!(" {} ", row.name)
+    let title = match target {
+        Some(t) => format!(" {} @ {t} ", row.name),
+        None => format!(" {} ", row.name),
     };
-    lines.push(Line::default());
     lines.extend(coverage_lines(row));
     (title, lines)
 }
@@ -307,6 +311,9 @@ mod tests {
             lock: None,
             ..row("billing", "aa")
         }];
+        let shown = screen(&app, Instant::now(), 100, 20);
+        assert!(!shown.contains("no drift target is selected"), "{shown}");
+        app.contracts.checked = true;
         let shown = screen(&app, Instant::now(), 100, 20);
         assert!(shown.contains("no drift target is selected"), "{shown}");
         assert!(shown.contains("Lockfile  none"), "{shown}");
