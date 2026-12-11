@@ -18,7 +18,7 @@ use apitest::suite::Concurrency;
 
 use crate::tui::history::{Dropped, FingerprintEntry};
 
-/// The suite of the test that shows a failed build.
+/// The suite of the tests that show a failed build or cargo run.
 pub(crate) const BUILD_SUITE: &str = "[cargo]";
 
 /// One test process's connection.
@@ -126,6 +126,9 @@ pub(crate) struct Merge {
     /// What cargo's build flags resolve to, added to every process's
     /// fingerprint: the processes don't know how they were built.
     pub(crate) build: Vec<(String, String)>,
+    /// Whether the run is under nextest, which runs each test in a process
+    /// of its own, so a test id may come from several processes.
+    pub(crate) nextest: bool,
 }
 
 impl Merge {
@@ -319,6 +322,8 @@ impl Merge {
     /// combined suite reports, the summed `Dropped` and `RunFinished` of
     /// `ms`, and what the run's file records besides. Without any
     /// connection, a failed cargo shows its output as a failed test.
+    /// Under `cargo test`, test ids that two processes planned fail the
+    /// test `[cargo]::duplicate_ids`.
     pub(crate) fn finish(mut self, exit: Exit, ms: f64) -> (Vec<Event>, Facts) {
         let facts = self.facts();
         if !facts.connected {
@@ -330,30 +335,80 @@ impl Merge {
             return (events, facts);
         }
 
-        let mut events: Vec<Event> = self
-            .suites
-            .drain(..)
-            .map(|mut s| {
-                if let (Some(a), Some(b)) = (s.first_start, s.last_finish) {
-                    s.report.duration_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
-                }
-                Event::SuiteFinished {
-                    report: s.report,
-                    setup_chain: s.setup_chain,
-                }
-            })
-            .collect();
+        let mut outcome = self.outcome(&exit);
+        let mut events = vec![];
+        if let Some(message) = self.duplicates() {
+            events = self.fail("duplicate_ids", &message, vec![]);
+            if outcome == RunOutcome::Passed {
+                outcome = RunOutcome::Failed;
+            }
+        }
+        events.extend(self.suites.drain(..).map(|mut s| {
+            if let (Some(a), Some(b)) = (s.first_start, s.last_finish) {
+                s.report.duration_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+            }
+            Event::SuiteFinished {
+                report: s.report,
+                setup_chain: s.setup_chain,
+            }
+        }));
         events.push(self.dropped());
         let run = match self.first.take() {
             Some(Event::RunStarted { run, .. }) => run,
             _ => RunId(String::new()),
         };
-        events.push(Event::RunFinished {
-            run,
-            outcome: self.outcome(&exit),
-            ms,
-        });
+        events.push(Event::RunFinished { run, outcome, ms });
         (events, facts)
+    }
+
+    /// Adds the failed test `name` of [`BUILD_SUITE`] with `message` and
+    /// `logs` to the run, under the first process's identity; returns its
+    /// events, from its plan to its `TestFinished`.
+    fn fail(&mut self, name: &str, message: &str, logs: Vec<String>) -> Vec<Event> {
+        let Some(started) = self.first.clone() else {
+            return vec![];
+        };
+        let (events, report) = cargo_test(started, name, message, logs, 0.0);
+        let r = &mut self.suite(BUILD_SUITE).report;
+        r.not_run = false;
+        put_test(r, report);
+        events
+    }
+
+    /// Under `cargo test`, one line per test id that more than one
+    /// process planned, naming each by its tests; `None` if there is none
+    /// or under nextest. Each binary runs once per cargo invocation, and a
+    /// rerun's invocations select distinct ids, so such an id is defined
+    /// in two binaries, and the merge keeps only one of its results.
+    /// (`Selection::Matching`, whose filters could overlap, can't reach a
+    /// `--cargo` run: `--only` conflicts with `--cargo`.)
+    fn duplicates(&self) -> Option<String> {
+        if self.nextest {
+            return None;
+        }
+        let mut by_id: BTreeMap<&str, Vec<&Conn>> = BTreeMap::new();
+        for c in self.conns.values() {
+            for (_, t) in &c.planned {
+                let cs = by_id.entry(&t.id).or_default();
+                // A process that planned an id twice is still one binary.
+                if !cs.last().is_some_and(|l| std::ptr::eq(*l, c)) {
+                    cs.push(c);
+                }
+            }
+        }
+        let lines: Vec<String> = by_id
+            .into_iter()
+            .filter(|(_, cs)| cs.len() > 1)
+            .map(|(id, cs)| {
+                let procs: Vec<String> = cs.iter().map(|c| format!("(tests: {})", c.ids(None))).collect();
+                format!(
+                    "test id {id} is defined in {} test binaries, whose processes planned {}; only one result is kept, so rename one",
+                    cs.len(),
+                    procs.join(" and ")
+                )
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// The run's outcome: crashed if a process crashed, one line each;
@@ -520,10 +575,37 @@ fn put_test(report: &mut SuiteReport, t: TestReport) {
 /// connected: one failed test in [`BUILD_SUITE`] whose logs are cargo's
 /// `output`.
 fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
-    let id = format!("{BUILD_SUITE}::build");
     let message = "the run failed before any test process connected; cargo's output and the error are in Logs";
+    let started = Event::RunStarted {
+        version: apitest::events::VERSION,
+        run: RunId(String::new()),
+        fingerprint: String::new(),
+        fingerprint_inputs: vec![],
+        host: String::new(),
+        suites: vec![],
+    };
+    let (mut events, _) = cargo_test(started, "build", message, output, ms);
+    events.push(Event::RunFinished {
+        run: RunId(String::new()),
+        outcome: RunOutcome::Failed,
+        ms,
+    });
+    events
+}
+
+/// The events of the failed test `name` of [`BUILD_SUITE`] that took
+/// `ms` and failed with `message`: `started` planning it alone, then its
+/// start, `logs` as its Logs, and its end; and its report.
+fn cargo_test(
+    mut started: Event,
+    name: &str,
+    message: &str,
+    logs: Vec<String>,
+    ms: f64,
+) -> (Vec<Event>, TestReport) {
+    let id = format!("{BUILD_SUITE}::{name}");
     let report = TestReport {
-        name: "build".into(),
+        name: name.into(),
         id: id.clone(),
         outcome: Outcome::Failed {
             message: message.into(),
@@ -534,40 +616,28 @@ fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
         teardown_errors: vec![],
         steps: vec![],
     };
-    let mut events = vec![
-        Event::RunStarted {
-            version: apitest::events::VERSION,
-            run: RunId(String::new()),
-            fingerprint: String::new(),
-            fingerprint_inputs: vec![],
-            host: String::new(),
-            suites: vec![SuitePlan {
-                suite: BUILD_SUITE.into(),
-                tests: vec![TestPlan {
-                    id: id.clone(),
-                    name: "build".into(),
-                    concurrency: Concurrency::default(),
-                    resources: vec![],
-                }],
+    if let Event::RunStarted { suites, .. } = &mut started {
+        *suites = vec![SuitePlan {
+            suite: BUILD_SUITE.into(),
+            tests: vec![TestPlan {
+                id: id.clone(),
+                name: name.into(),
+                concurrency: Concurrency::default(),
+                resources: vec![],
             }],
-        },
-        Event::TestStarted { id },
-    ];
-    let scope = format!("{BUILD_SUITE}/build");
-    events.extend(output.into_iter().map(|line| Event::Log {
+        }];
+    }
+    let scope = format!("{BUILD_SUITE}/{name}");
+    let mut events = vec![started, Event::TestStarted { id }];
+    events.extend(logs.into_iter().map(|line| Event::Log {
         scope: scope.clone(),
         line,
     }));
     events.push(Event::TestFinished {
-        report,
+        report: report.clone(),
         chain: vec![],
     });
-    events.push(Event::RunFinished {
-        run: RunId(String::new()),
-        outcome: RunOutcome::Failed,
-        ms,
-    });
-    events
+    (events, report)
 }
 
 /// `fingerprint` with `build` folded in: SHA-256 over both, as hex.
@@ -1017,6 +1087,71 @@ mod tests {
             report(&out).setup_error.as_deref(),
             Some("no db (tests: s::a)\nno db (tests: s::b)")
         );
+        assert_eq!(outcome(&out), RunOutcome::Failed);
+    }
+
+    /// Under `cargo test`, two processes that plan the same test id fail
+    /// `[cargo]::duplicate_ids`, naming the id and both processes, even
+    /// when the merged copy passed; under nextest, where every test runs
+    /// in a process of its own, they don't.
+    #[test]
+    fn a_test_id_from_two_binaries_fails_under_cargo_test() {
+        let merged = |nextest: bool| {
+            let mut m = Merge {
+                nextest,
+                ..Merge::default()
+            };
+            let mut out = feed(
+                &mut m,
+                0,
+                process("f", "h", "s::a", Outcome::Passed, RunOutcome::Passed),
+            );
+            let mut b = process("f", "h", "s::a", Outcome::Passed, RunOutcome::Failed);
+            b[0] = started("f", "h", &["s::a", "s::b"]);
+            out.extend(feed(&mut m, 1, b));
+            out.extend(m.finish(Exit::default(), 1.0).0);
+            out
+        };
+
+        let out = merged(false);
+        assert_eq!(
+            finished_ids(&out),
+            ["s::a", "s::a", "[cargo]::duplicate_ids"]
+        );
+        let message = out.iter().find_map(|e| match e {
+            Event::TestFinished { report, .. } if report.id == "[cargo]::duplicate_ids" => {
+                match &report.outcome {
+                    Outcome::Failed { message, .. } => Some(message.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "test id s::a is defined in 2 test binaries, whose processes planned (tests: s::a) \
+                 and (tests: s::a, s::b); only one result is kept, so rename one"
+            )
+        );
+        assert_eq!(outcome(&out), RunOutcome::Failed);
+
+        let out = merged(true);
+        assert_eq!(finished_ids(&out), ["s::a", "s::a"]);
+    }
+
+    /// A run whose processes all passed is failed by a duplicate id.
+    #[test]
+    fn a_duplicate_id_fails_a_passing_run() {
+        let mut m = Merge::default();
+        for conn in [0, 1] {
+            feed(
+                &mut m,
+                conn,
+                process("f", "h", "s::a", Outcome::Passed, RunOutcome::Passed),
+            );
+        }
+        let (out, _) = m.finish(Exit::default(), 1.0);
         assert_eq!(outcome(&out), RunOutcome::Failed);
     }
 

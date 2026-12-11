@@ -530,6 +530,7 @@ async fn follow(
         }
     };
     let mut run = Following::new(cargo.fingerprint_inputs(), tx);
+    run.merge.nextest = cargo.nextest();
     let mut failed = listener.is_none();
     let mut listed = None;
     if listener.is_some() && listing {
