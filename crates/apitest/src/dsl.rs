@@ -41,6 +41,7 @@ pub use actor::Actor;
 pub use data::{capture, link_containing, links, unique, unique_email};
 #[doc(hidden)]
 pub use helpers::Retry;
+pub(crate) use helpers::{StepIds, attempt_name, step_begun, step_ended};
 pub use helpers::{actor, current_trace, cx, defer, env, step, step_retry, undo, visit};
 pub use json::{AsJson, json_includes};
 #[cfg(feature = "rhai")]

@@ -102,13 +102,7 @@ where
 
     async move {
         let cx = current().ok();
-        if let Some(cx) = &cx {
-            cx.log(format!("▸ {name}"));
-        }
-
-        let ids = cx
-            .as_ref()
-            .and_then(|cx| crate::events::step_started(cx, &name));
+        let ids = cx.as_ref().and_then(|cx| step_begun(cx, &name));
         let started = Instant::now();
         let work = crate::prompt::in_step(name.clone(), work);
         let result = match ids {
@@ -116,24 +110,46 @@ where
             None => work.await,
         };
         if let Some(cx) = &cx {
-            let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
             let error = result.as_ref().err().map(|e| format!("{e:#}"));
-            if let Some((id, _)) = ids {
-                crate::events::step_finished(cx, id, started, duration_ms, error.clone());
-            }
-
-            cx.record_step(StepReport {
-                name: name.clone(),
-                duration_ms,
-                error,
-                id: ids.map(|(id, _)| id),
-                parent: ids.and_then(|(_, parent)| parent),
-                verdict: None,
-            });
+            step_ended(cx, &name, ids, started, error);
         }
 
         result.with_context(|| format!("step '{name}' failed"))
     }
+}
+
+/// The step ids of a step `name` and its parent, as [`crate::events::step_started`].
+pub(crate) type StepIds = Option<(crate::events::StepId, Option<crate::events::StepId>)>;
+
+/// Logs the start of step `name` in `cx` and sends its `StepStarted`
+/// event; returns its ids when the run has an event sink.
+pub(crate) fn step_begun(cx: &Ctx, name: &str) -> StepIds {
+    cx.log(format!("▸ {name}"));
+    crate::events::step_started(cx, name)
+}
+
+/// Sends `StepFinished` for step `name`, begun `started` with `ids`, and
+/// records it in `cx` with its `error`, if it failed.
+pub(crate) fn step_ended(
+    cx: &Ctx,
+    name: &str,
+    ids: StepIds,
+    started: Instant,
+    error: Option<String>,
+) {
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Some((id, _)) = ids {
+        crate::events::step_finished(cx, id, started, duration_ms, error.clone());
+    }
+
+    cx.record_step(StepReport {
+        name: name.to_string(),
+        duration_ms,
+        error,
+        id: ids.map(|(id, _)| id),
+        parent: ids.and_then(|(_, parent)| parent),
+        verdict: None,
+    });
 }
 
 /// Runs `work()` as a [`step`] that a person can run again after it failed.

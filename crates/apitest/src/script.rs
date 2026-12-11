@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio::runtime::Handle;
 
@@ -33,6 +33,36 @@ thread_local! {
     /// to the run's event sink. A [`SyncCtx`], so a helper can also wait for
     /// async work of the run (the JWKS fetch of `verify_signature`).
     static CALLBACK: RefCell<Option<SyncCtx>> = const { RefCell::new(None) };
+    /// The script steps open on this thread, innermost last (see
+    /// [`SyncCtx::step_begin`]).
+    static STEPS: RefCell<Vec<OpenStep>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A script step that has begun and not yet ended.
+struct OpenStep {
+    /// The step's name, as prompts inside it show it.
+    name: String,
+    /// Its event ids, when the run has an event sink.
+    ids: crate::dsl::StepIds,
+    /// When it began.
+    started: Instant,
+}
+
+/// `fut` inside the innermost script step open on this thread, if any, so
+/// that steps, requests and prompts in it see the step as theirs.
+fn in_open_step<F: std::future::Future>(fut: F) -> impl std::future::Future<Output = F::Output> {
+    let step = STEPS.with(|s| s.borrow().last().map(|o| (o.name.clone(), o.ids)));
+    async move {
+        let Some((name, ids)) = step else {
+            return fut.await;
+        };
+
+        let fut = crate::prompt::in_step(name, fut);
+        match ids {
+            Some((id, _)) => crate::events::in_step(id, fut).await,
+            None => fut.await,
+        }
+    }
 }
 
 /// Sets its flag when dropped.
@@ -50,13 +80,17 @@ impl Drop for CancelOnDrop {
 /// Runs `f` with `flag` as this thread's stop flag (see [`cancelled`]) and
 /// `cx` as the callback's context: [`hmac()`] registers keys with its run's
 /// redactor, [`verify_signature()`] reads its signing keys, and its event sink
-/// gets `print()` output.
+/// gets `print()` output. Starts without open steps, and drops those `f`
+/// left open (a script stopped inside one), so they don't leak into the next
+/// callback on this thread.
 pub(crate) fn with_cancel<T>(flag: Arc<AtomicBool>, cx: SyncCtx, f: impl FnOnce() -> T) -> T {
     let previous = CANCEL.with(|c| c.replace(Some(flag)));
     let previous_cx = CALLBACK.with(|c| c.replace(Some(cx)));
+    let previous_steps = STEPS.take();
     let out = f();
     CANCEL.with(|c| *c.borrow_mut() = previous);
     CALLBACK.with(|c| *c.borrow_mut() = previous_cx);
+    STEPS.set(previous_steps);
     out
 }
 
@@ -272,7 +306,90 @@ impl SyncCtx {
     /// Panics when called from an async task of the runtime itself; use it only
     /// from `spawn_blocking` or a dedicated worker thread.
     pub fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
-        self.rt.block_on(f)
+        self.rt.block_on(in_open_step(f))
+    }
+
+    /// Begins script step `name` inside the innermost open one, as
+    /// [`step`](crate::dsl::step) does: it is logged and timed, and steps,
+    /// requests and prompts belong to it until [`SyncCtx::step_end`].
+    pub fn step_begin(&self, name: &str) {
+        let ids = self.block_on(async { crate::dsl::step_begun(&self.cx, name) });
+        STEPS.with(|s| {
+            s.borrow_mut().push(OpenStep {
+                name: name.to_string(),
+                ids,
+                started: Instant::now(),
+            });
+        });
+    }
+
+    /// Ends the innermost open script step and records it, failed with
+    /// `error` if there is one. Does nothing when no step is open.
+    pub fn step_end(&self, error: Option<String>) {
+        if let Some(open) = STEPS.with(|s| s.borrow_mut().pop()) {
+            crate::dsl::step_ended(&self.cx, &open.name, open.ids, open.started, error);
+        }
+    }
+
+    /// Runs `work` as script step `name`, as [`step`](crate::dsl::step).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `work`, with the step name added as context.
+    pub fn step<T>(&self, name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.step_begin(name);
+        let result = work();
+        self.step_end(result.as_ref().err().map(|e| format!("{e:#}")));
+        result.with_context(|| format!("step '{name}' failed"))
+    }
+
+    /// Runs `work` as script step `name` that a person can run again after
+    /// it failed, as [`step_retry`](crate::dsl::step_retry).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the last attempt, with the person's verdict
+    /// added when they did not retry.
+    pub fn step_retry<T>(&self, name: &str, mut work: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut attempt = 1;
+        loop {
+            let error = match self.step(&crate::dsl::attempt_name(name, attempt), &mut work) {
+                Ok(value) => return Ok(value),
+                Err(e) => e,
+            };
+            if !self.retry(name, &format!("{error:#}"))? {
+                return Err(error);
+            }
+
+            attempt += 1;
+        }
+    }
+
+    /// After step `name` failed with `error`: whether a person wants it run
+    /// again. `false` in a run that does not ask, which shows no prompt.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with `error` after the person's verdict, when they fail, skip
+    /// or abort, or when the prompt fails.
+    pub fn retry(&self, name: &str, error: &str) -> Result<bool> {
+        if !self.cx.asks() {
+            return Ok(false);
+        }
+
+        // The prompt names the step it asks about, which has ended by now.
+        STEPS.with(|s| {
+            s.borrow_mut().push(OpenStep {
+                name: name.to_string(),
+                ids: None,
+                started: Instant::now(),
+            });
+        });
+        let asked = self.ask(crate::prompt::PromptKind::Retry, error, None);
+        STEPS.with(|s| s.borrow_mut().pop());
+        asked
+            .map(|_| true)
+            .map_err(|verdict| anyhow::anyhow!("{verdict:#}: {error}"))
     }
 
     /// `cx.pause` / `cx.confirm` / `cx.ask` / `cx.ask_secret` of the scripts
@@ -305,10 +422,22 @@ impl SyncCtx {
             }
         }
 
+        self.ask(kind, message, timeout)
+    }
+
+    /// Asks a person through [`Ctx::prompt`], on the runtime, inside the
+    /// innermost open script step. This thread only waits for the answer and
+    /// gives up as soon as the callback is stopped.
+    fn ask(
+        &self,
+        kind: crate::prompt::PromptKind,
+        message: &str,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let (cx, message) = (self.cx.clone(), message.to_string());
-        let task = self
-            .rt
-            .spawn(async move { cx.prompt(kind, message, timeout).await });
+        let task = self.rt.spawn(in_open_step(async move {
+            cx.prompt(kind, message, timeout).await
+        }));
         loop {
             if cancelled() {
                 task.abort();
