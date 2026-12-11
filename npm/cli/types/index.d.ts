@@ -6,8 +6,8 @@
 //
 // Enable in a suite file:
 //   // @ts-check
-//   /// <reference types="@apitest/cli" />
-// or with a jsconfig.json: { "compilerOptions": { "checkJs": true, "lib": ["es2023"], "types": ["@apitest/cli"] } }
+//   /// <reference types="@sunsided/apitest" />
+// or with a jsconfig.json: { "compilerOptions": { "checkJs": true, "lib": ["es2023"], "types": ["@sunsided/apitest"] } }
 
 declare namespace apitest {
   /** Lifetime of a fixture value. */

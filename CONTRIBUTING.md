@@ -96,7 +96,7 @@ It asks before it creates and pushes the tag. The tag then triggers:
   environment;
 - `release-binaries.yml`: builds auditable binaries for Linux (glibc and musl), macOS and
   Windows with SBOMs and attestations, creates the GitHub Release with generated notes, and
-  publishes `@apitest/cli` and its platform packages to npm via trusted publishing, from the
+  publishes `@sunsided/apitest` and its platform packages to npm via trusted publishing, from the
   protected `npm` environment.
 
 Verify a downloaded binary with `gh attestation verify <archive-or-binary> --repo sunsided/apitest`.
