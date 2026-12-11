@@ -90,8 +90,8 @@ Releases are prepared by [release-plz](https://release-plz.dev/) (`release-plz.t
    dependencies, and adds the new section to the root `CHANGELOG.md`.
    - The bump comes from the commit subjects. In `0.x`, subjects starting with Break, Change,
      Rename, Replace, Remove, Drop or Delete, or a `BREAKING CHANGE:` line, give a minor bump;
-     everything else gives a patch bump. cargo-semver-checks raises it to a minor bump when the
-     public API breaks.
+     everything else gives a patch bump. API breaks are not detected automatically (no
+     cargo-semver-checks), so raise the version in the release PR when a change breaks the API.
    - Review the changelog and the version in the PR, and edit them there if needed.
 2. To release, merge the release PR. release-plz then creates the `vX.Y.Z` tag on it (one tag
    for the whole workspace). It does not publish and does not create the GitHub Release.

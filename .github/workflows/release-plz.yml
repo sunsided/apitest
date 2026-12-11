@@ -5,7 +5,8 @@
 #
 # Both jobs act with a GitHub App token (RELEASE_APP_CLIENT_ID, RELEASE_APP_PRIVATE_KEY):
 # tags and PRs created with GITHUB_TOKEN do not trigger other workflows, so neither the tag
-# workflows nor CI on the release PR would run.
+# workflows nor CI on the release PR would run. Both jobs run in the `release-plz` environment,
+# which holds the App's private key and accepts only `main`.
 name: Release-plz
 
 on:
@@ -19,6 +20,8 @@ jobs:
     name: release-plz release
     if: github.repository_owner == 'sunsided'
     runs-on: ubuntu-latest
+    environment:
+      name: release-plz
     permissions:
       contents: read
     steps:
@@ -46,6 +49,8 @@ jobs:
     name: release-plz release-pr
     if: github.repository_owner == 'sunsided'
     runs-on: ubuntu-latest
+    environment:
+      name: release-plz
     permissions:
       contents: read
     # One release-pr run at a time; queue instead of cancelling, so the PR ends up current.

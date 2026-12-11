@@ -16,8 +16,10 @@ git_release_enable = false
 # name (git-only mode), but only apitest-cli creates it (below).
 git_tag_name = "v{{ version }}"
 git_tag_enable = false
-# Library crates get cargo-semver-checks; an API break forces a breaking bump.
-semver_check = true
+# Off: cargo-semver-checks compiles the workspace (build scripts, proc macros) in the release-pr
+# job, where the App token is in the environment. There is no published baseline yet either.
+# If wanted later, run it in a separate job without secrets and with `contents: read`.
+semver_check = false
 # One CHANGELOG.md at the root, written by apitest-cli (below) with the other crates included.
 changelog_update = false
 # Release PR branches follow the branching model (scripts/check-branch.sh allows release/*).
