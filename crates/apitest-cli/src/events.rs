@@ -1,5 +1,5 @@
-//! `apitest run --events ndjson[=PATH]`: the run's events as
-//! newline-delimited JSON, to stderr or a file.
+//! `apitest run` and `apitest load` with `--events ndjson[=PATH]`: the
+//! run's events as newline-delimited JSON, to stderr or a file.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -28,7 +28,8 @@ pub(crate) fn parse(s: &str) -> Result<EventsOut, String> {
 }
 
 /// The thread that writes the events. Dropping it waits for the thread,
-/// which ends after `RunFinished` or once every sink is gone, so the end of
+/// which ends after `RunFinished` or once every sink is gone (a load run
+/// sends no `RunFinished`), so the end of
 /// the stream is written even when the run panics.
 pub(crate) struct Writer(Option<JoinHandle<std::io::Result<()>>>);
 
