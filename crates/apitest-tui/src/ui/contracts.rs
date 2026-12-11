@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use apitest::contract::{DriftReport, Severity};
 
+use super::scroll;
 use crate::contracts::{Contracts, Row, short, verdict};
 
 /// Draws the matrix and the selected pair's detail into `area`.
@@ -23,7 +24,16 @@ pub(super) fn draw(f: &mut Frame, area: Rect, c: &Contracts) {
     ])
     .areas(area);
     let block = Block::bordered().title(" Contracts × drift targets ");
-    f.render_widget(Paragraph::new(matrix(c)).block(block), top);
+    let mut lines = matrix(c);
+    if !c.rows.is_empty() {
+        // The header stays; the rows under it scroll.
+        let visible = usize::from(top.height.saturating_sub(3));
+        let row = c.row.min(c.rows.len() - 1);
+        let first = scroll::follow(c.top.get(), row, c.rows.len(), visible, scroll::MARGIN);
+        c.top.set(first);
+        lines.drain(1..=first);
+    }
+    f.render_widget(Paragraph::new(lines).block(block), top);
 
     let (title, lines) = detail(c);
     let block = Block::bordered().title(title);
@@ -325,6 +335,28 @@ mod tests {
         let shown = screen(&app, Instant::now(), 120, 20);
         assert!(shown.contains("Switch tabs: 1 Run, 3 Contracts"), "{shown}");
         assert!(shown.contains("like --update-lock; asks first"), "{shown}");
+    }
+
+    /// The matrix scrolls its rows under a fixed header, and moving up
+    /// from the bottom leaves the view where it is.
+    #[test]
+    fn the_matrix_scrolls_with_a_margin() {
+        let mut app = App::new(Selection::All, HashMap::new());
+        app.on_key(key('3'));
+        app.contracts.rows = (0..20).map(|i| row(&format!("c{i:02}"), "aa")).collect();
+        for _ in 0..20 {
+            app.on_key(key('j'));
+            screen(&app, Instant::now(), 100, 20);
+        }
+        assert_eq!(app.contracts.row, 19);
+        for _ in 0..3 {
+            app.on_key(key('k'));
+        }
+        let shown = screen(&app, Instant::now(), 100, 20);
+        assert!(shown.contains("Contract  Version"), "{shown}");
+        assert!(shown.contains("▸ c16") && shown.contains("c19"), "{shown}");
+        assert!(!shown.contains("c13"), "{shown}");
+        assert_eq!(app.contracts.top.get(), 14);
     }
 
     /// The Contracts tab of two contracts, `billing @ qa` selected.

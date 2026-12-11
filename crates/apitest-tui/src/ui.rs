@@ -23,6 +23,7 @@ mod env;
 mod history;
 mod load;
 mod run;
+mod scroll;
 mod timings;
 
 /// Draws `app` as of `now` into `f`.
