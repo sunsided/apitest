@@ -146,6 +146,23 @@ pub(crate) struct RunFile {
     /// How the suites ran.
     #[serde(default)]
     pub(crate) mode: Mode,
+    /// A `--cargo` run's compiled tests, `<package>::<target>::<test id>`,
+    /// the key of its full runs' basis; empty in process.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) compiled: BTreeSet<String>,
+    /// A `--cargo` run's test binaries, `<package>::<target>`, for display.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cargo_targets: Vec<String>,
+    /// A `--cargo` run's cargo profile, `dev` unless a flag said otherwise.
+    #[serde(default)]
+    pub(crate) build_profile: Option<String>,
+    /// A `--cargo` run's target triple, if one was set; `None` is the host's.
+    #[serde(default)]
+    pub(crate) target: Option<String>,
+    /// The rustflags variables cargo reads, as set when a `--cargo` run
+    /// started; for display, not part of the fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) rustflags_env: BTreeMap<String, String>,
     /// SHA-256 over what changes what the run measures; `None` if mixed.
     #[serde(default)]
     pub(crate) fingerprint: Option<String>,
@@ -296,6 +313,11 @@ impl Recorder {
                 suites: BTreeSet::new(),
                 requests: vec![],
                 mode: Mode::InProcess,
+                compiled: BTreeSet::new(),
+                cargo_targets: vec![],
+                build_profile: None,
+                target: None,
+                rustflags_env: BTreeMap::new(),
                 fingerprint: None,
                 fingerprint_inputs: vec![],
                 host: None,
@@ -900,14 +922,19 @@ pub(crate) mod tests {
         assert!(run.fingerprint_inputs.is_empty() && run.chains.is_empty());
         assert!(run.requests.is_empty());
         assert_eq!(run.suites, BTreeSet::from(["billing".to_string()]));
+        assert!(run.compiled.is_empty() && run.cargo_targets.is_empty());
+        assert!(run.build_profile.is_none() && run.target.is_none());
+        assert!(run.rustflags_env.is_empty());
 
-        // Fields a later version adds are ignored, a cargo run reads.
+        // Fields a later version adds are ignored; a cargo run reads.
         let later = MINIMAL.replace(
             r#""version": 1,"#,
             r#""version": 1, "mode": "cargo", "compiled": ["a"], "#,
         );
         fs::write(&path, later).unwrap();
-        assert_eq!(read(&path).unwrap().mode, Mode::Cargo);
+        let cargo = read(&path).unwrap();
+        assert_eq!(cargo.mode, Mode::Cargo);
+        assert_eq!(cargo.compiled, BTreeSet::from(["a".to_string()]));
     }
 
     /// Each required field missing, a newer or no version, and no JSON at

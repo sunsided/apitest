@@ -12,23 +12,27 @@
 //!     merge -->|one run's events| ui[event loop]
 //! ```
 //!
-//! The run ends when cargo exits and every connection closed, or 2 s
-//! after cargo exited; then the merge sends the combined suites and
-//! `RunFinished`, and the run task hands back what the run's file records
-//! besides ([`Record`]). [`run_headless`] runs the same without the UI,
-//! for `cargo apitest run`.
+//! Before the tests run, the list step builds them and lists every
+//! compiled test ([`Listed`]), the basis of the run's comparison. The run
+//! ends when cargo exits and every connection closed, or 2 s after cargo
+//! exited; then the merge sends the combined suites and `RunFinished`,
+//! and the run task hands back what the run's file records besides
+//! ([`Record`]). [`run_headless`] runs the same without the UI and the
+//! list step, for `cargo apitest run`.
 
 mod listen;
 mod merge;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
+use anyhow::{Context as _, bail};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -59,6 +63,31 @@ const OUTPUT_LINES: usize = 500;
 /// after it.
 const FAIL_FAST: [&str; 3] = ["--no-fail-fast", "--fail-fast", "--max-fail"];
 
+/// Cargo and nextest flags that change the build or how nextest runs, but
+/// not which tests run, and whether each takes a value. What they resolve
+/// to goes into the fingerprint ([`Cargo::fingerprint_inputs`]).
+const BUILD: [(&str, bool); 10] = [
+    ("--release", false),
+    ("-r", false),
+    ("--features", true),
+    ("-F", true),
+    ("--all-features", false),
+    ("--no-default-features", false),
+    ("--profile", true),
+    ("--cargo-profile", true),
+    ("--target", true),
+    ("--config-file", true),
+];
+
+/// Cargo flags that pick the packages built, and whether each takes a
+/// value; the compiled tests show what they picked.
+const SCOPE: [(&str, bool); 4] = [
+    ("-p", true),
+    ("--package", true),
+    ("--workspace", false),
+    ("--manifest-path", true),
+];
+
 /// What `apitest tui --cargo` runs: the cargo command, without the
 /// selection a rerun adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +96,9 @@ pub(crate) struct Cargo {
     pub program: OsString,
     /// `test`, or `nextest run`.
     pub subcommand: Vec<String>,
+    /// The list step's subcommand: `test --no-run` or `nextest list`, with
+    /// JSON output.
+    pub list: Vec<String>,
     /// The `--test` targets.
     pub targets: Vec<String>,
     /// Further cargo arguments, passed before `--`.
@@ -89,11 +121,18 @@ impl Cargo {
         mut args: Vec<String>,
         test_args: Vec<String>,
     ) -> Self {
-        let subcommand = if nextest {
-            vec!["nextest", "run"]
+        let (subcommand, list) = if nextest {
+            (
+                vec!["nextest", "run"],
+                vec!["nextest", "list", "--message-format", "json"],
+            )
         } else {
-            vec!["test"]
+            (
+                vec!["test"],
+                vec!["test", "--no-run", "--message-format", "json"],
+            )
         };
+        let strings = |v: Vec<&str>| v.into_iter().map(String::from).collect();
         if !args
             .iter()
             .any(|a| FAIL_FAST.iter().any(|f| a.starts_with(f)))
@@ -103,7 +142,8 @@ impl Cargo {
 
         Self {
             program: std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
-            subcommand: subcommand.into_iter().map(String::from).collect(),
+            subcommand: strings(subcommand),
+            list: strings(list),
             targets,
             args,
             test_args,
@@ -147,20 +187,125 @@ impl Cargo {
         }
     }
 
-    /// How a run of `select` is recorded: `All` only for `cargo test` of
-    /// whole targets without other arguments; `External` with the
-    /// narrowing arguments otherwise.
-    ///
-    /// shortcut: nextest's profile may filter on its own (`default-filter`)
-    /// and is not read, so every nextest run is `External`; read the
-    /// profile to record `All` there too.
-    pub(crate) fn recorded(&self, select: &Selection) -> RecordedSelection {
-        let user: Vec<&String> = self
-            .args
+    /// The cargo arguments split into the build and scope flags of
+    /// [`BUILD`] and [`SCOPE`], each with its value (`--x v` or `--x=v`),
+    /// and the rest, without `--no-fail-fast`.
+    fn split(&self) -> (Vec<(&str, Option<&str>)>, Vec<&String>) {
+        let (mut known, mut rest) = (vec![], vec![]);
+        let mut args = self.args.iter();
+        while let Some(a) = args.next() {
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) if n.starts_with("--") => (n, Some(v)),
+                _ => (a.as_str(), None),
+            };
+            match BUILD.iter().chain(&SCOPE).find(|(f, _)| *f == name) {
+                Some((f, true)) => {
+                    known.push((*f, inline.or_else(|| args.next().map(String::as_str))));
+                }
+                Some((f, false)) if inline.is_none() => known.push((*f, None)),
+                _ if a == "--no-fail-fast" => {}
+                _ => rest.push(a),
+            }
+        }
+        (known, rest)
+    }
+
+    /// Whether this runs under nextest.
+    fn nextest(&self) -> bool {
+        self.subcommand.first().is_some_and(|s| s == "nextest")
+    }
+
+    /// The arguments of the list step: the targets and the build and scope
+    /// flags, without a test filter.
+    fn list_args(&self) -> Vec<String> {
+        let mut args = self.list.clone();
+        for t in &self.targets {
+            args.extend(["--test".into(), t.clone()]);
+        }
+        for (flag, value) in self.split().0 {
+            args.push(flag.into());
+            args.extend(value.map(String::from));
+        }
+        args
+    }
+
+    /// What the build and nextest flags resolve to, as fingerprint inputs:
+    /// the cargo profile and target, the features, and under nextest its
+    /// profile and config file.
+    pub(crate) fn fingerprint_inputs(&self) -> Vec<(String, String)> {
+        let (known, _) = self.split();
+        let value = |flag: &str| {
+            known
+                .iter()
+                .rev()
+                .find(|(f, _)| *f == flag)
+                .and_then(|(_, v)| *v)
+        };
+        let mut inputs = vec![
+            ("cargo.profile".to_string(), self.build_profile()),
+            (
+                "cargo.target".into(),
+                self.target().unwrap_or_else(|| "host".into()),
+            ),
+        ];
+        let features: Vec<&str> = known
             .iter()
-            .filter(|a| *a != "--no-fail-fast")
-            .chain(&self.test_args)
+            .filter_map(|(f, v)| match *f {
+                "--features" | "-F" => *v,
+                "--all-features" | "--no-default-features" => Some(*f),
+                _ => None,
+            })
             .collect();
+        if !features.is_empty() {
+            inputs.push(("cargo.features".into(), features.join(" ")));
+        }
+        if self.nextest() {
+            let env = std::env::var("NEXTEST_PROFILE").ok();
+            let profile = value("--profile").or(env.as_deref()).unwrap_or("default");
+            inputs.push(("nextest.profile".into(), profile.into()));
+            if let Some(c) = value("--config-file") {
+                inputs.push(("nextest.config".into(), c.into()));
+            }
+        }
+        inputs
+    }
+
+    /// The cargo profile: `--profile` (under nextest `--cargo-profile`),
+    /// else `release` with `--release`, else `dev`.
+    fn build_profile(&self) -> String {
+        let (known, _) = self.split();
+        let flag = if self.nextest() {
+            "--cargo-profile"
+        } else {
+            "--profile"
+        };
+        let named = known.iter().rev().find(|(f, _)| *f == flag);
+        match named.and_then(|(_, v)| *v) {
+            Some(p) => p.into(),
+            None if known.iter().any(|(f, _)| ["--release", "-r"].contains(f)) => "release".into(),
+            None => "dev".into(),
+        }
+    }
+
+    /// The target triple, if `--target` or `CARGO_BUILD_TARGET` sets one.
+    ///
+    /// shortcut: `build.target` in cargo's config files isn't read, so
+    /// such a target is recorded as the host's; read `cargo config get`
+    /// if that turns up.
+    fn target(&self) -> Option<String> {
+        let (known, _) = self.split();
+        let flag = known.iter().rev().find(|(f, _)| *f == "--target");
+        flag.and_then(|(_, v)| v.map(String::from))
+            .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// How a run of `select` is recorded: `All` unless a cargo or test
+    /// binary argument other than the build and scope flags narrows it,
+    /// or a rerun does; `External` with the narrowing arguments then.
+    /// A nextest profile that filters on its own shows in the list step.
+    pub(crate) fn recorded(&self, select: &Selection) -> RecordedSelection {
+        let user: Vec<&String> = self.split().1.into_iter().chain(&self.test_args).collect();
         let partition = user
             .iter()
             .position(|a| a.starts_with("--partition"))
@@ -183,7 +328,6 @@ impl Cargo {
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
-            _ if self.subcommand.iter().any(|s| s == "nextest") => None,
             _ => return RecordedSelection::All,
         };
         RecordedSelection::External { filter, partition }
@@ -211,27 +355,77 @@ fn real(ids: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-/// What a merged run's file records besides its events.
+/// The rustflags variables cargo reads among `vars`, for the history.
+pub(crate) fn rustflags_env(
+    vars: impl Iterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    vars.filter(|(k, _)| {
+        [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+        ]
+        .contains(&k.as_str())
+            || (k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS"))
+    })
+    .collect()
+}
+
+/// What the list step found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// Every compiled test, `<package>::<target>::<test id>`.
+    tests: BTreeSet<String>,
+    /// The test binaries, `<package>::<target>`.
+    targets: Vec<String>,
+    /// Whether the nextest profile leaves tests out (`default-filter`).
+    filtered: bool,
+}
+
+/// What a merged run's file records besides its events. Only a
+/// `--cargo` run has one, so [`Record::apply`] sets the cargo-only fields
+/// unconditionally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     /// The merge's findings.
     facts: Facts,
     /// The run's selection, as cargo ran it.
     selection: RecordedSelection,
+    /// What the list step found; `None` if it failed or was cancelled.
+    listed: Option<Listed>,
+    /// The cargo profile.
+    build_profile: String,
+    /// The target triple, if one was set.
+    target: Option<String>,
+    /// The rustflags variables when the run started.
+    rustflags_env: BTreeMap<String, String>,
 }
 
 impl Record {
+    /// The tests the list step found compiled, if it ran.
+    pub(crate) fn compiled(&self) -> Option<&BTreeSet<String>> {
+        self.listed.as_ref().map(|l| &l.tests)
+    }
+
     /// Whether a test process connected; without one nothing ran.
     pub(crate) fn connected(&self) -> bool {
         self.facts.connected
     }
 
     /// `file`, built from the merged events, as a `--cargo` run: its mode,
-    /// selection, fingerprints, hosts and whether its drops are exact.
+    /// selection, compiled tests and build, fingerprints, hosts and
+    /// whether its drops are exact.
     pub(crate) fn apply(self, mut file: RunFile) -> RunFile {
         let f = self.facts;
         file.mode = Mode::Cargo;
         file.selection = self.selection;
+        if let Some(l) = self.listed {
+            file.compiled = l.tests;
+            file.cargo_targets = l.targets;
+        }
+        file.build_profile = Some(self.build_profile);
+        file.target = self.target;
+        file.rustflags_env = self.rustflags_env;
         if f.fingerprint.is_none() {
             // The per-hash inputs are in `fingerprints`.
             file.fingerprint_inputs.clear();
@@ -251,13 +445,27 @@ impl Record {
 pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Cancel::default();
-    let selection = cargo.recorded(select);
-    let (program, invocations) = (cargo.program.clone(), cargo.invocations(select));
-    let (socket_dir, c) = (cargo.socket_dir.clone(), cancel.clone());
+    let mut selection = cargo.recorded(select);
+    let invocations = cargo.invocations(select);
+    let (cargo, c) = (cargo.clone(), cancel.clone());
     let task = tokio::spawn(async move {
-        let (facts, _) = follow(&program, invocations, socket_dir, &c, &tx).await;
+        let (facts, listed, _) = follow(&cargo, invocations, true, &c, &tx).await;
+        if listed.as_ref().is_some_and(|l| l.filtered) && selection == RecordedSelection::All {
+            selection = RecordedSelection::External {
+                filter: Some("default-filter of the nextest profile".into()),
+                partition: None,
+            };
+        }
+        let record = Record {
+            facts,
+            selection,
+            listed,
+            build_profile: cargo.build_profile(),
+            target: cargo.target(),
+            rustflags_env: rustflags_env(std::env::vars()),
+        };
         Done {
-            cargo: Some(Record { facts, selection }),
+            cargo: Some(record),
             ..Done::default()
         }
     });
@@ -286,8 +494,7 @@ pub(crate) fn start(cargo: &Cargo, select: &Selection) -> ActiveRun {
 pub(crate) async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>, Vec<String>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let invocations = cargo.invocations(&Selection::All);
-    let socket_dir = cargo.socket_dir.clone();
-    let (_, output) = follow(&cargo.program, invocations, socket_dir, cancel, &tx).await;
+    let (_, _, output) = follow(cargo, invocations, false, cancel, &tx).await;
     drop(tx);
     let mut events = vec![];
     while let Some(e) = rx.recv().await {
@@ -300,37 +507,40 @@ pub(crate) async fn run_headless(cargo: &Cargo, cancel: &Cancel) -> (Vec<Event>,
 /// What a connection's reader sends: an event, or `None` once it closed.
 type Msg = (usize, Option<Event>);
 
-/// The run itself: listens, runs `invocations` of `program` one after the
-/// other until one is cancelled, sends the merged events to `tx`, and
-/// returns what the run's file records besides and the last lines of
-/// output.
+/// The run itself: listens, takes the list step if `listing`, runs
+/// `invocations` of `cargo`'s program one after the other until one is
+/// cancelled, sends the merged events to `tx`, and returns what the run's
+/// file records besides, what the list step found and the last lines of
+/// output. A list step that fails ends the run as a failed build.
 async fn follow(
-    program: &OsString,
+    cargo: &Cargo,
     invocations: Vec<Vec<String>>,
-    socket_dir: Option<PathBuf>,
+    listing: bool,
     cancel: &Cancel,
     tx: &mpsc::UnboundedSender<Event>,
-) -> (Facts, Vec<String>) {
+) -> (Facts, Option<Listed>, Vec<String>) {
     let started = Instant::now();
+    let program = &cargo.program;
     let output = Output::default();
-    let listener = match Listener::bind(socket_dir) {
+    let listener = match Listener::bind(cargo.socket_dir.clone()) {
         Ok(l) => Some(l),
         Err(e) => {
             output.push(format!("listening for the test processes failed: {e:#}"));
             None
         }
     };
-    let mut run = Following {
-        merge: Merge::default(),
-        open: HashSet::new(),
-        next: 0,
-        readers: JoinSet::new(),
-        msgs: mpsc::unbounded_channel(),
-        cancelled: false,
-        tx,
-    };
+    let mut run = Following::new(cargo.fingerprint_inputs(), tx);
     let mut failed = listener.is_none();
-    if let Some(listener) = &listener {
+    let mut listed = None;
+    if listener.is_some() && listing {
+        let found = list(program, &cargo.list_args(), &output, cancel).await;
+        (failed, run.cancelled) = (found.is_err(), matches!(found, Ok(None)));
+        listed = found.unwrap_or_else(|e| {
+            output.push(format!("listing the tests failed: {e:#}"));
+            None
+        });
+    }
+    if let Some(listener) = listener.as_ref().filter(|_| !failed) {
         for args in invocations {
             run.cancelled |= cancel.is_cancelled();
             if run.cancelled {
@@ -369,7 +579,144 @@ async fn follow(
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let (events, facts) = std::mem::take(&mut run.merge).finish(exit, ms);
     run.send(events);
-    (facts, lines)
+    (facts, listed, lines)
+}
+
+/// The list step: runs `program` with `args` (`cargo test --no-run` or
+/// `cargo nextest list`, both with JSON output), and under `cargo test`
+/// each test binary it built with `--list`, as cargo would run it. Returns
+/// `None` when `cancel` interrupted it.
+///
+/// # Errors
+///
+/// When a command can't be started or fails; cargo's diagnostics go to
+/// `output`.
+async fn list(
+    program: &OsString,
+    args: &[String],
+    output: &Output,
+    cancel: &Cancel,
+) -> anyhow::Result<Option<Listed>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let Some((ok, stdout)) = capture(cmd, output, cancel).await? else {
+        return Ok(None);
+    };
+    let mut listed = Listed::default();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(suites) = v.get("rust-suites").and_then(Value::as_object) {
+            nextest_suites(suites, &mut listed);
+        } else if let Some(rendered) = v.pointer("/message/rendered").and_then(Value::as_str) {
+            output.push(rendered.trim_end().to_string());
+        } else if ok && v["reason"] == "compiler-artifact" && v["profile"]["test"] == true {
+            let (Some(exe), Some(name)) = (v["executable"].as_str(), v["target"]["name"].as_str())
+            else {
+                continue;
+            };
+            let manifest = Path::new(v["manifest_path"].as_str().unwrap_or_default());
+            let package = package_name(v["package_id"].as_str().unwrap_or_default());
+            let bin = format!("{package}::{name}");
+            let mut cmd = Command::new(exe);
+            let dir = manifest.parent().unwrap_or(Path::new("."));
+            cmd.args(["--list", "--format", "terse"])
+                .current_dir(dir)
+                .env("CARGO_MANIFEST_DIR", dir);
+            let Some((ok, tests)) = capture(cmd, output, cancel).await? else {
+                return Ok(None);
+            };
+            if !ok {
+                bail!("{exe} --list failed");
+            }
+            let names = tests.lines().filter_map(|l| l.strip_suffix(": test"));
+            listed.tests.extend(names.map(|t| format!("{bin}::{t}")));
+            listed.targets.push(bin);
+        }
+    }
+    if !ok {
+        let line = args.join(" ");
+        bail!("{} {line} failed", program.to_string_lossy());
+    }
+
+    Ok(Some(listed))
+}
+
+/// Adds the test binaries and tests of nextest's `rust-suites` to
+/// `listed`, noting a test the profile's `default-filter` leaves out.
+fn nextest_suites(suites: &serde_json::Map<String, Value>, listed: &mut Listed) {
+    for s in suites.values() {
+        let (package, name) = (&s["package-name"], &s["binary-name"]);
+        let bin = format!(
+            "{}::{}",
+            package.as_str().unwrap_or_default(),
+            name.as_str().unwrap_or_default()
+        );
+        let cases = s["testcases"].as_object().into_iter().flatten();
+        for (test, case) in cases {
+            listed.filtered |= case["filter-match"]["reason"] == "default-filter";
+            listed.tests.insert(format!("{bin}::{test}"));
+        }
+        listed.targets.push(bin);
+    }
+}
+
+/// The package name in a cargo package id: `path+file:///x/name#1.0`, or
+/// `...#name@1.0` when the directory is named otherwise.
+fn package_name(id: &str) -> &str {
+    match id.rsplit_once('#') {
+        Some((_, v)) if v.contains('@') => v.split('@').next().unwrap_or(v),
+        Some((url, _)) => url.rsplit('/').next().unwrap_or(url),
+        None => id,
+    }
+}
+
+/// Runs `cmd` without `APITEST_EVENTS`, so its processes never connect,
+/// until it exits; its stderr goes to `output`. Returns whether it
+/// succeeded and its stdout, or `None` when `cancel` interrupted it.
+///
+/// # Errors
+///
+/// When it can't be started or waited for.
+async fn capture(
+    mut cmd: Command,
+    output: &Output,
+    cancel: &Cancel,
+) -> anyhow::Result<Option<(bool, String)>> {
+    cmd.env_remove("APITEST_EVENTS")
+        .env("CARGO_TERM_COLOR", "never")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let what = cmd.as_std().get_program().display().to_string();
+    let mut child = cmd.spawn().with_context(|| format!("running {what}"))?;
+    let mut stdout = child.stdout.take();
+    let read = tokio::spawn(async move {
+        let mut s = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_string(&mut s).await;
+        }
+        s
+    });
+    let err = child
+        .stderr
+        .take()
+        .map(|e| tokio::spawn(output.clone().collect(e)));
+    let status = tokio::select! {
+        status = child.wait() => status.with_context(|| format!("waiting for {what}"))?,
+        () = cancel.cancelled() => {
+            interrupt(&mut child);
+            return Ok(None);
+        }
+    };
+    if let Some(e) = err {
+        let _ = e.await;
+    }
+    Ok(Some((status.success(), read.await.unwrap_or_default())))
 }
 
 /// The state of a run while it follows its processes.
@@ -390,7 +737,23 @@ struct Following<'a> {
     tx: &'a mpsc::UnboundedSender<Event>,
 }
 
-impl Following<'_> {
+impl<'a> Following<'a> {
+    /// A run that adds `build` to each process's fingerprint and sends
+    /// its merged events to `tx`.
+    fn new(build: Vec<(String, String)>, tx: &'a mpsc::UnboundedSender<Event>) -> Self {
+        let mut merge = Merge::default();
+        merge.build = build;
+        Self {
+            merge,
+            open: HashSet::new(),
+            next: 0,
+            readers: JoinSet::new(),
+            msgs: mpsc::unbounded_channel(),
+            cancelled: false,
+            tx,
+        }
+    }
+
     /// Runs `program` with `args` until it exits, taking connections and
     /// their events meanwhile; a cancel interrupts it, and kills it if it
     /// is still running [`KILL_AFTER`] later.
@@ -577,6 +940,68 @@ pub(crate) mod tests {
     /// The name of [`a_hanging_test_process`], for spawning it.
     pub(crate) const HANGING_PROCESS: &str = "tui::cargo::tests::a_hanging_test_process";
 
+    /// The name of [`a_cargo_test_list`], for spawning it.
+    pub(crate) const CARGO_TEST_LIST: &str = "tui::cargo::tests::a_cargo_test_list";
+
+    /// The name of [`a_nextest_list`], for spawning it.
+    pub(crate) const NEXTEST_LIST: &str = "tui::cargo::tests::a_nextest_list";
+
+    /// A `--cargo` run with this test binary in cargo's place: its test
+    /// `process` stands in for the run, `list` for the list step, each
+    /// followed by `--`, so cargo's flags become filters that match
+    /// nothing else. The socket's directory goes in `sockets`.
+    pub(crate) fn stand_in_cargo(process: &str, list: &str, sockets: &Path) -> Cargo {
+        let exact = |test: &str, more: &[&str]| {
+            [test, "--exact"]
+                .iter()
+                .chain(more)
+                .chain(&["--"])
+                .map(|a| (*a).to_string())
+                .collect()
+        };
+        Cargo {
+            program: std::env::current_exe().unwrap().into(),
+            subcommand: exact(process, &[]),
+            list: exact(list, &["--nocapture"]),
+            targets: vec![],
+            args: vec![],
+            test_args: vec![],
+            socket_dir: cfg!(unix).then(|| sockets.to_path_buf()),
+        }
+    }
+
+    /// Stands in for `cargo test --no-run --message-format json`: one
+    /// test binary, this one, whose `--list` the list step then takes.
+    #[test]
+    fn a_cargo_test_list() {
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": "path+file:///x/apitest-cli#0.1.0",
+            "manifest_path": concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            "target": { "name": "api", "kind": ["test"] },
+            "profile": { "test": true },
+            "executable": std::env::current_exe().unwrap(),
+        });
+        println!("{artifact}");
+    }
+
+    /// Stands in for `cargo nextest list --message-format json` under a
+    /// profile whose `default-filter` leaves test `b` out.
+    #[test]
+    fn a_nextest_list() {
+        let list = serde_json::json!({
+            "rust-suites": { "p::api": {
+                "package-name": "p",
+                "binary-name": "api",
+                "testcases": {
+                    "a": { "filter-match": { "status": "matches" } },
+                    "b": { "filter-match": { "status": "mismatch", "reason": "default-filter" } },
+                },
+            } },
+        });
+        println!("{list}");
+    }
+
     /// Stands in for a test process of a `--cargo` run when started with
     /// `APITEST_EVENTS`, as `apitest::harness` would: runs suite `fake`
     /// (one passing, one failing test). Without the variable it does
@@ -662,14 +1087,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_headless_run_returns_the_merged_events() {
         let sockets = tempfile::tempdir().unwrap();
-        let c = Cargo {
-            program: std::env::current_exe().unwrap().into(),
-            subcommand: vec![],
-            targets: vec![],
-            args: vec![TEST_PROCESS.into(), "--exact".into()],
-            test_args: vec![],
-            socket_dir: cfg!(unix).then(|| sockets.path().to_path_buf()),
-        };
+        let c = stand_in_cargo(TEST_PROCESS, CARGO_TEST_LIST, sockets.path());
         let (events, _) = run_headless(&c, &Cancel::default()).await;
 
         let suites: Vec<_> = events
@@ -753,8 +1171,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Only `cargo test` of whole targets is `All`; arguments, reruns and
-    /// nextest are `External`, with a partition picked out.
+    /// `cargo test` and `cargo nextest run` of whole targets are `All`;
+    /// other arguments and reruns are `External`, with a partition picked
+    /// out.
     #[test]
     fn selections_are_recorded_conservatively() {
         assert_eq!(api().recorded(&Selection::All), RecordedSelection::All);
@@ -789,12 +1208,158 @@ pub(crate) mod tests {
             }
         );
         let n = Cargo::new(true, vec![], vec![], vec![]);
+        assert_eq!(n.recorded(&Selection::All), RecordedSelection::All);
+        let tool = Cargo::new(
+            true,
+            vec![],
+            vec!["--tool-config-file=t.toml".into()],
+            vec![],
+        );
+        assert!(matches!(
+            tool.recorded(&Selection::All),
+            RecordedSelection::External { filter: Some(f), .. } if f == "--tool-config-file=t.toml"
+        ));
+    }
+
+    /// Build and scope flags, with their values in either form, keep a
+    /// run `All`; the build flags go into the fingerprint as what they
+    /// resolve to, and both into the list step.
+    #[test]
+    fn build_flags_go_into_the_fingerprint() {
+        let args = "-p x --manifest-path=m/Cargo.toml --features a --release --target t";
+        let c = Cargo::new(
+            false,
+            vec!["api".into()],
+            args.split(' ').map(String::from).collect(),
+            vec![],
+        );
+        assert_eq!(c.recorded(&Selection::All), RecordedSelection::All);
+        let inputs = |c: &Cargo| -> Vec<String> {
+            c.fingerprint_inputs()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect()
+        };
         assert_eq!(
-            n.recorded(&Selection::All),
+            inputs(&c),
+            [
+                "cargo.profile=release",
+                "cargo.target=t",
+                "cargo.features=a"
+            ]
+        );
+        assert_eq!(
+            c.list_args().join(" "),
+            "test --no-run --message-format json --test api -p x --manifest-path m/Cargo.toml \
+             --features a --release --target t"
+        );
+
+        let n = Cargo::new(
+            true,
+            vec![],
+            ["--cargo-profile", "bench", "--profile", "ci"]
+                .map(String::from)
+                .to_vec(),
+            vec![],
+        );
+        assert_eq!(n.recorded(&Selection::All), RecordedSelection::All);
+        let got = inputs(&n);
+        assert_eq!(got[0], "cargo.profile=bench");
+        assert!(got.contains(&"nextest.profile=ci".to_string()), "{got:?}");
+    }
+
+    /// The package of a cargo package id, in both its forms.
+    #[test]
+    fn package_ids_name_their_package() {
+        assert_eq!(package_name("path+file:///w/crates/api#0.1.0"), "api");
+        assert_eq!(package_name("path+file:///w/crates/x#api@0.1.0"), "api");
+        assert_eq!(
+            package_name("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"),
+            "serde"
+        );
+    }
+
+    /// The list step takes nextest's list, and a profile whose
+    /// `default-filter` leaves a test out makes the run `External`.
+    #[tokio::test]
+    async fn a_nextest_default_filter_makes_the_run_external() {
+        let sockets = tempfile::tempdir().unwrap();
+        let c = stand_in_cargo(TEST_PROCESS, NEXTEST_LIST, sockets.path());
+        let mut run = start(&c, &Selection::All);
+        while run.rx.recv().await.is_some() {}
+        let record = run.task.await.unwrap().cargo.unwrap();
+
+        assert_eq!(
+            record.compiled(),
+            Some(&BTreeSet::from([
+                "p::api::a".to_string(),
+                "p::api::b".into()
+            ]))
+        );
+        assert_eq!(
+            record.selection,
             RecordedSelection::External {
-                filter: None,
+                filter: Some("default-filter of the nextest profile".into()),
                 partition: None
             }
         );
+    }
+
+    /// Under `cargo test`, the list step lists each test binary cargo
+    /// built, its tests prefixed with package and target.
+    #[tokio::test]
+    async fn the_list_step_lists_each_test_binary() {
+        let listed = list(
+            &std::env::current_exe().unwrap().into(),
+            &stand_in_cargo(TEST_PROCESS, CARGO_TEST_LIST, Path::new("/")).list,
+            &Output::default(),
+            &Cancel::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(listed.targets, ["apitest-cli::api"]);
+        let own = format!("apitest-cli::api::{CARGO_TEST_LIST}");
+        assert!(listed.tests.contains(&own), "{:?}", listed.tests);
+        assert!(!listed.filtered);
+    }
+
+    /// A list step that fails ends the run as a failed build, with the
+    /// failure in its output, and runs nothing.
+    #[tokio::test]
+    async fn a_failed_list_step_runs_nothing() {
+        let sockets = tempfile::tempdir().unwrap();
+        let mut c = stand_in_cargo(TEST_PROCESS, CARGO_TEST_LIST, sockets.path());
+        c.list = vec!["--no-such-flag".into()];
+        let mut run = start(&c, &Selection::All);
+        let mut events = vec![];
+        while let Some(e) = run.rx.recv().await {
+            events.push(e);
+        }
+        let record = run.task.await.unwrap().cargo.unwrap();
+
+        assert!(!record.connected() && record.compiled().is_none());
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Log { line, .. }
+            if line.starts_with("listing the tests failed"))),
+            "{events:?}"
+        );
+    }
+
+    /// The rustflags variables cargo reads, and no others.
+    #[test]
+    fn rustflags_variables_are_picked_out() {
+        let vars = [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "PATH",
+        ];
+        let got = rustflags_env(vars.iter().map(|k| ((*k).to_string(), "v".to_string())));
+        let mut kept = vars[..3].to_vec();
+        kept.sort_unstable();
+        assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), kept);
     }
 }

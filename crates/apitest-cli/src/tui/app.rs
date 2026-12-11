@@ -1,6 +1,6 @@
 //! The UI's state and what keys and events do to it, without a terminal.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,7 +10,7 @@ use apitest::events::{Event, RunOutcome};
 use apitest::load::LoadReport;
 use apitest::runner::Selection;
 
-use crate::tui::baseline::{Baselines, Shown, Thresholds, unusable};
+use crate::tui::baseline::{Baselines, Basis, Shown, Thresholds, unusable};
 use crate::tui::call_tab::CallTab;
 use crate::tui::call_tab::send::Request as CallRequest;
 use crate::tui::cargo::Record;
@@ -87,8 +87,11 @@ pub(crate) struct App {
     recorder: Option<Recorder>,
     /// The history's run files; none while history is off.
     pub(crate) runs: Runs,
-    /// The names of the loaded suites: a full run covers exactly these.
-    pub(crate) basis: BTreeSet<String>,
+    /// What a full run covers: the loaded suites, or under `--cargo` the
+    /// tests the last list step compiled.
+    pub(crate) basis: Basis,
+    /// Under `--cargo`, the rustflags variables cargo gets.
+    pub(crate) rustflags: BTreeMap<String, String>,
     /// When a duration counts as changed.
     pub(crate) thresholds: Thresholds,
     /// What the shown run is compared with.
@@ -128,8 +131,8 @@ pub(crate) struct App {
     pub(crate) notice: Option<String>,
     /// Whether watch mode is on; `None` without it.
     pub(crate) watch: Option<bool>,
-    /// Why no run of this session has a baseline, if none has: runs under
-    /// cargo (`--cargo`) aren't compared yet.
+    /// Why no run has a baseline yet, if none has: under `--cargo`, until
+    /// the first list step said which tests are compiled.
     pub(crate) no_baseline: Option<&'static str>,
     /// Set once the user quit.
     quit: bool,
@@ -162,7 +165,8 @@ impl App {
             tags: None,
             recorder: None,
             runs: Runs::default(),
-            basis: BTreeSet::new(),
+            basis: Basis::default(),
+            rustflags: BTreeMap::new(),
             thresholds: Thresholds::default(),
             baselines: Baselines::default(),
             live_file: None,
@@ -188,13 +192,8 @@ impl App {
     }
 
     /// Turns history on: runs are written to `dir` and compared with the
-    /// full runs there of the suites `basis`, by `thresholds`.
-    pub(crate) fn with_history(
-        &mut self,
-        dir: PathBuf,
-        basis: BTreeSet<String>,
-        thresholds: Thresholds,
-    ) {
+    /// full runs there of `basis`, by `thresholds`.
+    pub(crate) fn with_history(&mut self, dir: PathBuf, basis: Basis, thresholds: Thresholds) {
         self.runs = Runs::load(&dir);
         self.history = Some(History { dir });
         self.basis = basis;
@@ -429,10 +428,12 @@ impl App {
         Action::Watch
     }
 
-    /// Watch mode loaded the suites `basis` again, from `files`: they are
-    /// what a full run covers from now on.
+    /// Watch mode loaded the suites `basis` again, from `files`: in
+    /// process they are what a full run covers from now on.
     pub(crate) fn reloaded(&mut self, basis: BTreeSet<String>, files: HashMap<String, PathBuf>) {
-        self.basis = basis;
+        if self.basis.mode == history::Mode::InProcess {
+            self.basis.set = basis;
+        }
         self.call.save_targets(&files);
         self.files = files;
     }
@@ -579,6 +580,12 @@ impl App {
     fn save_run(&mut self, cargo: Option<Record>) {
         let mut file = self.recorder.take().and_then(Recorder::finish);
         if let Some(c) = cargo {
+            if let Some(compiled) = c.compiled() {
+                // The list step said what a full run covers.
+                self.basis.set.clone_from(compiled);
+                self.no_baseline = None;
+                self.compare();
+            }
             if !c.connected() {
                 self.notice = Some("no test process connected; the run is not recorded".into());
                 return;
@@ -739,7 +746,10 @@ impl App {
         let refused = match run {
             _ if unpin => None,
             Err(why) => Some(format!("it is unreadable: {why}")),
-            Ok(run) => unusable(run, &self.basis),
+            Ok(run) => self
+                .no_baseline
+                .map(String::from)
+                .or_else(|| unusable(run, &self.basis)),
         };
         if let Some(why) = refused {
             self.notice = Some(format!("#{number} can't be the baseline: {why}"));
@@ -772,12 +782,14 @@ impl App {
                 fingerprint: f.fingerprint.as_deref(),
                 inputs: &f.fingerprint_inputs,
                 host: f.host.as_deref(),
+                rustflags: &f.rustflags_env,
             },
             _ => Shown {
                 name: self.live_file.as_deref(),
                 fingerprint: self.run.fingerprint.as_deref(),
                 inputs: &self.run.fingerprint_inputs,
                 host: self.run.host.as_deref(),
+                rustflags: &self.rustflags,
             },
         };
         self.baselines = Baselines::of(&self.runs, &self.basis, &shown);

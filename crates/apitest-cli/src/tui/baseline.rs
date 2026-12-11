@@ -77,6 +77,37 @@ impl Thresholds {
     }
 }
 
+/// What a full run covers: in process, the suite names the invocation
+/// loads; under `--cargo`, the tests the session's last list step
+/// compiled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Basis {
+    /// How the runs ran.
+    pub(crate) mode: Mode,
+    /// Suite names in process, compiled test ids under cargo.
+    pub(crate) set: BTreeSet<String>,
+}
+
+impl Basis {
+    /// The in-process basis of the suites `names`.
+    pub(crate) fn suites(names: BTreeSet<String>) -> Self {
+        Self {
+            mode: Mode::InProcess,
+            set: names,
+        }
+    }
+
+    /// Whether `run` ran in this mode over the same suites, or under
+    /// cargo the same compiled tests.
+    fn covers(&self, run: &RunFile) -> bool {
+        let key = match self.mode {
+            Mode::InProcess => &run.suites,
+            Mode::Cargo => &run.compiled,
+        };
+        run.mode == self.mode && *key == self.set
+    }
+}
+
 /// The run being compared: its file, once it has one, and what decides
 /// which runs are comparable with it.
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +120,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) inputs: &'a [(String, String)],
     /// Its host.
     pub(crate) host: Option<&'a str>,
+    /// The rustflags variables it was built with, under `--cargo`.
+    pub(crate) rustflags: &'a BTreeMap<String, String>,
 }
 
 /// What the shown run is compared with.
@@ -102,10 +135,10 @@ pub(crate) struct Baselines {
 }
 
 impl Baselines {
-    /// The baselines of `shown` among `runs`, whose full runs cover the
-    /// suites `basis`: the pinned run if there is a readable one, else the
+    /// The baselines of `shown` among `runs`, whose full runs cover
+    /// `basis`: the pinned run if there is a readable one, else the
     /// median of the comparable full runs before `shown`.
-    pub(crate) fn of(runs: &Runs, basis: &BTreeSet<String>, shown: &Shown) -> Self {
+    pub(crate) fn of(runs: &Runs, basis: &Basis, shown: &Shown) -> Self {
         let pinned = runs.pinned.as_deref().and_then(|p| runs.get(p));
         if let Some(entry @ Entry { run: Ok(run), .. }) = pinned {
             return Self::pinned(entry, run, basis, shown);
@@ -130,8 +163,15 @@ impl Baselines {
             };
         }
 
+        let mut label = format!("vs median of {}", candidates.len().min(MEDIAN_OF));
+        if candidates
+            .iter()
+            .any(|r| r.rustflags_env != *shown.rustflags)
+        {
+            label.push_str(" · rustflags differ");
+        }
         Self {
-            label: format!("vs median of {}", candidates.len().min(MEDIAN_OF)),
+            label,
             values: medians(&candidates),
         }
     }
@@ -140,7 +180,7 @@ impl Baselines {
     /// shown run itself. The label names what differs, including why the
     /// pin can't be a baseline for the suites `basis` (pinned by another
     /// configuration sharing the directory).
-    fn pinned(entry: &Entry, run: &RunFile, basis: &BTreeSet<String>, shown: &Shown) -> Self {
+    fn pinned(entry: &Entry, run: &RunFile, basis: &Basis, shown: &Shown) -> Self {
         let n = entry.number;
         if shown.name == Some(entry.name.as_str()) {
             return Self {
@@ -159,6 +199,10 @@ impl Baselines {
             && Some(host.as_str()) != shown.host
         {
             label = format!("{label} · host {host}");
+        }
+
+        if run.rustflags_env != *shown.rustflags {
+            label.push_str(" · rustflags differ");
         }
 
         if let Some(why) = unusable(run, basis) {
@@ -184,23 +228,29 @@ impl Baselines {
 }
 
 /// Why `run` can't be a baseline in itself, if it can't: how it ended, a
-/// cut-short stream, mixed fingerprints or hosts, or not being a full run
-/// of the suites `basis`. `b` refuses to pin such a run with this reason.
-pub(crate) fn unusable(run: &RunFile, basis: &BTreeSet<String>) -> Option<String> {
+/// cut-short stream, mixed fingerprints or hosts, another mode, no
+/// compiled tests, or not being a full run of `basis`. `b` refuses to pin
+/// such a run with this reason.
+pub(crate) fn unusable(run: &RunFile, basis: &Basis) -> Option<String> {
     let why = match (&run.outcome, &run.selection) {
         (RunOutcome::Cancelled, _) => "it was cancelled",
         (RunOutcome::Crashed { .. }, _) => "it crashed",
         _ if run.truncated => "its event stream was truncated",
         _ if run.fingerprint.is_none() => "its processes had different fingerprints",
         _ if run.host.is_none() => "its processes ran on different hosts",
-        _ if run.mode != Mode::InProcess => "it ran under cargo",
+        _ if run.mode != basis.mode && run.mode == Mode::Cargo => "it ran under cargo",
+        _ if run.mode != basis.mode => "it didn't run under cargo",
+        _ if run.mode == Mode::Cargo && run.compiled.is_empty() => "no tests compiled",
         (_, RecordedSelection::Matching(_)) => "not a full run: --only",
         (_, RecordedSelection::Exact(_)) => "not a full run: selected tests only",
         (_, RecordedSelection::External { filter, .. }) => {
             let filter = filter.as_deref().unwrap_or("narrowed outside the TUI");
             return Some(format!("not a full run: {filter}"));
         }
-        _ if run.suites != *basis => "not a full run: the suite set differs",
+        _ if !basis.covers(run) && basis.mode == Mode::Cargo => {
+            "not a full run: the compiled tests differ"
+        }
+        _ if !basis.covers(run) => "not a full run: the suite set differs",
         (_, RecordedSelection::All) => return None,
     };
     Some(why.into())
@@ -208,25 +258,30 @@ pub(crate) fn unusable(run: &RunFile, basis: &BTreeSet<String>) -> Option<String
 
 /// Whether `run` is a candidate for `shown`'s default baseline: usable,
 /// with the same fingerprint and host.
-fn comparable(run: &RunFile, basis: &BTreeSet<String>, shown: &Shown) -> bool {
+fn comparable(run: &RunFile, basis: &Basis, shown: &Shown) -> bool {
     unusable(run, basis).is_none()
         && run.fingerprint.as_deref() == shown.fingerprint
         && run.host.as_deref() == shown.host
 }
 
-/// Why none of the runs `earlier` (oldest first) is a candidate: there
-/// are none, the suite set changed, none is a full run, or the newest full
-/// run's fingerprint or host differs (and what differs).
-fn why_none(earlier: &[&RunFile], basis: &BTreeSet<String>, shown: &Shown) -> String {
+/// Why none of the runs `earlier` (oldest first) is a candidate: no tests
+/// compiled, there are none, the suite set changed, none is a full run, or
+/// the newest full run's fingerprint or host differs (and what differs).
+fn why_none(earlier: &[&RunFile], basis: &Basis, shown: &Shown) -> String {
+    if basis.mode == Mode::Cargo && basis.set.is_empty() {
+        return "no tests compiled".into();
+    }
+
     if earlier.is_empty() {
         return "no earlier runs".into();
     }
 
-    if !earlier
-        .iter()
-        .any(|r| r.mode == Mode::InProcess && r.suites == *basis)
-    {
-        return "suite set changed".into();
+    if !earlier.iter().any(|r| basis.covers(r)) {
+        return match basis.mode {
+            Mode::InProcess => "suite set changed",
+            Mode::Cargo => "compiled tests changed",
+        }
+        .into();
     }
 
     let Some(full) = earlier.iter().rev().find(|r| unusable(r, basis).is_none()) else {
@@ -346,8 +401,8 @@ pub(crate) mod tests {
     use crate::tui::history::tests::run_file;
 
     /// The suite set of the test runs.
-    pub(crate) fn basis() -> BTreeSet<String> {
-        BTreeSet::from(["s".to_string()])
+    pub(crate) fn basis() -> Basis {
+        Basis::suites(BTreeSet::from(["s".to_string()]))
     }
 
     /// A passed full run of suite `s` on `fp`: test `s::t` took `ms`, with
@@ -357,7 +412,7 @@ pub(crate) mod tests {
         f.fingerprint = Some(fp.into());
         f.fingerprint_inputs = vec![("max_parallel".into(), fp.into())];
         f.host = Some("h".into());
-        f.suites = basis();
+        f.suites = basis().set;
         f.reports = vec![SuiteReport {
             suite: "s".into(),
             tests: vec![TestReport {
@@ -422,8 +477,12 @@ pub(crate) mod tests {
             fingerprint: Some(&inputs[0].1),
             inputs,
             host: Some("h"),
+            rustflags: &NO_RUSTFLAGS,
         }
     }
+
+    /// No rustflags variables set.
+    static NO_RUSTFLAGS: BTreeMap<String, String> = BTreeMap::new();
 
     /// The inputs of a run on fingerprint `fp`.
     fn inputs(fp: &str) -> Vec<(String, String)> {
@@ -570,6 +629,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// Under `--cargo`, a full run is one of the same compiled tests, and
+    /// a candidate built with other rustflags says so.
+    #[test]
+    fn cargo_runs_compare_by_their_compiled_tests() {
+        let compiled = BTreeSet::from(["p::api::s::t".to_string()]);
+        let cargo = Basis {
+            mode: Mode::Cargo,
+            set: compiled.clone(),
+        };
+        let built = |f: &dyn Fn(&mut RunFile)| {
+            let mut r = run("4", 1.0);
+            r.mode = Mode::Cargo;
+            r.compiled.clone_from(&compiled);
+            f(&mut r);
+            r
+        };
+        let reason = |f: &dyn Fn(&mut RunFile)| unusable(&built(f), &cargo).unwrap_or_default();
+        assert_eq!(reason(&|_| {}), "");
+        assert_eq!(reason(&|r| r.compiled.clear()), "no tests compiled");
+        assert_eq!(
+            reason(&|r| r.compiled = BTreeSet::from(["x".to_string()])),
+            "not a full run: the compiled tests differ"
+        );
+        assert_eq!(
+            reason(&|r| r.mode = Mode::InProcess),
+            "it didn't run under cargo"
+        );
+
+        let now = inputs("4");
+        let label = |files: Vec<RunFile>, basis: &Basis| {
+            Baselines::of(&runs(files), basis, &live(&now)).label
+        };
+        assert_eq!(label(vec![built(&|_| {})], &cargo), "vs median of 1");
+        let other = built(&|r| r.compiled = BTreeSet::from(["x".to_string()]));
+        assert_eq!(
+            label(vec![other], &cargo),
+            "no baseline · compiled tests changed"
+        );
+        let flagged = built(&|r| {
+            r.rustflags_env = BTreeMap::from([("RUSTFLAGS".into(), "-Ctarget-cpu=native".into())]);
+        });
+        assert_eq!(
+            label(vec![flagged], &cargo),
+            "vs median of 1 · rustflags differ"
+        );
+        let unlisted = Basis {
+            mode: Mode::Cargo,
+            set: BTreeSet::new(),
+        };
+        assert_eq!(
+            label(vec![built(&|_| {})], &unlisted),
+            "no baseline · no tests compiled"
+        );
+    }
+
     /// With no candidate the label says why, most basic reason first.
     #[test]
     fn no_baseline_says_why() {
@@ -620,7 +734,7 @@ pub(crate) mod tests {
         assert_eq!(test(&b), None);
 
         // A pin another suite set wrote still compares, and says so.
-        let other = BTreeSet::from(["x".to_string()]);
+        let other = Basis::suites(BTreeSet::from(["x".to_string()]));
         let b = Baselines::of(&all, &other, &live(&now));
         assert!(
             b.label

@@ -35,9 +35,9 @@ use apitest::interactive::under_agent;
 use apitest::runner::{RunConfig, Selection};
 use apitest::suite::Suite;
 
-use super::{app, call_tab, cargo, driver, env_tab, prompt, watch};
+use super::{app, call_tab, cargo, driver, env_tab, history, prompt, watch};
 
-use super::baseline::Thresholds;
+use super::baseline::{Basis, Thresholds};
 use super::terminal::{Console, Screen};
 use app::{Action, App};
 use call_tab::send::Outcome;
@@ -294,7 +294,11 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     let mut app = App::new(base, opts.files);
     app.checked(env_tab::EnvTab::check(&cfg));
     if let Some(dir) = opts.history {
-        let basis = opts.suites.iter().map(|s| s.name.clone()).collect();
+        let mut basis = Basis::suites(opts.suites.iter().map(|s| s.name.clone()).collect());
+        if opts.cargo.is_some() {
+            // The first list step fills it in.
+            basis.mode = history::Mode::Cargo;
+        }
         app.with_history(dir, basis, Thresholds::from(&opts.regression));
     }
 
@@ -312,9 +316,8 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     }
 
     if opts.cargo.is_some() {
-        // shortcut: a `--cargo` run's basis is the list of compiled tests,
-        // which isn't taken yet; take it to compare such runs.
-        app.no_baseline = Some("--cargo runs are not compared yet");
+        app.no_baseline = Some("tests not listed yet");
+        app.rustflags = cargo::rustflags_env(std::env::vars());
     }
     let mut runner = Runner::new(opts.suites, cfg);
     runner.partial = partial;
@@ -793,7 +796,7 @@ mod tests {
         let (app, result) = drive(&mut console, opts).await;
         result.unwrap();
 
-        for shown in ["✓ ok", "✗ bad", "no baseline · --cargo runs"] {
+        for shown in ["✓ ok", "✗ bad", "no baseline · tests not listed yet"] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }
         let files = history::run_files(history.path()).unwrap();
@@ -809,6 +812,10 @@ mod tests {
             .collect();
         assert_eq!(tests, ["ok", "bad"]);
         assert!(run.fingerprint.is_some() && run.dropped_exact);
+        assert_eq!(run.build_profile.as_deref(), Some("dev"));
+        assert_eq!(run.cargo_targets, ["apitest-cli::api"]);
+        assert!(!run.compiled.is_empty());
+        assert_eq!(run.selection, history::RecordedSelection::All);
         assert_eq!(app.run.planned, 2);
         // The socket's directory is gone with the run.
         assert_eq!(std::fs::read_dir(sockets.path()).unwrap().count(), 0);
@@ -818,19 +825,66 @@ mod tests {
     /// `process` in cargo's place, history in `history` and the socket's
     /// directory in `sockets`.
     fn cargo_options(process: &str, history: &Path, sockets: &Path) -> Options {
-        let process = cargo::Cargo {
-            program: std::env::current_exe().unwrap().into(),
-            subcommand: vec![],
-            targets: vec![],
-            args: vec![process.into(), "--exact".into()],
-            test_args: vec![],
-            socket_dir: cfg!(unix).then(|| sockets.to_path_buf()),
-        };
+        let process = cargo::tests::stand_in_cargo(process, cargo::tests::CARGO_TEST_LIST, sockets);
         Options {
             history: Some(history.to_path_buf()),
             cargo: Some(process),
             ..options(vec![])
         }
+    }
+
+    /// Equal `--cargo` runs, one session each: the second is compared with
+    /// the first and can be pinned. A run with `--release` after them is
+    /// not compared, since its fingerprint differs, and the header says
+    /// how.
+    #[tokio::test]
+    async fn equal_cargo_runs_are_compared() {
+        let (history, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = async |args: &[&str], until: &'static str| {
+            let mut opts =
+                cargo_options(cargo::tests::TEST_PROCESS, history.path(), sockets.path());
+            if let Some(c) = &mut opts.cargo {
+                c.args = args.iter().map(|a| (*a).to_string()).collect();
+            }
+            let mut console = Scripted::new(&[(until, key('q'))]);
+            let (app, result) = drive(&mut console, opts).await;
+            result.unwrap();
+            app
+        };
+
+        session(&[], "run #1 · failed").await;
+        let mut second = session(&[], "run #2 · failed").await;
+        assert_eq!(second.baselines.label, "vs median of 1");
+        let first = history::run_files(history.path()).unwrap()[0].clone();
+        assert_eq!(
+            baseline::unusable(
+                &history::read(&history.path().join(&first)).unwrap(),
+                &second.basis
+            ),
+            None
+        );
+        second.on_key(code(KeyCode::Tab));
+        second.on_key(code(KeyCode::Tab));
+        second.on_key(key('b'));
+        assert!(
+            second
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("pinned #")),
+            "{:?}",
+            second.notice
+        );
+        history::pin(history.path(), None).unwrap();
+
+        let release = session(&["--release"], "run #3 · failed").await;
+        assert_eq!(
+            release.baselines.label,
+            "no baseline · cargo.profile dev → release"
+        );
+        let files = history::run_files(history.path()).unwrap();
+        let last = history::read(&history.path().join(&files[2])).unwrap();
+        assert_eq!(last.build_profile.as_deref(), Some("release"));
+        assert_eq!(last.selection, history::RecordedSelection::All);
     }
 
     /// `x` during a `--cargo` run interrupts cargo: the test that hung ends
@@ -1607,6 +1661,7 @@ mod tests {
             .collect();
         let (full, watched): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.suites == basis);
         assert_eq!((full.len(), watched.len()), (1, 1));
+        let basis = baseline::Basis::suites(basis);
         assert_eq!(baseline::unusable(full[0], &basis), None);
         assert_eq!(watched[0].suites, ["a".to_string()].into());
         assert_eq!(watched[0].selection, history::RecordedSelection::All);
