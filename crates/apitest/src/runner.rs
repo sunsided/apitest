@@ -918,7 +918,7 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     match setup {
         Err(e) => {
             report.set_setup_error(&e);
-            report.tests = skipped_reports(&suite, &selected, "suite setup failed");
+            report.tests = setup_skips(&suite, &selected, &report, "suite setup failed");
         }
         Ok(()) => run_tests_in_vu(&suite, &scx, &selected, cfg, &mut report).await,
     }
@@ -1043,6 +1043,23 @@ fn skip_unstarted(
     finish_suite(report, cfg)
 }
 
+/// `Skipped` reports for the selected tests of a suite whose setup failed,
+/// with the reason `what` (`suite setup failed`), `: ` and the first line of
+/// [`SuiteReport::setup_error`], so every report names the cause. The full
+/// error stays on the suite; masking the report masks the reasons with it.
+fn setup_skips(
+    suite: &Suite,
+    selected: &[usize],
+    report: &SuiteReport,
+    what: &str,
+) -> Vec<TestReport> {
+    let reason = match report.setup_error.as_deref().and_then(|e| e.lines().next()) {
+        Some(first) if !first.trim().is_empty() => format!("{what}: {first}"),
+        _ => what.into(),
+    };
+    skipped_reports(suite, selected, &reason)
+}
+
 /// `Skipped` reports with `reason` for the selected tests.
 fn skipped_reports(suite: &Suite, selected: &[usize], reason: &str) -> Vec<TestReport> {
     selected
@@ -1156,7 +1173,7 @@ async fn run_tests_in_vu(
     match setup_fixtures(suite, &vu, Scope::Vu).await {
         Err(e) => {
             report.set_setup_error(&e);
-            report.tests = skipped_reports(suite, selected, "vu setup failed");
+            report.tests = setup_skips(suite, selected, report, "vu setup failed");
         }
         Ok(()) => report.tests = schedule(suite, &vu, selected, cfg.max_parallel).await,
     }
