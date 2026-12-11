@@ -398,6 +398,32 @@ mod tests {
         assert!(app.quitting);
     }
 
+    /// The header's run status lies outside every tab: a click there does
+    /// nothing, and with the help screen open it only closes it. The help
+    /// screen sits over the body, never over the header or the key bar, so
+    /// a click anywhere in it keeps it open.
+    #[test]
+    fn the_status_is_no_tab_and_the_help_screen_covers_no_hint() {
+        let mut app = sample::app(Instant::now());
+        let screen = draw(&app, 100, 24);
+        let status = find(&screen, "run #1");
+        assert_eq!(app.hits.at(status.0, status.1), None);
+        app.on_mouse(click(status));
+        assert_eq!(app.screen, Tab::Run);
+
+        app.on_key(key('?'));
+        let screen = draw(&app, 100, 24);
+        let (top, bottom) = (find(&screen, "Keys").1, find(&screen, "any key").1);
+        assert!(top > 0 && usize::from(bottom) < screen.len() - 1);
+        for y in top..=bottom {
+            app.on_mouse(click((50, y)));
+            assert!(app.help, "row {y}");
+        }
+        app.on_mouse(click(status));
+        assert!(!app.help);
+        assert_eq!(app.screen, Tab::Run);
+    }
+
     /// The wheel scrolls the pane under it, not the one with the keys, as
     /// that pane's keys do.
     #[test]
