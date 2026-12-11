@@ -1056,6 +1056,25 @@ The prompt goes to stderr, also with `--quiet`, and is redacted. Only one prompt
 
 At an ask, the line typed is the answer. An empty line shows the keys instead (`[Enter] back to the answer  [f] fail…  [s] skip  [r] re-ask  [l] last response  [a] abort run`), so a person can still skip, fail or abort; an empty answer cannot be given. `cx.ask_secret` turns the terminal's echo off while the answer is typed, and fails when it cannot. Its answer is registered as a secret of the run, masked as `***` from then on, and recorded only as `provided`; an answer under 4 characters is too short to mask, so the test must not log or send it where it would be written. A `cx.ask` answer is recorded as `answer: <text>`, redacted. The echo comes back when the prompt ends, also by its `timeout_ms`, so characters typed after a timeout are shown. If the process is killed while it reads a secret (also a second Ctrl-C), the echo stays off; `stty echo` or `reset` turns it back on.
 
+A step that a person may be able to fix, such as a mail that has not arrived or a device that is not plugged in, can be run with `step_retry` instead of `step`. It takes a closure, so the step can run again:
+
+```rust
+let mail = step_retry("refund mail arrived", || async move {
+    mailbox.get("/messages").query("to", &email).expect(200).await
+})
+.await?;
+```
+
+When the step fails in a run that asks, the person sees its error and chooses:
+
+```text
+?  billing::refund_flow · step 'refund mail arrived'
+   step 'refund mail arrived' failed: GET /messages returned 404 …
+   [Enter/r] retry  [f] fail…  [s] skip  [l] last response  [a] abort run
+```
+
+Retry runs the step again as `refund mail arrived (attempt 2)`, and so on until it passes or the person stops. `f` lets the step fail with its own error and the person's note, while `s` and `a` act as they do at a pause. Each attempt is a step record, and each prompt is a step `retry: <error>` with its verdict (`retry`, `fail: <note>`, `skip` or `abort`). The prompt is redacted, and the time spent at it counts as paused. Under `skip` or `fail`, and in `apitest load`, nobody is asked: the step fails at its first error, like `step`.
+
 ## CLI
 
 Install with `cargo install --path crates/apitest-cli` (binary: `apitest`), or use `cargo run -p apitest-cli --` as below.
