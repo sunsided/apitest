@@ -34,7 +34,7 @@ if (!p) {
   process.exit(2);
 }
 
-const dir = join(values.out, p.package.replace("@apitest/", ""));
+const dir = join(values.out, p.package.replace("@sunsided/", ""));
 mkdirSync(join(dir, "bin"), { recursive: true });
 const exe = `apitest${p.exe ?? ""}`;
 copyFileSync(values.binary, join(dir, "bin", exe));
@@ -55,6 +55,6 @@ const pkg = {
 writeFileSync(join(dir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
 writeFileSync(
   join(dir, "README.md"),
-  `# ${p.package}\n\nThe \`apitest\` binary for \`${values.target}\`. Install [\`@apitest/cli\`](https://www.npmjs.com/package/@apitest/cli) instead; it picks the right platform package automatically.\n`,
+  `# ${p.package}\n\nThe \`apitest\` binary for \`${values.target}\`. Install [\`@sunsided/apitest\`](https://www.npmjs.com/package/@sunsided/apitest) instead; it picks the right platform package automatically.\n`,
 );
 console.log(dir);
