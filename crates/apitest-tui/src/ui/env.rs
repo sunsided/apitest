@@ -40,6 +40,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from("The configuration uses no variables.").dim());
     }
 
+    app.hits.list(area, crate::mouse::Pane::Env, |_| None);
     let block = Block::bordered().title(" Variables ");
     let text = Paragraph::new(lines)
         .block(block)

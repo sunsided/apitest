@@ -31,6 +31,7 @@ mod json_tree;
 mod keys;
 mod load_tab;
 mod model;
+mod mouse;
 mod prompt;
 mod run_tab;
 #[cfg(test)]
@@ -47,6 +48,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use ratatui::crossterm::event::Event as CtEvent;
 use tokio::task::JoinHandle;
 
 use apitest::config::Regression;
@@ -106,6 +108,9 @@ pub struct Options {
     pub watch: Option<Watch>,
     /// How the Load tab's runs run.
     pub load: LoadProfile,
+    /// Whether to capture the mouse for clicks and the wheel; off
+    /// (`--no-mouse`) leaves it to the terminal, for selecting text.
+    pub mouse: bool,
 }
 
 /// Watch mode's inputs.
@@ -287,8 +292,9 @@ fn refusal(terminal: bool, agent: bool) -> Result<()> {
 /// conflicting selection in `cfg`, or when the terminal fails.
 pub async fn run(opts: Options) -> Result<()> {
     preflight()?;
+    let mouse = opts.mouse;
     let (mut app, mut runner, mut watching) = prepare(opts)?;
-    let mut screen = Screen::enter()?;
+    let mut screen = Screen::enter(mouse)?;
     let result = event_loop(&mut screen, &mut app, &mut runner, &mut watching).await;
     app.call.cancel();
     screen.leave()?;
@@ -337,7 +343,7 @@ fn ready(cfg: RunConfig) -> Result<(Selection, RunConfig)> {
     Ok((cfg.selection()?, cfg))
 }
 
-/// Draws, reads keys, run events, load ticks and changed files, and starts
+/// Draws, reads keys and clicks, run events, load ticks and changed files, and starts
 /// runs and load runs, until the user quits. A change during a run cancels
 /// it, and the rerun starts once the run, its cleanups and the run
 /// fixtures' teardown ended; during a load run it waits for that to end.
@@ -360,9 +366,13 @@ async fn event_loop(
         app.drop_withdrawn_prompt();
         screen.draw(app, Instant::now())?;
         tokio::select! {
-            key = screen.next_key() => {
-                let Some(key) = key else { bail!("the terminal's input ended") };
-                let action = app.on_key(key);
+            input = screen.next_input() => {
+                let action = match input {
+                    Some(CtEvent::Key(key)) => app.on_key(key),
+                    Some(CtEvent::Mouse(m)) => app.on_mouse(m),
+                    Some(_) => Action::None,
+                    None => bail!("the terminal's input ended"),
+                };
                 act(screen, app, runner, watch, action, &mut active, &mut load);
             }
             ended = next_call(app.call.task.as_mut()) => app.call.ended(ended),
@@ -598,7 +608,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     use apitest::context::Scope;
     use apitest::dsl::step;
@@ -614,8 +626,8 @@ mod tests {
     /// A console that draws on ratatui's `TestBackend` and presses each
     /// scripted key once the screen shows its cue.
     struct Scripted {
-        /// The cue to wait for and the key to press then, in order.
-        script: VecDeque<(&'static str, KeyEvent)>,
+        /// The cue to wait for and the key to press or click then, in order.
+        script: VecDeque<(&'static str, CtEvent)>,
         /// Every screen drawn, one string per frame.
         frames: Vec<String>,
         /// The files `e` asked to open.
@@ -630,10 +642,18 @@ mod tests {
     }
 
     impl Scripted {
-        /// A console that plays `script`; the input ends after it.
+        /// A console that presses the keys of `script`; the input ends
+        /// after it.
         fn new(script: &[(&'static str, KeyEvent)]) -> Self {
+            let keys: Vec<_> = script.iter().map(|&(c, k)| (c, CtEvent::Key(k))).collect();
+            Self::events(&keys)
+        }
+
+        /// A console that plays `script`, keys and clicks; the input ends
+        /// after it.
+        fn events(script: &[(&'static str, CtEvent)]) -> Self {
             Self {
-                script: script.iter().copied().collect(),
+                script: script.iter().cloned().collect(),
                 frames: vec![],
                 edits: vec![],
                 changes: None,
@@ -659,16 +679,20 @@ mod tests {
         /// The next scripted key once the last frame shows its cue: until
         /// then pending, and polled again after the next redraw. A
         /// [`touch`] key is not passed on: it changes its file instead.
-        async fn next_key(&mut self) -> Option<KeyEvent> {
+        async fn next_input(&mut self) -> Option<CtEvent> {
             loop {
-                let (cue, key) = *self.script.front()?;
+                let (cue, _) = self.script.front()?;
                 if !self.frames.last().is_some_and(|f| f.contains(cue)) {
                     std::future::pending::<()>().await;
                 }
 
-                self.script.pop_front();
-                let KeyCode::F(n) = key.code else {
-                    return Some(key);
+                let (_, input) = self.script.pop_front()?;
+                let CtEvent::Key(KeyEvent {
+                    code: KeyCode::F(n),
+                    ..
+                }) = input
+                else {
+                    return Some(input);
                 };
                 let path = watch::absolute(&self.touched[usize::from(n)]);
                 self.changes.as_ref().unwrap().send(path).unwrap();
@@ -742,6 +766,7 @@ mod tests {
             regression: Regression::default(),
             watch: None,
             load: LoadProfile::default(),
+            mouse: true,
         }
     }
 
@@ -1018,6 +1043,37 @@ mod tests {
             })
             .collect();
         assert_eq!(outcomes, [RunOutcome::Cancelled, RunOutcome::Passed]);
+    }
+
+    /// A mouse event of `kind` at column `x`, row `y`.
+    fn mouse(kind: MouseEventKind, x: u16, y: u16) -> CtEvent {
+        CtEvent::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Through the event loop: the wheel over the detail pane scrolls it
+    /// though the tree has the keys, a click on a tab switches to it, and a
+    /// click on `q quit` quits.
+    #[tokio::test]
+    async fn the_mouse_scrolls_switches_tabs_and_presses_key_hints() {
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let mut console = Scripted::events(&[
+            ("run #1 · passed", mouse(MouseEventKind::ScrollDown, 70, 10)),
+            // ` apitest  [Run]  Call   Contracts`: the tab from column 23.
+            ("run #1 · passed", mouse(left, 25, 0)),
+            // ` u update lock · a all · ? help · q quit`: `q` at column 34.
+            ("[Contracts]", mouse(left, 35, 29)),
+        ]);
+        let (app, result) = drive(&mut console, options(two())).await;
+        result.unwrap();
+
+        assert!(app.done());
+        assert_eq!((app.tab.focus, app.tab.scroll), (run_tab::Focus::Detail, 1));
+        assert_eq!(app.screen, app::Tab::Contracts);
     }
 
     /// `q` while a test still runs waits for the run, then quits.
@@ -1392,6 +1448,7 @@ mod tests {
                 reload: Box::new(reload),
             }),
             load: LoadProfile::default(),
+            mouse: true,
         }
     }
 

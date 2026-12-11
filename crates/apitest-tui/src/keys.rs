@@ -1,6 +1,8 @@
 //! The key map: one table, from which the key bar and the help screen are
 //! generated, so neither lists a key the build doesn't handle.
 
+use ratatui::crossterm::event::KeyCode;
+
 /// One entry of the key map.
 #[derive(Debug)]
 pub(crate) struct Binding {
@@ -294,19 +296,31 @@ pub(crate) const PROMPT: &[Binding] = &[
     },
 ];
 
-/// The key bar: `r rerun · f failed · … · q quit`. `w` shows whether
-/// watch mode is on (`watch`), and is left out without watch mode.
-pub(crate) fn bar(map: &[Binding], watch: Option<bool>) -> String {
+/// The key bar's entries, `r rerun`, `f failed`, …, `q quit`, each with
+/// the key a click on it presses. `w` shows whether watch mode is on
+/// (`watch`), and is left out without watch mode.
+pub(crate) fn bar(map: &[Binding], watch: Option<bool>) -> Vec<(Option<KeyCode>, String)> {
     map.iter()
-        .filter_map(|b| match (b.keys, b.bar, watch) {
-            ("w", _, None) | (_, None, _) => None,
-            ("w", Some(label), Some(on)) => {
-                Some(format!("w {label}: {}", if on { "on" } else { "off" }))
+        .filter_map(|b| {
+            match (b.keys, b.bar, watch) {
+                ("w", _, None) | (_, None, _) => None,
+                ("w", Some(label), Some(on)) => {
+                    Some(format!("w {label}: {}", if on { "on" } else { "off" }))
+                }
+                (keys, Some(label), _) => Some(format!("{keys} {label}")),
             }
-            (keys, Some(label), _) => Some(format!("{keys} {label}")),
+            .map(|text| (code(b.keys), text))
         })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect()
+}
+
+/// The key `keys` stands for: one character, or `Enter`.
+fn code(keys: &str) -> Option<KeyCode> {
+    let mut chars = keys.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(KeyCode::Char(c)),
+        _ => (keys == "Enter").then_some(KeyCode::Enter),
+    }
 }
 
 /// The help screen's lines: each key, padded, and what it does.

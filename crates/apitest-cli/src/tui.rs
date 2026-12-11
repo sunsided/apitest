@@ -50,6 +50,11 @@ pub(crate) struct Args {
     /// or a local spec file changes. `w` turns it on and off.
     #[arg(long)]
     watch: bool,
+    /// Leave the mouse to the terminal: no clicks or wheel in the UI, but
+    /// plain dragging selects text. With the mouse on, most terminals
+    /// select text with Shift-drag.
+    #[arg(long)]
+    no_mouse: bool,
     /// How the Load tab's runs run, as for `apitest load`. Last: its help
     /// heading holds for the flags after it.
     #[command(flatten)]
@@ -250,6 +255,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
             reload,
         }),
         load: load_profile,
+        mouse: !args.no_mouse,
     })
     .await;
     let torn_down = match session {

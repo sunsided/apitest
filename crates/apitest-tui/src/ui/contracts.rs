@@ -13,9 +13,11 @@ use apitest::contract::{DriftReport, Severity};
 
 use super::scroll;
 use crate::contracts::{Contracts, Row, short, verdict};
+use crate::mouse::{Hits, Pane};
 
-/// Draws the matrix and the selected pair's detail into `area`.
-pub(super) fn draw(f: &mut Frame, area: Rect, c: &Contracts) {
+/// Draws the matrix and the selected pair's detail into `area`, and both
+/// into `hits`.
+pub(super) fn draw(f: &mut Frame, area: Rect, c: &Contracts, hits: &Hits) {
     // Borders and the header row, at most half the screen.
     let rows = u16::try_from(c.rows.len().max(1) + 3).unwrap_or(u16::MAX);
     let [top, bottom] = Layout::vertical([
@@ -33,6 +35,11 @@ pub(super) fn draw(f: &mut Frame, area: Rect, c: &Contracts) {
         c.top.set(first);
         lines.drain(1..=first);
     }
+    // Under the header line, the rows from `top` on.
+    let (first, len) = (c.top.get(), c.rows.len());
+    hits.list(top, Pane::Matrix, |n| {
+        n.checked_sub(1).map(|r| first + r).filter(|r| *r < len)
+    });
     f.render_widget(Paragraph::new(lines).block(block), top);
 
     let (title, lines) = detail(c);
@@ -41,6 +48,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, c: &Contracts) {
         .block(block)
         .wrap(Wrap { trim: false })
         .scroll((c.scroll, 0));
+    hits.list(bottom, Pane::Findings, |_| None);
     f.render_widget(detail, bottom);
 }
 

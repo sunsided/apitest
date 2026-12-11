@@ -14,12 +14,13 @@ use apitest::events::{LoadSnapshot, Stats};
 
 use super::run::truncate;
 use crate::load_tab::{LoadRun, LoadTab};
+use crate::mouse::{Hits, Pane};
 
-/// Draws the Load tab `tab` as of `now` into `area`.
-pub(super) fn draw(f: &mut Frame, area: Rect, tab: &LoadTab, now: Instant) {
+/// Draws the Load tab `tab` as of `now` into `area`, its list into `hits`.
+pub(super) fn draw(f: &mut Frame, area: Rect, tab: &LoadTab, hits: &Hits, now: Instant) {
     let [tests, right] =
         Layout::horizontal([Constraint::Percentage(30), Constraint::Min(0)]).areas(area);
-    draw_list(f, tests, tab);
+    draw_list(f, tests, tab, hits);
     let Some(run) = &tab.run else {
         let text = vec![
             Line::from(format!(
@@ -52,7 +53,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, tab: &LoadTab, now: Instant) {
 }
 
 /// The tests, the selected one marked, interactive ones flagged.
-fn draw_list(f: &mut Frame, area: Rect, tab: &LoadTab) {
+fn draw_list(f: &mut Frame, area: Rect, tab: &LoadTab, hits: &Hits) {
     let width = usize::from(area.width.saturating_sub(4));
     let mut lines: Vec<Line> = tab
         .scenarios
@@ -74,7 +75,10 @@ fn draw_list(f: &mut Frame, area: Rect, tab: &LoadTab) {
     }
 
     let rows = usize::from(area.height.saturating_sub(2)).max(1);
-    let scroll = u16::try_from(tab.row.saturating_sub(rows - 1)).unwrap_or(u16::MAX);
+    let first = tab.row.saturating_sub(rows - 1);
+    let len = tab.scenarios.len();
+    hits.list(area, Pane::Load, |n| Some(first + n).filter(|r| *r < len));
+    let scroll = u16::try_from(first).unwrap_or(u16::MAX);
     let block = Block::bordered().title(" Tests ");
     f.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
 }

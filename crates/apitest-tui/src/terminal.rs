@@ -1,7 +1,7 @@
-//! The terminal: raw mode on the alternate screen, a thread that reads
-//! keys, and a panic hook that gives the terminal back.
+//! The terminal: raw mode on the alternate screen, mouse capture, a thread
+//! that reads keys and clicks, and a panic hook that gives the terminal back.
 
-use std::io::{Stdout, stdout};
+use std::io::{Stdout, Write, stdout};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,8 +25,8 @@ use crate::app::App;
 /// How long the key reader waits for input before it checks whether to stop.
 const POLL: Duration = Duration::from_millis(100);
 
-/// What the event loop needs of a terminal: drawing, key presses, and
-/// handing it to an editor. [`Screen`] is the real one; the tests drive
+/// What the event loop needs of a terminal: drawing, key presses and
+/// clicks, and handing it to an editor. [`Screen`] is the real one; the tests drive
 /// the loop through one on ratatui's `TestBackend`.
 pub(crate) trait Console {
     /// Draws `app` as of `now`.
@@ -34,8 +36,8 @@ pub(crate) trait Console {
     /// Fails when writing to the terminal fails.
     fn draw(&mut self, app: &App, now: Instant) -> Result<()>;
 
-    /// The next key press; `None` once the input ended.
-    async fn next_key(&mut self) -> Option<KeyEvent>;
+    /// The next key press, click or wheel turn; `None` once the input ended.
+    async fn next_input(&mut self) -> Option<Event>;
 
     /// Opens `path` in the user's editor until it exits.
     ///
@@ -49,10 +51,12 @@ pub(crate) trait Console {
 pub(crate) struct Screen {
     /// The ratatui terminal on stdout.
     term: Terminal<CrosstermBackend<Stdout>>,
-    /// Key presses from the reader thread.
-    keys: mpsc::UnboundedReceiver<KeyEvent>,
+    /// Key presses and clicks from the reader thread.
+    keys: mpsc::UnboundedReceiver<Event>,
     /// The reader thread's end of `keys`.
-    tx: mpsc::UnboundedSender<KeyEvent>,
+    tx: mpsc::UnboundedSender<Event>,
+    /// Whether the mouse is captured (not `--no-mouse`).
+    mouse: bool,
     /// Tells the reader thread to stop.
     stop: Arc<AtomicBool>,
     /// The reader thread.
@@ -60,17 +64,18 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
-    /// Switches to raw mode on the alternate screen and starts reading keys.
-    /// From here, a panic on this thread restores the terminal before its
+    /// Switches to raw mode on the alternate screen, captures the mouse if
+    /// `mouse`, and starts reading keys. From here, a panic on this thread restores the terminal before its
     /// message is printed, and panics on other threads print nothing.
     ///
     /// # Errors
     ///
     /// Fails when the terminal can't be set up.
-    pub(crate) fn enter() -> Result<Self> {
+    pub(crate) fn enter(mouse: bool) -> Result<Self> {
         install_panic_hook(std::thread::current().id());
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen)?;
+        capture(mouse)?;
         let term = Terminal::new(CrosstermBackend::new(stdout()))?;
 
         let (tx, keys) = mpsc::unbounded_channel();
@@ -78,6 +83,7 @@ impl Screen {
             term,
             keys,
             tx,
+            mouse,
             stop: Arc::default(),
             reader: None,
         };
@@ -102,6 +108,7 @@ impl Console for Screen {
         let edited = run_editor(&editor(|v| std::env::var(v).ok()), path);
         enable_raw_mode()?;
         execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
+        capture(self.mouse)?;
         // A new terminal draws every cell again; `Terminal::clear` can wait
         // for a cursor position report that never comes.
         self.term = Terminal::new(CrosstermBackend::new(stdout()))?;
@@ -115,8 +122,8 @@ impl Console for Screen {
         Ok(())
     }
 
-    /// The next key press from the reader thread.
-    async fn next_key(&mut self) -> Option<KeyEvent> {
+    /// The next key press or click from the reader thread.
+    async fn next_input(&mut self) -> Option<Event> {
         self.keys.recv().await
     }
 }
@@ -179,11 +186,27 @@ impl Drop for Screen {
     }
 }
 
-/// Leaves raw mode and the alternate screen, and shows the cursor.
+/// Captures the mouse, if `on`.
+fn capture(on: bool) -> std::io::Result<()> {
+    if on {
+        execute!(stdout(), EnableMouseCapture)?;
+    }
+    Ok(())
+}
+
+/// Leaves raw mode, the mouse capture and the alternate screen, and shows
+/// the cursor.
 fn restore() -> std::io::Result<()> {
     disable_raw_mode()?;
+    leave(&mut stdout())
+}
+
+/// Writes to `out` what releases the mouse, leaves the alternate screen and
+/// shows the cursor. Releasing a mouse that was never captured is harmless.
+fn leave(out: &mut impl Write) -> std::io::Result<()> {
     execute!(
-        stdout(),
+        out,
+        DisableMouseCapture,
         LeaveAlternateScreen,
         ratatui::crossterm::cursor::Show
     )
@@ -213,22 +236,33 @@ fn poll_key() -> std::io::Result<Option<event::Event>> {
     }
 }
 
-/// Sends the key presses `next` reads to `tx` until `stop` is set, the
-/// receiver is gone or the input fails.
+/// Sends the key presses, left clicks and wheel turns `next` reads to `tx`
+/// until `stop` is set, the receiver is gone or the input fails. Mouse
+/// moves and drags are dropped: the capture reports every motion, and each
+/// would cost a redraw.
 fn read_keys(
-    tx: &mpsc::UnboundedSender<KeyEvent>,
+    tx: &mpsc::UnboundedSender<Event>,
     stop: &AtomicBool,
-    mut next: impl FnMut() -> std::io::Result<Option<event::Event>>,
+    mut next: impl FnMut() -> std::io::Result<Option<Event>>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        match next() {
-            Ok(Some(event::Event::Key(k))) if k.kind == KeyEventKind::Press => {
-                if tx.send(k).is_err() {
-                    return;
-                }
+        let wanted = match next() {
+            Ok(Some(e @ Event::Key(k))) if k.kind == KeyEventKind::Press => e,
+            Ok(Some(e @ Event::Mouse(m)))
+                if matches!(
+                    m.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                ) =>
+            {
+                e
             }
-            Ok(_) => {}
+            Ok(_) => continue,
             Err(_) => return,
+        };
+        if tx.send(wanted).is_err() {
+            return;
         }
     }
 }
@@ -238,7 +272,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io;
 
-    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 
     use super::*;
 
@@ -251,8 +285,18 @@ mod tests {
         ))
     }
 
-    /// The keys `read_keys` forwards from `input`, which ends with an error.
-    fn forwarded(input: Vec<io::Result<Option<Event>>>) -> Vec<KeyCode> {
+    /// A mouse event of `kind`.
+    fn mouse(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 3,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// What `read_keys` forwards from `input`, which ends with an error.
+    fn forwarded(input: Vec<io::Result<Option<Event>>>) -> Vec<Event> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut input = VecDeque::from(input);
         read_keys(&tx, &AtomicBool::new(false), || {
@@ -261,7 +305,7 @@ mod tests {
                 .unwrap_or_else(|| Err(io::Error::other("end")))
         });
 
-        std::iter::from_fn(|| rx.try_recv().ok().map(|k| k.code)).collect()
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
     #[test]
@@ -291,17 +335,47 @@ mod tests {
         assert!(err.to_string().starts_with("false exited with"), "{err}");
     }
 
-    /// Releases and other events are dropped; an input error ends the reader.
+    /// Key releases, mouse moves, drags, releases and other buttons, and
+    /// other events are dropped; an input error ends the reader.
     #[test]
-    fn only_key_presses_reach_the_ui_until_the_input_fails() {
+    fn only_key_presses_clicks_and_the_wheel_reach_the_ui_until_the_input_fails() {
         let input = vec![
             Ok(None),
             Ok(Some(key('a', KeyEventKind::Press))),
             Ok(Some(key('b', KeyEventKind::Release))),
             Ok(Some(Event::FocusGained)),
+            Ok(Some(mouse(MouseEventKind::Moved))),
+            Ok(Some(mouse(MouseEventKind::Drag(MouseButton::Left)))),
+            Ok(Some(mouse(MouseEventKind::Up(MouseButton::Left)))),
+            Ok(Some(mouse(MouseEventKind::Down(MouseButton::Right)))),
+            Ok(Some(mouse(MouseEventKind::Down(MouseButton::Left)))),
+            Ok(Some(mouse(MouseEventKind::ScrollDown))),
+            Ok(Some(mouse(MouseEventKind::ScrollUp))),
             Ok(Some(key('c', KeyEventKind::Press))),
         ];
-        assert_eq!(forwarded(input), [KeyCode::Char('a'), KeyCode::Char('c')]);
+        assert_eq!(
+            forwarded(input),
+            [
+                key('a', KeyEventKind::Press),
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                mouse(MouseEventKind::ScrollDown),
+                mouse(MouseEventKind::ScrollUp),
+                key('c', KeyEventKind::Press),
+            ]
+        );
+    }
+
+    /// Giving the terminal back releases the mouse, on every path: `leave`,
+    /// `Drop` and the panic hook all go through `restore`, which writes this.
+    /// Unix only: on Windows crossterm calls the console API instead.
+    #[cfg(unix)]
+    #[test]
+    fn leaving_releases_the_mouse() {
+        let mut out = vec![];
+        leave(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("\x1b[?1000l"), "{out:?}");
+        assert!(out.contains("\x1b[?1049l"), "{out:?}");
     }
 
     /// A set stop flag ends the reader before it reads; a dropped receiver

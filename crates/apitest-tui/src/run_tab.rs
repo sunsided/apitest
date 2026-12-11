@@ -165,7 +165,7 @@ impl RunTab {
     }
 
     /// Selects `row` and scrolls the detail pane back to the top.
-    fn select(&mut self, row: Option<Row>) {
+    pub(crate) fn select(&mut self, row: Option<Row>) {
         if row != self.selected {
             self.scroll = 0;
         }

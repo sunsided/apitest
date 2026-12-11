@@ -60,8 +60,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, now: Instant) {
 fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instant) {
     let width = usize::from(area.width.saturating_sub(2));
     let mut lines = vec![];
+    // The row of each line, for clicks; notes are no row.
+    let mut rows = vec![];
     let mut at = 0;
-    for r in app.tree.rows(&app.tab.filter) {
+    for (i, r) in app.tree.rows(&app.tab.filter).into_iter().enumerate() {
         let mut line = match r {
             Row::Suite(s) => suite_line(&app.tree.suites[s], width),
             Row::Test(s, t) => test_line(app, &app.tree.suites[s].tests[t], width, now),
@@ -75,10 +77,13 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
             });
         }
         lines.push(line);
+        rows.push(Some(i));
         if let Row::Suite(s) = r
             && app.tree.suites[s].expanded
         {
-            lines.extend(notes(&app.tree.suites[s]));
+            let notes = notes(&app.tree.suites[s]);
+            rows.resize(rows.len() + notes.len(), None);
+            lines.extend(notes);
         }
     }
 
@@ -98,6 +103,10 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
         scroll::MARGIN,
     ));
     let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
+    let first = top.get();
+    let pane = crate::mouse::Pane::Tree;
+    app.hits
+        .list(area, pane, |n| rows.get(first + n).copied().flatten());
     let block = Block::bordered().title(title);
     f.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), area);
 }
@@ -267,6 +276,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Inst
         ),
     };
 
+    app.hits.list(area, crate::mouse::Pane::Detail, |_| None);
     let mut block = Block::bordered().title(format!(" {title} "));
     if app.tab.focus == Focus::Detail {
         block = block.border_style(Style::new().cyan());

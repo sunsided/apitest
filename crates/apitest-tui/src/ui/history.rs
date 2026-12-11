@@ -61,6 +61,10 @@ pub(super) fn runs_pane(f: &mut Frame, area: Rect, app: &App) {
         scroll::MARGIN,
     ));
     let offset = u16::try_from(top.get()).unwrap_or(u16::MAX);
+    let first = top.get();
+    let pane = crate::mouse::Pane::Runs;
+    app.hits
+        .list(area, pane, |n| Some(first + n).filter(|r| *r < len));
     let mut block = Block::bordered().title(" Runs ");
     if focused {
         block = block.border_style(Style::new().cyan());
