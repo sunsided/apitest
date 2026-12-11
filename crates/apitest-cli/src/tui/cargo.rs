@@ -940,6 +940,9 @@ pub(crate) mod tests {
     /// The name of [`a_hanging_test_process`], for spawning it.
     pub(crate) const HANGING_PROCESS: &str = "tui::cargo::tests::a_hanging_test_process";
 
+    /// The name of [`a_passing_test_process_that_fails`], for spawning it.
+    const FAILING_BINARY: &str = "tui::cargo::tests::a_passing_test_process_that_fails";
+
     /// The name of [`a_cargo_test_list`], for spawning it.
     pub(crate) const CARGO_TEST_LIST: &str = "tui::cargo::tests::a_cargo_test_list";
 
@@ -1024,6 +1027,17 @@ pub(crate) mod tests {
         stand_in(suite).await;
     }
 
+    /// As [`a_test_process`], with one passing test, then fails as a test
+    /// binary would whose other harness setup failed: cargo fails, but no
+    /// apitest test does.
+    #[tokio::test]
+    async fn a_passing_test_process_that_fails() {
+        let connected = std::env::var_os("APITEST_EVENTS").is_some();
+        let suite = apitest::suite::Suite::new("fake").test("ok", |_cx| async { Ok(()) });
+        stand_in(suite).await;
+        assert!(!connected, "the binary fails after its run");
+    }
+
     /// If `APITEST_EVENTS` is set: connects there, sends the token line,
     /// then the events of a run of `suite` as ndjson.
     async fn stand_in(suite: apitest::suite::Suite) {
@@ -1106,6 +1120,29 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    /// A headless run whose cargo fails while every apitest test passed
+    /// reports the failed `[cargo]::exit` test, so its reports go red.
+    #[tokio::test]
+    async fn a_headless_run_reports_a_failed_cargo() {
+        let sockets = tempfile::tempdir().unwrap();
+        let c = stand_in_cargo(FAILING_BINARY, CARGO_TEST_LIST, sockets.path());
+        let (events, output) = run_headless(&c, &Cancel::default()).await;
+
+        let cargo = events.iter().find_map(|e| match e {
+            Event::SuiteFinished { report, .. } if report.suite == BUILD_SUITE => Some(report),
+            _ => None,
+        });
+        let cargo = cargo.unwrap_or_else(|| panic!("{events:?}"));
+        assert!(!cargo.passed());
+        assert_eq!(cargo.tests[0].id, "[cargo]::exit");
+        assert!(
+            output
+                .iter()
+                .any(|l| l.contains("the binary fails after its run")),
+            "{output:?}"
+        );
     }
 
     /// `cargo test --test api` with `--no-fail-fast` added.
