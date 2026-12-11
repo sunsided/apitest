@@ -613,3 +613,83 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
     assert!(!md.contains("second line"), "{md}");
     assert!(md.contains("xychart-beta horizontal"), "{md}");
 }
+
+/// A project that declares `API_TOKEN_APITEST` for the whole run and
+/// `ADMIN_TOKEN_APITEST` for `admin.rhai`, next to the `leak.rhai` suite.
+fn requiring(name: &str) -> Project {
+    let p = project(name);
+    std::fs::write(
+        p.0.join("apitest.nova"),
+        "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\nrequires:\n  vars: [API_TOKEN_APITEST]\n  hint: run through task test\nsuites:\n  - leak.rhai\n  - path: admin.rhai\n    requires: { vars: [ADMIN_TOKEN_APITEST], hint: \"ask the vault\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("admin.rhai"),
+        r#"
+        let s = suite("admin");
+        s.test("uses the admin token", |cx| { print("admin ran " + cx.env("ADMIN_TOKEN_APITEST")); });
+        s
+        "#,
+    )
+    .unwrap();
+    p
+}
+
+/// A declared variable that is missing stops the run before any suite, with
+/// the project's hint and the exit code of an unresolved variable.
+#[test]
+fn missing_required_variables_stop_the_run_with_the_hint() {
+    let p = requiring("required");
+    let o = apitest_run(&p.0, &["--var", "KEY=k-12345678"]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("missing required variables: API_TOKEN_APITEST; hint: run through task test"),
+        "{err}"
+    );
+    assert!(!err.contains("printed"), "{err}");
+}
+
+/// A suite file whose own variables are missing is skipped with their names
+/// and its hint; the other suite runs, and so does all of it once they are set.
+#[test]
+fn missing_suite_variables_skip_only_that_suite() {
+    let p = requiring("suite-required");
+    let json = p.0.join("report.json");
+    let base = [
+        "--var",
+        "KEY=k-12345678",
+        "--var",
+        "API_TOKEN_APITEST=t-12345678",
+    ];
+    let o = apitest_run(&p.0, &[&base[..], &["--json", "report.json"]].concat());
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("printed"), "{err}");
+    assert!(!err.contains("admin ran"), "{err}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    let admin = &report[1];
+    assert_eq!(admin["suite"], "admin", "{report}");
+    assert_eq!(
+        admin["tests"][0]["outcome"]["status"], "skipped",
+        "{report}"
+    );
+    assert_eq!(
+        admin["tests"][0]["outcome"]["reason"],
+        "missing required variables: ADMIN_TOKEN_APITEST; hint: ask the vault"
+    );
+    assert_eq!(
+        report[0]["tests"][0]["outcome"]["status"], "passed",
+        "{report}"
+    );
+
+    let all = [&base[..], &["--var", "ADMIN_TOKEN_APITEST=a-12345678"]].concat();
+    let o = apitest_run(&p.0, &all);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("printed") && err.contains("admin ran"),
+        "{err}"
+    );
+}

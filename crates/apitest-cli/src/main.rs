@@ -510,7 +510,7 @@ fn run_config(
 fn suite_files(files: &[PathBuf], project: Option<&ProjectConfig>) -> Result<Vec<PathBuf>> {
     let files = match project {
         _ if !files.is_empty() => files.to_vec(),
-        Some(p) if !p.suites.is_empty() => p.suites.iter().map(|s| p.resolve(s)).collect(),
+        Some(p) if !p.suites.is_empty() => p.suites.iter().map(|s| p.resolve(s.path())).collect(),
         _ => bail!("no suite files given and no `suites` in apitest.nova"),
     };
 
@@ -591,11 +591,13 @@ fn load_all(
 
 /// [`load_all`] for a run, which also warns on stderr when `--tags` selected
 /// no scenario, or when no `.feature` file was there to apply it to. Also
-/// returns the file each suite came from, by suite name.
+/// returns the file each suite came from, by suite name, and puts the
+/// `requires:` of the project's `suites:` entries on `cfg` by suite name.
 fn load_tagged(
     files: &[PathBuf],
     project: Option<&ProjectConfig>,
     opts: &LoadOptions,
+    cfg: &mut RunConfig,
 ) -> Result<(Vec<Suite>, HashMap<String, PathBuf>)> {
     let loaded = load_files(files, project, opts)?;
     // Scenarios selected from `.feature` files, once one was loaded.
@@ -619,6 +621,10 @@ fn load_tagged(
     for (f, loaded) in loaded {
         origins.extend(loaded.iter().map(|s| (s.name.clone(), f.clone())));
         suites.extend(loaded);
+    }
+
+    if let Some(p) = project {
+        cfg.suite_requires = p.suite_requires(&origins);
     }
 
     Ok((suites, origins))
@@ -725,7 +731,7 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags,
     };
-    let (suites, _) = load_tagged(&args.files, project.as_ref(), &opts)?;
+    let (suites, _) = load_tagged(&args.files, project.as_ref(), &opts, &mut cfg)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
 
     cancel_on_ctrl_c(cfg.cancel.clone());
@@ -903,10 +909,12 @@ fn write_reports(
 }
 
 /// `apitest setup`: runs the `setup:` steps and leaves them in place for
-/// later runs, until `apitest teardown`. A failed step tears down again.
+/// later runs, until `apitest teardown`. A failed step tears down again. The
+/// project's `requires:` must be met first.
 async fn run_setup(common: &Common, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let project = project(common)?;
     let cfg = run_config(common, project.as_ref(), redactor)?;
+    cfg.check_required()?;
     let color = use_color(color, &std::io::stdout());
     let Some(session) = lifecycle::begin(project.as_ref(), &cfg, color).await? else {
         bail!("no `setup` or `teardown` in apitest.nova");

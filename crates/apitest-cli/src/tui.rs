@@ -111,7 +111,7 @@ fn load(args: &mut Args, redactor: &Redactor) -> Result<(Option<ProjectConfig>, 
         js_workers: project.as_ref().and_then(|p| p.js_workers).unwrap_or(2),
         tags: args.tags.clone(),
     };
-    let (suites, files) = load_tagged(&args.files, project.as_ref(), &opts)?;
+    let (suites, files) = load_tagged(&args.files, project.as_ref(), &opts, &mut cfg)?;
     drift::check_targets(&cfg, &suites, extra_project(&args.files, project.as_ref()))?;
     let paths = watched(args, project.as_ref(), &cfg, &suites)?;
     Ok((

@@ -46,7 +46,7 @@ pub use cancel::Cancel;
 use cancel::Cancelled;
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
-pub use vars::VarSource;
+pub use vars::{Requires, VarSource};
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -67,6 +67,12 @@ pub struct RunConfig {
     pub env_file_origins: BTreeMap<String, Vec<PathBuf>>,
     /// Defaults (`vars:` in `apitest.nova`), used when no other source has the name.
     pub var_defaults: BTreeMap<String, String>,
+    /// Variables the project needs (`requires:` in `apitest.nova`), checked
+    /// with the others before a run ([`RunConfig::check_variables`]).
+    pub requires: Requires,
+    /// Variables each suite needs, by suite name (`requires:` of a `suites:`
+    /// entry). A suite whose variables are missing is skipped, not failed.
+    pub suite_requires: BTreeMap<String, Requires>,
     /// Masks secrets and patterns in logs, errors and reports. Clones share it.
     pub redactor: crate::redact::Redactor,
     /// Timeout for a test body, unless the test sets its own (default: 30 s).
@@ -150,6 +156,8 @@ impl Default for RunConfig {
             env_file_vars: BTreeMap::new(),
             env_file_origins: BTreeMap::new(),
             var_defaults: BTreeMap::new(),
+            requires: Requires::default(),
+            suite_requires: BTreeMap::new(),
             redactor: crate::redact::Redactor::default(),
             test_timeout: Duration::from_secs(30),
             hook_timeout: Duration::from_secs(30),
@@ -883,9 +891,8 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
         return report;
     }
 
-    // Nothing of a suite starts once the run is cancelled.
-    if cfg.cancel.is_cancelled() {
-        report.tests = cancelled_reports(&suite, &selected, cfg);
+    if let Some(tests) = not_started(&suite, cfg, &selected) {
+        report.tests = tests;
         return report;
     }
 
@@ -926,6 +933,21 @@ async fn run_selected(suite: &Suite, cfg: &RunConfig, run: &RunFixtures) -> Suit
     suite_teardown(&suite, &scx, &mut report).await;
     report.duration_ms = elapsed_ms(started);
     report
+}
+
+/// The reports of the `selected` tests of a suite that must not start: the
+/// run was cancelled, or a variable of its [`RunConfig::suite_requires`] is
+/// missing (each test skipped with the names and the hint).
+fn not_started(suite: &Suite, cfg: &RunConfig, selected: &[usize]) -> Option<Vec<TestReport>> {
+    if cfg.cancel.is_cancelled() {
+        return Some(cancelled_reports(suite, selected, cfg));
+    }
+
+    let reason = cfg
+        .suite_requires
+        .get(&suite.name)
+        .and_then(|r| cfg.unmet(r))?;
+    Some(skipped_reports(suite, selected, &reason))
 }
 
 /// Whether test `i` is in the run's [`RunConfig::selection`]. A conflicting

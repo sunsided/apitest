@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.10
+@schema apitest-config@0.2.11
 @root Config
 
 record Config:
@@ -23,8 +23,14 @@ record Config:
   env_files?: list<string @len(1..)>
   # Regular expressions whose matches are masked (***) in logs, errors and reports.
   redact?: list<string @len(1..)>
-  # Suite files (.rhai, .js, .feature) run by `apitest run` without arguments.
-  suites?: list<string>
+  # Variables the project needs from outside (tokens a wrapper mints, CI
+  # secrets), checked before anything runs. A missing or empty one stops
+  # `run`, `tui`, `load` and `setup` with its name and the hint.
+  requires?: Requires
+  # Suite files (.rhai, .js, .feature) run by `apitest run` without arguments:
+  # a path, or { path, requires } for a suite file that needs variables of its
+  # own. Its suites are skipped, not failed, when one is missing or empty.
+  suites?: list<string | SuiteEntry>
   reports?: Reports
   # JS runtimes per suite in functional runs (load runs use one per VU).
   js_workers?: u32 @range(1..)
@@ -57,6 +63,16 @@ record Config:
   interactive?: Interactive
   # Settings of `apitest tui`.
   tui?: Tui
+
+record Requires:
+  # Variable names; a variable set but empty counts as missing.
+  vars?: list<string @len(1..)>
+  # Where this project gets them, e.g. "run through `task test`".
+  hint?: string @len(1..)
+
+record SuiteEntry:
+  path: string @len(1..)
+  requires?: Requires
 
 record Tui:
   # When a duration counts as changed against its baseline: by more than

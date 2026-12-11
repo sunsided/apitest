@@ -144,6 +144,34 @@ mod tests {
         assert_ne!(fg(row("│USER_APITEST")), Color::Red);
     }
 
+    /// A missing declared variable blocks runs like an unresolved one: the
+    /// Env tab opens with the hint, lists it as missing, and `a` runs nothing.
+    #[test]
+    fn missing_required_variables_block_runs_with_the_hint() {
+        let cfg = RunConfig {
+            requires: apitest::runner::Requires {
+                vars: vec!["API_TOKEN_APITEST".into()],
+                hint: Some("run through task test".into()),
+            },
+            ..RunConfig::default()
+        };
+        let mut app = App::new(Selection::All, std::collections::HashMap::new());
+        app.checked(EnvTab::check(&cfg));
+        assert_eq!(app.screen, Tab::Env);
+        let problem = app.env.problem.clone().unwrap_or_default();
+        assert!(
+            problem.contains("API_TOKEN_APITEST; hint: run through task test"),
+            "{problem}"
+        );
+        let token = app.env.vars.iter().find(|v| v.name == "API_TOKEN_APITEST");
+        assert_eq!(token.map(|v| &v.state), Some(&State::Missing));
+        assert_eq!(app.on_key(key('a')), Action::None);
+
+        app.checked(EnvTab::check(&cfg.var("API_TOKEN_APITEST", "t-123456")));
+        assert_eq!(app.screen, Tab::Run);
+        assert!(app.env.problem.is_none());
+    }
+
     /// On the Env tab `a` runs nothing, `1` and `5` switch tabs and `j`
     /// scrolls; a check that passes again returns to the Run tab.
     #[test]

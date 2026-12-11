@@ -99,7 +99,10 @@ pub(crate) fn check_targets(
     let mut names: Vec<String> = contract_names(loaded);
     let mut unloadable = vec![];
     let project_files = project.map_or_else(Vec::new, |p| {
-        p.suites.iter().map(|s| p.resolve(s)).collect::<Vec<_>>()
+        p.suites
+            .iter()
+            .map(|s| p.resolve(s.path()))
+            .collect::<Vec<_>>()
     });
     for file in project_files {
         match load_suites(&file, &LoadOptions::default()) {

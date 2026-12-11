@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
 
 use super::RunConfig;
 use crate::auth::{TemplateField, interpolate_with, references};
@@ -164,7 +165,8 @@ impl RunConfig {
 
     /// The variables the configuration uses, each with whether a secret field
     /// uses it: every `${NAME}` in the configured actors, signing keys and
-    /// JWKS URLs, and every name `--var`, `.env` files and `vars:` set.
+    /// JWKS URLs, every name `--var`, `.env` files and `vars:` set, and every
+    /// declared one ([`RunConfig::requires`], [`RunConfig::suite_requires`]).
     /// Scripts can read others through `cx.env`; those show only when used.
     /// Malformed templates are left out; [`RunConfig::check_variables`]
     /// reports them.
@@ -179,6 +181,11 @@ impl RunConfig {
             for name in references(field.template).unwrap_or_default() {
                 *out.entry(name).or_default() |= field.secret;
             }
+        }
+
+        let declared = self.suite_requires.values().chain([&self.requires]);
+        for name in declared.flat_map(|r| &r.vars) {
+            out.entry(name.clone()).or_default();
         }
 
         out
@@ -197,13 +204,63 @@ impl RunConfig {
     ///
     /// Fails when any of the problems above occurs. The message names variables
     /// and fields, never values or templates.
+    ///
+    /// The project's declared [`RunConfig::requires`] are checked first (see
+    /// [`RunConfig::check_required`]); both kinds of problem are reported together.
     pub fn check_variables(&self) -> Result<()> {
         let mut problems = Problems::default();
         for (place, field) in self.template_fields() {
             self.check_field(&place, &field, &mut problems);
         }
 
-        problems.into_result()
+        match (self.check_required(), problems.into_result()) {
+            (Err(required), Err(templates)) => Err(anyhow!("{required}\n{templates}")),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    /// Checks that every variable of [`RunConfig::requires`] is set and not
+    /// empty, and registers the values of those whose names look secret
+    /// ([`crate::redact::is_secret_name`]) with the [`RunConfig::redactor`].
+    ///
+    /// # Errors
+    ///
+    /// Fails naming the missing variables, with the project's hint.
+    pub fn check_required(&self) -> Result<()> {
+        match self.unmet(&self.requires) {
+            Some(problem) => Err(anyhow!(problem)),
+            None => Ok(()),
+        }
+    }
+
+    /// What is wrong with `requires` under this configuration: the variables
+    /// that are unset or empty, with the hint. `None` when all are set.
+    #[must_use]
+    pub fn unmet(&self, requires: &Requires) -> Option<String> {
+        let mut missing = vec![];
+        for name in &requires.vars {
+            match self.lookup(name) {
+                Some(v) if !v.is_empty() => {
+                    if crate::redact::is_secret_name(name) {
+                        self.redactor.secret(&v);
+                    }
+                }
+                _ => missing.push(name.as_str()),
+            }
+        }
+
+        if missing.is_empty() {
+            return None;
+        }
+
+        let hint = requires.hint.as_deref().unwrap_or(
+            "set them with --var, the environment, .env.local, .env or `vars:` in apitest.nova",
+        );
+        Some(format!(
+            "missing required variables: {}; hint: {hint}",
+            missing.join(", ")
+        ))
     }
 
     /// Every field that may hold `${NAME}`, with its place in the
@@ -300,6 +357,18 @@ fn process_env(key: &str) -> Result<Option<String>> {
 /// not empty, without `=` or NUL.
 fn env_name(key: &str) -> bool {
     !key.is_empty() && !key.contains(['=', '\0'])
+}
+
+/// Variables a project or suite file needs (`requires:` in `apitest.nova`),
+/// with where to get them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Requires {
+    /// Variable names; one that is set but empty counts as missing.
+    pub vars: Vec<String>,
+    /// Where this project gets them, shown when one is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Where a variable's value comes from (see [`RunConfig::lookup_source`]),
@@ -474,6 +543,39 @@ mod tests {
         let used: Vec<(String, bool)> = c.used_vars().into_iter().collect();
         let want = [("OTHER", false), ("P", true), ("U", false)];
         assert_eq!(used, want.map(|(k, v)| (k.to_string(), v)));
+    }
+
+    /// Declared variables that are unset or empty are missing, named with the
+    /// hint before the template problems; set ones with a secret name are masked.
+    #[test]
+    fn required_variables() {
+        let mut c = RunConfig::default()
+            .actor("a", "svc", Auth::bearer("${NOPE_APITEST}"))
+            .var("API_TOKEN_APITEST", "tok-123456")
+            .var("EMPTY_APITEST", "");
+        c.requires = Requires {
+            vars: ["API_TOKEN_APITEST", "EMPTY_APITEST", "UNSET_APITEST"]
+                .map(Into::into)
+                .into(),
+            hint: Some("run `task test`".into()),
+        };
+        let err = c.check_variables().unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "missing required variables: EMPTY_APITEST, UNSET_APITEST; hint: run `task test`\n"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("NOPE_APITEST (used by"), "{err}");
+        assert_eq!(c.redactor.redact("tok-123456"), "***");
+        assert!(c.used_vars().contains_key("UNSET_APITEST"));
+
+        c.requires = Requires {
+            vars: vec!["API_TOKEN_APITEST".into()],
+            hint: None,
+        };
+        c.check_required().unwrap();
+        assert_eq!(c.unmet(&Requires::default()), None);
     }
 
     #[test]

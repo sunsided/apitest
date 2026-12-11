@@ -13,9 +13,14 @@
 //! env_files: [.env, .env.ci]  # default: .env and .env.local, if they exist
 //! redact:                     # regexes masked in logs, errors and reports
 //!   - "cust-[0-9]+"
+//! requires:                  # needed from outside; a missing or empty one stops the run
+//!   vars: [API_TOKEN]
+//!   hint: "run through `task test`, which mints the tokens"
 //! suites:
 //!   - suites/billing.rhai
 //!   - suites/billing.js
+//!   - path: suites/admin.rhai # skipped, not failed, without ADMIN_TOKEN
+//!     requires: { vars: [ADMIN_TOKEN], hint: "export it from the vault" }
 //! user_agent: my-api-tests/1.0
 //! interactive: skip           # ask, skip or fail; the flags and APITEST_INTERACTIVE win
 //! setup:                      # once per run, before the first suite
@@ -50,7 +55,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::runner::RunConfig;
+use crate::runner::{Requires, RunConfig};
 
 /// The NOVA schema of `apitest.nova` (also shipped as `schemas/apitest-config.novs`).
 pub const CONFIG_SCHEMA: &str = include_str!("../schemas/apitest-config.novs");
@@ -113,6 +118,39 @@ pub struct Reports {
     pub html: Option<PathBuf>,
     /// Markdown summary path, with Mermaid charts.
     pub markdown: Option<PathBuf>,
+}
+
+/// One entry of `suites:`: a suite file, or a suite file with the variables
+/// its suites need. Paths are relative to [`ProjectConfig::root`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SuiteEntry {
+    /// A suite file.
+    Path(PathBuf),
+    /// A suite file whose suites are skipped while `requires` is unmet.
+    WithRequires {
+        /// The suite file.
+        path: PathBuf,
+        /// The variables its suites need.
+        #[serde(default)]
+        requires: Requires,
+    },
+}
+
+impl SuiteEntry {
+    /// The suite file, as written.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            SuiteEntry::Path(path) | SuiteEntry::WithRequires { path, .. } => path,
+        }
+    }
+}
+
+impl From<PathBuf> for SuiteEntry {
+    fn from(path: PathBuf) -> Self {
+        SuiteEntry::Path(path)
+    }
 }
 
 /// What the contract drift check compares the pins against (`drift:`).
@@ -217,8 +255,10 @@ pub struct ProjectConfig {
     pub env_files: Option<Vec<PathBuf>>,
     /// Regular expressions whose matches are masked in logs, errors and reports.
     pub redact: Vec<String>,
+    /// Variables the project needs from outside, checked before a run.
+    pub requires: Requires,
     /// Script suite files to run, relative to [`ProjectConfig::root`].
-    pub suites: Vec<PathBuf>,
+    pub suites: Vec<SuiteEntry>,
     /// Report outputs.
     pub reports: Reports,
     /// JS runtimes per suite for functional runs (load runs use one per VU).
@@ -402,6 +442,13 @@ impl ProjectConfig {
         }
 
         base.var_defaults.extend(self.vars.clone());
+        base.requires
+            .vars
+            .extend(self.requires.vars.iter().cloned());
+        if self.requires.hint.is_some() {
+            base.requires.hint.clone_from(&self.requires.hint);
+        }
+
         base.services.extend(self.services.clone());
 
         if let Some(ua) = &self.user_agent {
@@ -419,6 +466,37 @@ impl ProjectConfig {
         self.apply_drift(&mut base);
 
         Ok(base)
+    }
+
+    /// The `requires:` of the `suites:` entries, by the name of each loaded
+    /// suite whose file (`suite name → file`) is such an entry or lies below
+    /// one; for [`RunConfig::suite_requires`]. Paths are compared canonical, so
+    /// a suite file named on the command line still matches its entry.
+    #[must_use]
+    pub fn suite_requires<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a String, &'a PathBuf)>,
+    ) -> BTreeMap<String, Requires> {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let entries: Vec<(PathBuf, &Requires)> = self
+            .suites
+            .iter()
+            .filter_map(|e| match e {
+                SuiteEntry::WithRequires { path, requires } => {
+                    Some((canonical(&self.resolve(path)), requires))
+                }
+                SuiteEntry::Path(_) => None,
+            })
+            .collect();
+        let mut out = BTreeMap::new();
+        for (name, file) in files {
+            let file = canonical(file);
+            if let Some((_, r)) = entries.iter().find(|(entry, _)| file.starts_with(entry)) {
+                out.insert(name.clone(), (*r).clone());
+            }
+        }
+
+        out
     }
 
     /// Merges `drift:` into `base`, resolving file specs against
@@ -759,15 +837,43 @@ auth:
         assert!(err.contains("tui.regression.percent"), "{err}");
     }
 
+    /// `requires:` and suite entries with their own `requires:` load next to
+    /// plain suite paths, and map onto the suites loaded from those files.
+    #[test]
+    fn requires_and_suite_entries() {
+        let text = "requires:\n  vars: [API_TOKEN]\n  hint: run task test\nsuites:\n  - a.rhai\n  - path: admin\n    requires: { vars: [ADMIN_TOKEN] }\n";
+        let cfg = ProjectConfig::parse(text, "apitest.nova").unwrap();
+        assert_eq!(cfg.requires.vars, ["API_TOKEN"]);
+        assert_eq!(cfg.requires.hint.as_deref(), Some("run task test"));
+        let paths: Vec<&Path> = cfg.suites.iter().map(SuiteEntry::path).collect();
+        assert_eq!(paths, [Path::new("a.rhai"), Path::new("admin")]);
+
+        let run = cfg.apply(RunConfig::default()).unwrap();
+        assert_eq!(run.requires, cfg.requires);
+        let files = [
+            ("plain".to_string(), PathBuf::from("a.rhai")),
+            ("admin".to_string(), PathBuf::from("admin/users.rhai")),
+        ];
+        let by_suite = cfg.suite_requires(files.iter().map(|(n, f)| (n, f)));
+        assert_eq!(by_suite.keys().collect::<Vec<_>>(), ["admin"]);
+        assert_eq!(by_suite["admin"].vars, ["ADMIN_TOKEN"]);
+
+        let err = ProjectConfig::parse("requires:\n  vars: [\"\"]\n", "apitest.nova").unwrap_err();
+        assert!(err.to_string().contains("requires.vars"), "{err}");
+    }
+
     #[test]
     fn older_schema_versions_still_load() {
         for version in [
             "0.1.0", "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7",
-            "0.2.8", "0.2.9",
+            "0.2.8", "0.2.9", "0.2.10",
         ] {
-            let text = format!("@schema apitest-config@{version}\nvars:\n  A: x\n");
+            let text =
+                format!("@schema apitest-config@{version}\nvars:\n  A: x\nsuites: [a.rhai]\n");
             let cfg = ProjectConfig::parse(&text, "apitest.nova").unwrap();
             assert_eq!(cfg.vars["A"], "x");
+            assert_eq!(cfg.suites, [SuiteEntry::Path("a.rhai".into())]);
+            assert_eq!(cfg.requires, Requires::default());
         }
     }
 
