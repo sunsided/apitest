@@ -253,7 +253,11 @@ async fn run(args: RunArgs) -> Result<bool> {
     match &outcome {
         RunOutcome::Crashed { message } => eprintln!("{message}"),
         // The merge adds a failed `[cargo]::exit` test then.
-        RunOutcome::Failed if reports.iter().any(|r| r.suite == BUILD_SUITE) => {
+        RunOutcome::Failed
+            if reports
+                .iter()
+                .any(|r| r.suite == BUILD_SUITE && r.tests.iter().any(|t| t.name == "exit")) =>
+        {
             print_output();
             eprintln!(
                 "cargo failed although every apitest test passed: a test binary whose setup failed (it never reports to apitest), or a test target that doesn't report to apitest, failed (its output is above); --test runs only the targets named"

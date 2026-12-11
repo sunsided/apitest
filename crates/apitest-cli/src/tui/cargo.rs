@@ -1143,6 +1143,12 @@ pub(crate) mod tests {
                 .any(|l| l.contains("the binary fails after its run")),
             "{output:?}"
         );
+        // libtest prints the panic among its failures, on stdout.
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Log { scope, line }
+                if scope == "[cargo]/exit" && line.contains("the binary fails after its run"))),
+            "{events:?}"
+        );
     }
 
     /// `cargo test --test api` with `--no-fail-fast` added.

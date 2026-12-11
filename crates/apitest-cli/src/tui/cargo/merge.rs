@@ -319,7 +319,7 @@ impl Merge {
     /// combined suite reports, the summed `Dropped` and `RunFinished` of
     /// `ms`, and what the run's file records besides. Without any
     /// connection, a failed cargo shows its output as a failed test; with
-    /// one, so does a failed cargo that no red test explains.
+    /// one, so does a failed cargo that no failed test explains.
     pub(crate) fn finish(mut self, exit: Exit, ms: f64) -> (Vec<Event>, Facts) {
         let facts = self.facts();
         if !facts.connected {
@@ -333,9 +333,10 @@ impl Merge {
 
         let outcome = self.outcome(&exit);
         let mut events = vec![];
+        let red = |t: &TestReport| !t.passed() && !matches!(t.outcome, Outcome::Skipped { .. });
         if outcome == RunOutcome::Failed
             && exit.failed
-            && self.suites.iter().all(|s| s.report.passed())
+            && !self.suites.iter().any(|s| s.report.tests.iter().any(red))
         {
             // A test binary whose harness setup failed never connects.
             let message = "cargo failed, but no apitest test did: a test binary whose setup failed, \
@@ -748,7 +749,7 @@ mod tests {
         let reports: Vec<&SuiteReport> = events
             .iter()
             .filter_map(|e| match e {
-                Event::SuiteFinished { report, .. } => Some(report),
+                Event::SuiteFinished { report, .. } if report.suite == "s" => Some(report),
                 _ => None,
             })
             .collect();
@@ -1022,7 +1023,8 @@ mod tests {
     }
 
     /// Setup errors of a suite get a line per process with its tests;
-    /// cargo failing fails a run whose processes passed.
+    /// cargo failing fails a run whose processes passed, and, with no
+    /// failed test, adds `[cargo]::exit`.
     #[test]
     fn setup_errors_are_tagged_and_cargo_failing_fails() {
         let mut m = Merge::default();
@@ -1051,6 +1053,7 @@ mod tests {
             Some("no db (tests: s::a)\nno db (tests: s::b)")
         );
         assert_eq!(outcome(&out), RunOutcome::Failed);
+        assert_eq!(finished_ids(&out), ["[cargo]::exit"]);
     }
 
     /// Cargo failing while every merged test passed, as when another test
