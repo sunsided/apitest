@@ -23,7 +23,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sy
 missing_docs = "warn"
 # Safe by default. If a crate needs unsafe, use "deny" here instead and scope
 # #[expect(unsafe_code, reason = "...")] to the smallest item (forbid cannot be overridden).
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

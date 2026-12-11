@@ -35,6 +35,18 @@
 //! running, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path`
 //! to also write a `JUnit` XML report (not under nextest, which has its own).
 //!
+//! `APITEST_EVENTS=unix:<path>#<token>` (Unix) or
+//! `APITEST_EVENTS=tcp:127.0.0.1:<port>#<token>` sends the run's
+//! [events](crate::events) to a listener, such as `apitest tui --cargo`: the
+//! process connects, sends the token (32 lowercase hex characters) as the
+//! first line, then one event per line, `RunStarted` to `RunFinished`,
+//! redacted and within the sink's budgets. Each process opens its own
+//! connection. The harness removes the variable from its environment at
+//! startup, so processes the tests start don't inherit it. If the listener
+//! can't be reached, the process fails before any test runs; if it goes
+//! away during the run, the process logs one line to stderr and runs on
+//! without events. `--list` and `APITEST_PHASE` don't connect.
+//!
 //! ## nextest
 //!
 //! nextest runs every test in its own process (`--exact <id>`). The harness
@@ -62,6 +74,7 @@
 //! [`InteractivePolicy::resolve`]).
 
 mod hooks;
+mod stream;
 
 use std::any::Any;
 use std::fmt::Write as _;
@@ -257,6 +270,8 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Plan>>,
 {
+    // First, while the process has no other thread: see `stream::take`.
+    let events = stream::take().unwrap_or_else(|e| startup_failed(&e));
     let args = Arguments::from_args();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -285,6 +300,9 @@ where
         run_phase(&rt, &hooks, &phase);
     }
 
+    // After `--list`, a phase and a failed setup: none of them is a run.
+    let writer = events.map(|t| events_to(&t, &mut plan.config));
+
     let nextest_run = std::env::var("NEXTEST_RUN_ID").ok();
     let suites = filtered_suites(&plan.suites, &args);
 
@@ -295,16 +313,23 @@ where
     };
 
     let finally = std::mem::take(&mut plan.finally);
-    let (reports, checks) = execute(
-        &rt,
-        (&plan.suites, &suites),
-        &plan.config,
-        &hooks,
-        finally,
-        nextest_run.as_deref(),
-    );
+    let (reports, checks) = crate::events::observe_blocking(&suites, &plan.config, || {
+        let (reports, checks) = execute(
+            &rt,
+            (&plan.suites, &suites),
+            &plan.config,
+            &hooks,
+            finally,
+            nextest_run.as_deref(),
+        );
+        let passed =
+            reports.iter().all(SuiteReport::passed) && checks.iter().all(|(_, r)| r.is_ok());
+        ((reports, checks), passed)
+    });
     drop(plan.keep);
     rt.shutdown_background();
+    // The stream ends with `RunFinished` before the process exits.
+    drop(writer);
 
     write_junit_if_requested(&reports, nextest_run.is_some());
     let trials = if nextest_run.is_some() {
@@ -314,6 +339,20 @@ where
     };
 
     libtest_mimic::run(&args, trials).exit()
+}
+
+/// Connects to the `APITEST_EVENTS` listener `target` and sets its sink on
+/// `config`; ends the process if that fails.
+fn events_to(target: &stream::Target, config: &mut RunConfig) -> stream::Writer {
+    let (sink, writer) = stream::connect(target).unwrap_or_else(|e| startup_failed(&e));
+    config.events = Some(sink);
+    writer
+}
+
+/// Reports `e` and ends the process before any test ran.
+fn startup_failed(e: &anyhow::Error) -> ! {
+    eprintln!("apitest: {e:#}");
+    std::process::exit(1)
 }
 
 /// `plan`, unless two of its suites share a name. Suites are known by name
