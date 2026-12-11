@@ -2,8 +2,9 @@
 //!
 //! Exit codes: `0` when everything passed, `1` when a test, threshold or
 //! contract check failed (or `apitest call` got an unexpected status, or
-//! `apitest run` was cancelled with Ctrl-C), `2` when the run itself could
-//! not be carried out. A second Ctrl-C exits at once with `130`.
+//! `apitest run` or `apitest load` was cancelled with Ctrl-C), `2` when the
+//! run itself could not be carried out. A second Ctrl-C exits at once with
+//! `130`.
 
 #![forbid(unsafe_code)]
 
@@ -304,6 +305,10 @@ struct LoadArgs {
     /// until `apitest teardown`.
     #[arg(long)]
     keep: bool,
+    /// Stream the scenario's events, `load_tick` once a second among them,
+    /// as newline-delimited JSON: `ndjson` to stderr, `ndjson=PATH` to a file.
+    #[arg(long, value_name = "ndjson[=PATH]", value_parser = events::parse)]
+    events: Option<events::EventsOut>,
     /// How the scenario runs. Last: its help heading holds for the flags after it.
     #[command(flatten)]
     profile: Profile,
@@ -934,21 +939,37 @@ async fn run_teardown(common: &Common, redactor: &Redactor, color: ColorChoice) 
     session.teardown_left(&cfg).await
 }
 
+/// The scenario of `apitest load`: test `test` under `profile`.
+///
+/// # Errors
+///
+/// Fails on an invalid executor flag or threshold.
+fn scenario(test: &str, profile: &Profile) -> Result<Scenario> {
+    let mut scenario = Scenario::new(test, executor(profile)?);
+    for t in &profile.thresholds {
+        scenario.thresholds.push(Threshold::parse(t)?);
+    }
+
+    Ok(scenario)
+}
+
 /// `apitest load`: runs one test as a load scenario and checks its thresholds.
-/// Every variable the configured actors use must resolve first.
+/// Every variable the configured actors use must resolve first. The first
+/// Ctrl-C stops the scenario as in `apitest run` and fails the run.
 async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    // Before the config: it holds the sink, which must go first for the
+    // writer to see the end of the queue.
+    let (writer, sink) = events::Writer::start(args.events.as_ref())?;
     let project = project(&args.common)?;
     let mut cfg = run_config(&args.common, project.as_ref(), redactor)?;
+    cfg.events = sink;
     cfg.check_variables()?;
     cfg.validate_every = args.profile.validate_every;
     cfg.quiet = true;
     // A load run never asks: a `pause:` step in setup stops it, one in teardown is passed over.
     cfg.interactive = InteractivePolicy::Skip;
 
-    let mut scenario = Scenario::new(&args.test, executor(&args.profile)?);
-    for t in &args.profile.thresholds {
-        scenario.thresholds.push(Threshold::parse(t)?);
-    }
+    let scenario = scenario(&args.test, &args.profile)?;
 
     let suites = load_suites(
         &args.file,
@@ -965,6 +986,7 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     drift::check_targets(&cfg, &suites, project.as_ref())?;
     let s = pick_suite(suites, args.suite.as_deref())?;
 
+    cancel_on_ctrl_c(cfg.cancel.clone());
     let color = use_color(color, &std::io::stdout());
     let session = lifecycle::begin(project.as_ref(), &cfg, color).await?;
     let setup = match &session {
@@ -992,11 +1014,17 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
         Some(session) => session.end(&cfg, args.keep).await,
         None => true,
     };
+    // A load run sends no `RunFinished`: the stream ends with the last sink.
+    drop(cfg);
+    if let Some(w) = writer {
+        w.finish()?;
+    }
+
     if let Some(p) = args.json {
         write(&p, &serde_json::to_string_pretty(&report)?)?;
     }
 
-    Ok(torn_down && report.passed())
+    Ok(torn_down && !report.cancelled && report.passed())
 }
 
 /// Chooses the executor: `--stages` wins over `--iterations`, which wins over

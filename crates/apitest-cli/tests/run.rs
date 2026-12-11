@@ -263,15 +263,15 @@ fn events_go_to_a_file_and_quiet_drops_cx_log() {
     assert_eq!(ev.last().unwrap()["event"], "run_finished");
 }
 
-/// Runs `apitest run --events ndjson` in `dir`, sends it SIGINT once its
-/// stderr shows `[rhai] started`, and returns its exit code and stderr.
+/// Runs `apitest <args>` in `dir`, sends it SIGINT once its stderr shows
+/// `[rhai] started`, and returns its exit code, stdout and stderr.
 ///
 /// # Panics
 ///
 /// Kills the child and panics if its stderr is still open after a minute,
 /// so a cancel that hangs fails the test instead of the whole test run.
 #[cfg(unix)]
-fn run_until_sigint(dir: &Path) -> (Option<i32>, String) {
+fn run_until_sigint(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -280,9 +280,9 @@ fn run_until_sigint(dir: &Path) -> (Option<i32>, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut child = Command::new(env!("CARGO_BIN_EXE_apitest"))
         .current_dir(dir)
-        .args(["run", "--var", "KEY=k", "--events", "ndjson"])
+        .args(args)
         .env("NO_COLOR", "1")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -320,10 +320,11 @@ fn run_until_sigint(dir: &Path) -> (Option<i32>, String) {
         }
     }
 
-    // Stderr closed: the child is exiting.
-    let code = child.wait().unwrap().code();
+    // Stderr closed: the child is exiting; its little stdout fits the pipe.
+    let o = child.wait_with_output().unwrap();
     assert!(signalled, "{err}");
-    (code, err)
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    (o.status.code(), out, err)
 }
 
 /// Ctrl-C (SIGINT) cancels the run: the running test's cleanup still runs,
@@ -348,7 +349,7 @@ fn sigint_cancels_the_run_and_still_runs_cleanups() {
     )
     .unwrap();
 
-    let (code, err) = run_until_sigint(&p.0);
+    let (code, _, err) = run_until_sigint(&p.0, &["run", "--var", "KEY=k", "--events", "ndjson"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("finishing cleanups"), "{err}");
     let ev = events(&err);
@@ -612,4 +613,165 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
     );
     assert!(!md.contains("second line"), "{md}");
     assert!(md.contains("xychart-beta horizontal"), "{md}");
+}
+
+/// Ctrl-C (SIGINT) stops `apitest load` like `apitest run`: the running
+/// iteration's cleanup and the project teardown still run, the partial
+/// report says `CANCELLED` and the exit code is 1.
+#[cfg(unix)]
+#[test]
+fn sigint_cancels_a_load_run_and_still_tears_down() {
+    let p = project("load-sigint");
+    std::fs::write(
+        p.0.join("apitest.nova"),
+        "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\nteardown:\n  - run: echo teardown>>log.txt\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.0.join("leak.rhai"),
+        r#"
+        let s = suite("cancel");
+        s.test("long", |cx| {
+            cx.defer(|cx| { print("cleaned up"); });
+            print("started");
+            sleep(60000);
+        });
+        s
+        "#,
+    )
+    .unwrap();
+
+    let args = [
+        "load",
+        "leak.rhai",
+        "-t",
+        "long",
+        "--vus",
+        "1",
+        "--duration",
+        "60s",
+        "--var",
+        "KEY=k",
+        "--events",
+        "ndjson",
+    ];
+    let (code, out, err) = run_until_sigint(&p.0, &args);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("finishing cleanups"), "{err}");
+    assert!(out.trim_end().ends_with("CANCELLED"), "{out}");
+    let logs: Vec<String> = events(&err)
+        .iter()
+        .filter(|e| e["event"] == "log")
+        .filter_map(|e| e["line"].as_str().map(String::from))
+        .collect();
+    assert!(logs.iter().any(|l| l == "[rhai] cleaned up"), "{err}");
+    let ticks: Vec<serde_json::Value> = events(&err)
+        .into_iter()
+        .filter(|e| e["event"] == "load_tick")
+        .collect();
+    assert_eq!(ticks.last().unwrap()["cancelled"], true, "{err}");
+    let log = std::fs::read_to_string(p.0.join("log.txt")).unwrap_or_default();
+    assert_eq!(log.trim(), "teardown", "{out}{err}");
+}
+
+/// `apitest load --events` streams a `load_tick` about once a second, the
+/// last one with the report's statistics, masked like every event.
+#[test]
+fn load_events_stream_ticks_with_secrets_masked() {
+    let p = project("load-events");
+    std::fs::write(
+        p.0.join("leak.rhai"),
+        r#"
+        let s = suite("load");
+        s.test("fails", |cx| {
+            sleep(100);
+            throw "denied " + cx.env("KEY");
+        });
+        s
+        "#,
+    )
+    .unwrap();
+
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .args([
+            "load",
+            "leak.rhai",
+            "-t",
+            "fails",
+            "--vus",
+            "1",
+            "--duration",
+            "2s",
+            "--var",
+            "KEY=k-secret-789",
+            "--json",
+            "report.json",
+            "--events",
+            "ndjson=ev.ndjson",
+        ])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}{}", stderr(&o));
+    let text = std::fs::read_to_string(p.0.join("ev.ndjson")).unwrap();
+    assert!(!text.contains("k-secret-789"), "{text}");
+    assert!(!out.contains("k-secret-789"), "{out}");
+
+    let ticks: Vec<serde_json::Value> = events(&text)
+        .into_iter()
+        .filter(|e| e["event"] == "load_tick")
+        .collect();
+    assert!(ticks.len() >= 2, "{text}");
+    let last = ticks.last().unwrap();
+    assert!(last.get("cancelled").is_none(), "{text}");
+    let error = last["errors"][0].as_str().unwrap_or_default();
+    assert!(error.contains("denied ***"), "{text}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.0.join("report.json")).unwrap()).unwrap();
+    let scenario = &report["scenarios"][0];
+    assert_eq!(last["iteration_stats"], scenario["iterations"], "{text}");
+    assert_eq!(last["http_stats"], scenario["http"], "{text}");
+}
+
+/// `apitest load --events` that stops before the scenario, here on an
+/// unresolved variable, exits at once with 2: the events writer does not
+/// wait for a stream that never ends.
+#[test]
+fn a_load_run_that_stops_early_with_events_exits_at_once() {
+    use std::time::{Duration, Instant};
+
+    let p = project("load-unresolved");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(&p.0)
+        .args([
+            "load",
+            "leak.rhai",
+            "-t",
+            "prints the key",
+            "--events",
+            "ndjson",
+        ])
+        .env_remove("KEY")
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("apitest load --events hung after an early error");
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(2));
 }
