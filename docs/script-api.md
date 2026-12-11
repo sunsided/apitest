@@ -171,6 +171,8 @@ Variables come from `--var`, the environment, `.env` files and then `vars:` in t
 
 `cx.trace()` returns a map with `trace_id` (32 lowercase hex digits), `sampled`, `tracestate` and `parent_span_id`. The last two are null when not set.
 
+A person's fail, skip or abort at a `step_retry` prompt raises an ordinary error, as at `pause`: an `Error` in JavaScript and a `RuntimeError` in Python. Its message holds the verdict (`not retried: <note>`, `skipped at a pause`, `the run was aborted at a pause`) followed by the step's error. Skip and abort end the test that way even when the error is caught.
+
 Secrets are masked in `cx.log` output. The secret passed to `cx.totp` is registered as a secret too; the code itself is not masked. An `ask_secret` answer is registered as a secret and recorded only as `provided`; an answer under 4 characters is too short to mask, so do not log or send it where it would be written.
 
 ## Request options
