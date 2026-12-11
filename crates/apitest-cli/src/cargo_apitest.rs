@@ -260,7 +260,7 @@ async fn run(args: RunArgs) -> Result<bool> {
         {
             print_output();
             eprintln!(
-                "cargo failed although every apitest test passed: a test binary whose setup failed (it never reports to apitest), or a test target that doesn't report to apitest, failed (its output is above); --test runs only the targets named"
+                "cargo failed although no apitest test did: a test binary whose setup failed (it never reports to apitest), or a test target that doesn't report to apitest, may have failed (its output is above); --test runs only the targets named"
             );
         }
         _ => {}
