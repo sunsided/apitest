@@ -1,12 +1,13 @@
 //! `apitest tui`: the suites of `apitest run`, loaded and checked the same
 //! way, run in the full-screen UI of `apitest-tui`.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use clap::ColorChoice;
 
-use apitest::config::ProjectConfig;
+use apitest::config::{ProjectConfig, Regression};
 use apitest::contract::SpecSource;
 use apitest::load::Threshold;
 use apitest::redact::Redactor;
@@ -55,10 +56,40 @@ pub(crate) struct Args {
     /// select text with Shift-drag.
     #[arg(long)]
     no_mouse: bool,
+    /// `--cargo` and the flags that go with it.
+    #[command(flatten)]
+    cargo: CargoArgs,
     /// How the Load tab's runs run, as for `apitest load`. Last: its help
     /// heading holds for the flags after it.
     #[command(flatten)]
     load: Profile,
+}
+
+/// The flags of `apitest tui --cargo`.
+#[derive(clap::Args, Clone)]
+struct CargoArgs {
+    /// Run Rust suites (`apitest::harness` test targets) under `cargo test`
+    /// instead of loading suite files, following each test process's
+    /// events. Arguments after `--` go to cargo; after a second `--`, to
+    /// the test binaries.
+    #[arg(long = "cargo", conflicts_with_all = ["files", "only", "tags", "max_parallel"])]
+    on: bool,
+    /// With --cargo: run this test target, as `cargo test --test`
+    /// (repeatable).
+    #[arg(long = "test", value_name = "NAME", requires = "on")]
+    targets: Vec<String>,
+    /// With --cargo: run under `cargo nextest run` instead of `cargo test`.
+    #[arg(long, requires = "on")]
+    nextest: bool,
+    /// With --cargo, on Unix: the directory the event socket's private
+    /// directory goes in. Default: `$XDG_RUNTIME_DIR`, else `$TMPDIR`, else
+    /// /tmp.
+    #[arg(long, value_name = "DIR", requires = "on")]
+    socket_dir: Option<PathBuf>,
+    /// With --cargo: arguments for cargo, then after `--` for the test
+    /// binaries.
+    #[arg(last = true, value_name = "CARGO ARGS", requires = "on")]
+    trailing: Vec<String>,
 }
 
 /// The Load tab's profile from the profile flags.
@@ -189,6 +220,20 @@ fn reloader(
     })
 }
 
+/// `apitest tui`: Rust suites under cargo with `--cargo` ([`run_cargo`]),
+/// else suite files ([`run_suites`]).
+///
+/// # Errors
+///
+/// As those fail.
+pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+    if args.cargo.on {
+        run_cargo(args).await
+    } else {
+        run_suites(args, redactor, color).await
+    }
+}
+
 /// Loads and checks the suites as `apitest run` does, sets up the project's
 /// `setup:` steps once, runs the UI, and tears them down after it. Reruns in
 /// the UI reuse that setup, as runs after `apitest setup` do, also after watch
@@ -201,7 +246,7 @@ fn reloader(
 ///
 /// Fails without a terminal or under a coding agent, and on everything
 /// `apitest run` fails on before its first test.
-pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
+async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let load_profile = load_profile(&args.load)?;
     let (project, loaded) = load(&mut args, redactor)?;
     let history = history_dir(&args, project.as_ref());
@@ -256,6 +301,7 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
         }),
         load: load_profile,
         mouse: !args.no_mouse,
+        cargo: None,
     })
     .await;
     let torn_down = match session {
@@ -264,6 +310,90 @@ pub(crate) async fn run(mut args: Args, redactor: &Redactor, color: ColorChoice)
     };
 
     ui.map(|()| torn_down)
+}
+
+/// `apitest tui --cargo`: no suites to load and no project steps; cargo
+/// builds and runs the test targets, and watch mode watches the crate
+/// sources under the current directory.
+///
+/// # Errors
+///
+/// Fails as the UI does, and when the sources can't be listed.
+async fn run_cargo(args: Args) -> Result<bool> {
+    let c = &args.cargo;
+    let mut parts = c.trailing.splitn(2, |a| a == "--");
+    let cargo_args = parts.next().unwrap_or_default().to_vec();
+    let test_args = parts.next().unwrap_or_default().to_vec();
+    let mut cargo =
+        apitest_tui::cargo::Cargo::new(c.nextest, c.targets.clone(), cargo_args, test_args);
+    cargo.socket_dir.clone_from(&c.socket_dir);
+    apitest_tui::cargo::check_listener(cargo.socket_dir.clone())?;
+
+    let root = std::env::current_dir()?;
+    let paths = sources(&root)?;
+    let reload = move || {
+        Ok(Loaded {
+            suites: vec![],
+            cfg: RunConfig::default(),
+            files: HashMap::new(),
+            paths: sources(&root)?,
+        })
+    };
+    apitest_tui::run(apitest_tui::Options {
+        suites: vec![],
+        cfg: RunConfig::default(),
+        files: HashMap::new(),
+        history: history_dir(&args, None),
+        tags: None,
+        partial: false,
+        regression: Regression::default(),
+        watch: Some(Watch {
+            on: args.watch,
+            paths,
+            reload: Box::new(reload),
+        }),
+        load: LoadProfile::default(),
+        mouse: !args.no_mouse,
+        cargo: Some(cargo),
+    })
+    .await?;
+    Ok(true)
+}
+
+/// The crate sources under `root` that watch mode watches under --cargo:
+/// every `.rs` file and `Cargo.toml`, outside hidden directories and
+/// cargo's target directories (they hold a `CACHEDIR.TAG`). `Cargo.lock`
+/// is left out: cargo rewrites it while it builds.
+///
+/// # Errors
+///
+/// Fails when `root` can't be read.
+fn sources(root: &Path) -> Result<Watched> {
+    let mut config = vec![];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        if dir.join("CACHEDIR.TAG").exists() {
+            continue;
+        }
+
+        let entries = std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()));
+        for entry in entries?.flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && !name.starts_with('.') => dirs.push(path),
+                Ok(t) if t.is_file() && (name.ends_with(".rs") || name == "Cargo.toml") => {
+                    config.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(Watched {
+        suites: vec![],
+        config,
+    })
 }
 
 #[cfg(test)]
@@ -282,6 +412,84 @@ mod tests {
             Ok(_) => panic!("not a tui command"),
             Err(e) => panic!("{e}"),
         }
+    }
+
+    /// The `--cargo` flags of a `tui` command line, or its parse error.
+    fn cargo(args: &[&str]) -> Result<super::CargoArgs, String> {
+        use clap::Parser as _;
+
+        let line = ["apitest", "tui"].iter().chain(args);
+        match crate::Cli::try_parse_from(line).map(|cli| cli.cmd) {
+            Ok(crate::Cmd::Tui(args)) => Ok(args.cargo),
+            Ok(_) => panic!("not a tui command"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// `--cargo` takes test targets, nextest, a socket directory and
+    /// arguments for cargo and the test binaries after `--`; its flags need
+    /// it, and suite files, `--only` and `--tags` conflict with it.
+    #[test]
+    fn cargo_flags_parse_and_need_cargo() {
+        let c = cargo(&[
+            "--cargo",
+            "--test",
+            "api",
+            "--nextest",
+            "--socket-dir",
+            "/s",
+            "--",
+            "--release",
+            "--",
+            "--skip",
+            "x",
+        ])
+        .unwrap();
+        assert!(c.on && c.nextest);
+        assert_eq!(c.targets, ["api"]);
+        assert_eq!(c.socket_dir.as_deref(), Some(std::path::Path::new("/s")));
+        assert_eq!(c.trailing, ["--release", "--", "--skip", "x"]);
+
+        assert!(cargo(&["--test", "api"]).is_err());
+        assert!(cargo(&["--socket-dir", "/s"]).is_err());
+        assert!(cargo(&["--cargo", "suite.rhai"]).is_err());
+        assert!(cargo(&["--cargo", "--only", "x"]).is_err());
+    }
+
+    /// Watch mode under `--cargo` watches `.rs` files and manifests, not
+    /// target directories, hidden ones or the lockfile.
+    #[test]
+    fn the_sources_leave_out_targets_and_the_lockfile() {
+        let root = &std::env::temp_dir().join(format!("apitest-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(root);
+        for (path, text) in [
+            ("Cargo.toml", ""),
+            ("Cargo.lock", ""),
+            ("src/lib.rs", ""),
+            ("tests/api.rs", ""),
+            ("target/CACHEDIR.TAG", ""),
+            ("target/debug/build.rs", ""),
+            (".git/hook.rs", ""),
+        ] {
+            let p = root.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+
+        let mut found: Vec<String> = super::sources(root)
+            .unwrap()
+            .config
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        found.sort();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(found, ["Cargo.toml", "src/lib.rs", "tests/api.rs"]);
     }
 
     /// `apitest tui` takes `apitest load`'s profile flags for its Load tab,

@@ -13,6 +13,7 @@ use apitest::runner::Selection;
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
 use crate::call_tab::CallTab;
 use crate::call_tab::send::Request as CallRequest;
+use crate::cargo::Record;
 use crate::contracts::Contracts;
 use crate::driver::RunResult;
 use crate::env_tab::EnvTab;
@@ -32,6 +33,8 @@ pub(crate) enum Action {
     None,
     /// Start a run of these tests.
     Run(Selection),
+    /// Stop the current run; its cleanups still run.
+    Stop,
     /// Open this file in the editor.
     Edit(PathBuf),
     /// Watch mode went on or off.
@@ -125,6 +128,9 @@ pub(crate) struct App {
     pub(crate) notice: Option<String>,
     /// Whether watch mode is on; `None` without it.
     pub(crate) watch: Option<bool>,
+    /// Why no run of this session has a baseline, if none has: runs under
+    /// cargo (`--cargo`) aren't compared yet.
+    pub(crate) no_baseline: Option<&'static str>,
     /// Set once the user quit.
     quit: bool,
     /// What the last frame drew where, for the mouse.
@@ -175,6 +181,7 @@ impl App {
             quitting: false,
             notice: None,
             watch: None,
+            no_baseline: None,
             quit: false,
             hits: Hits::default(),
         }
@@ -252,6 +259,7 @@ impl App {
                 KeyCode::Char('q') => self.request_quit(),
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Char('a') => return self.rerun(self.base.clone()),
+                KeyCode::Char('x') => return self.stop_run(),
                 KeyCode::Char('b') => self.pin(self.shown_file().as_deref()),
                 KeyCode::Char('w') => return self.toggle_watch(),
                 KeyCode::Esc => self.close(),
@@ -462,9 +470,26 @@ impl App {
         Action::Run(select)
     }
 
-    /// A run was started `at`. An opened run makes room for it.
+    /// `x`: stops the current run, if there is one; the event loop then
+    /// cancels it.
+    fn stop_run(&mut self) -> Action {
+        if !self.run.running() {
+            self.notice = Some("no run to stop".into());
+            return Action::None;
+        }
+
+        self.withdraw_prompt();
+        self.notice = Some("stopping the run; its cleanups still run".into());
+        Action::Stop
+    }
+
+    /// A run was started `at`. An opened run makes room for it, and so
+    /// does the test that showed a failed `--cargo` build.
     pub(crate) fn run_started(&mut self, at: Instant) {
         self.close();
+        self.tree
+            .suites
+            .retain(|s| s.name != crate::cargo::BUILD_SUITE);
         self.run.start(at);
         if self.history.is_some() {
             self.run.number = self.runs.next_number();
@@ -478,7 +503,11 @@ impl App {
 
     /// Folds a run event, received `at`, in.
     pub(crate) fn on_event(&mut self, event: &Event, at: Instant) {
-        if matches!(event, Event::RunStarted { .. }) && self.history.is_some() {
+        // A merged `--cargo` run has one `RunStarted` per test process.
+        if matches!(event, Event::RunStarted { .. })
+            && self.history.is_some()
+            && self.recorder.is_none()
+        {
             let selection = RecordedSelection::of(&self.selection, self.tags.as_deref());
             self.recorder = Some(Recorder::new(selection));
         }
@@ -518,8 +547,10 @@ impl App {
     /// The run task ended with `result`, after its stream.
     pub(crate) fn run_done(&mut self, result: RunResult) {
         self.withdraw_prompt();
+        let mut cargo = None;
         // A panic's message arrived with `RunFinished { crashed }`.
-        if let Ok(done) = result {
+        if let Ok(mut done) = result {
+            cargo = done.cargo.take();
             if !done.errors.is_empty() {
                 self.notice = Some(format!(
                     "run fixture teardown failed: {}",
@@ -535,17 +566,26 @@ impl App {
             }
         }
 
-        self.save_run();
+        self.save_run(cargo);
         if self.quitting {
             self.quit = true;
         }
     }
 
     /// Writes the finished run to the history, if it is on and the run's
-    /// stream ended with `RunFinished`. Says where on the first run, so
-    /// the directory isn't a hidden location.
-    fn save_run(&mut self) {
-        let file = self.recorder.take().and_then(Recorder::finish);
+    /// stream ended with `RunFinished`; a `--cargo` run as `cargo` says,
+    /// and not at all if no test process connected. Says where on the
+    /// first run, so the directory isn't a hidden location.
+    fn save_run(&mut self, cargo: Option<Record>) {
+        let mut file = self.recorder.take().and_then(Recorder::finish);
+        if let Some(c) = cargo {
+            if !c.connected() {
+                self.notice = Some("no test process connected; the run is not recorded".into());
+                return;
+            }
+            file = file.map(|f| c.apply(f));
+        }
+
         let (Some(history), Some(file)) = (&self.history, file) else {
             return;
         };
@@ -741,6 +781,10 @@ impl App {
             },
         };
         self.baselines = Baselines::of(&self.runs, &self.basis, &shown);
+        if let Some(why) = self.no_baseline {
+            self.baselines = Baselines::default();
+            self.baselines.label = format!("no baseline · {why}");
+        }
     }
 }
 

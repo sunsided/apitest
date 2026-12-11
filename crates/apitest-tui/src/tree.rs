@@ -2,6 +2,7 @@
 //! test did. A rerun of some tests resets only those; the others keep
 //! their last results.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use apitest::Outcome;
@@ -16,6 +17,9 @@ pub(crate) struct Tree {
     pub(crate) suites: Vec<SuiteNode>,
     /// When the current or last run started; event times count from here.
     started: Option<Instant>,
+    /// The suites the current run planned so far: a merged `--cargo` run
+    /// plans a suite once per test process, and only the first resets it.
+    planned: HashSet<String>,
 }
 
 /// One suite.
@@ -141,6 +145,7 @@ impl Tree {
     /// A run started `at`.
     pub(crate) fn start(&mut self, at: Instant) {
         self.started = Some(at);
+        self.planned.clear();
     }
 
     /// Milliseconds from the run's start to `at`.
@@ -254,9 +259,10 @@ impl Tree {
 
     /// Adds the suite and tests of `plan`, and resets the planned tests.
     fn plan(&mut self, plan: &SuitePlan) {
-        let suite = self.suite(&plan.suite);
         // A suite the run leaves out keeps what its last run found.
-        if !plan.tests.is_empty() {
+        let first = !plan.tests.is_empty() && self.planned.insert(plan.suite.clone());
+        let suite = self.suite(&plan.suite);
+        if first {
             suite.setup = None;
             suite.notes.clear();
             suite.ms = None;

@@ -297,7 +297,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!((tabs, keys, rows), (5, 9, 5));
+        assert_eq!((tabs, keys, rows), (5, 10, 5));
     }
 
     /// A click on a tab's name switches to it.

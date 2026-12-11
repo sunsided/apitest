@@ -23,6 +23,7 @@
 mod app;
 mod baseline;
 mod call_tab;
+pub mod cargo;
 mod contracts;
 mod driver;
 mod env_tab;
@@ -111,6 +112,9 @@ pub struct Options {
     /// Whether to capture the mouse for clicks and the wheel; off
     /// (`--no-mouse`) leaves it to the terminal, for selecting text.
     pub mouse: bool,
+    /// Runs Rust suites under cargo instead of [`Options::suites`]
+    /// (`--cargo`): their test processes send their events back.
+    pub cargo: Option<cargo::Cargo>,
 }
 
 /// Watch mode's inputs.
@@ -328,8 +332,14 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
         watching.paths = w.paths;
     }
 
+    if opts.cargo.is_some() {
+        // shortcut: a `--cargo` run's basis is the list of compiled tests,
+        // which isn't taken yet; take it to compare such runs.
+        app.no_baseline = Some("--cargo runs are not compared yet");
+    }
     let mut runner = Runner::new(opts.suites, cfg);
     runner.partial = partial;
+    runner.cargo = opts.cargo;
     Ok((app, runner, watching))
 }
 
@@ -468,6 +478,11 @@ fn act(
                     .redactor
                     .redact(&format!("no suite named {suite}"));
                 app.load_done(Err(error), Instant::now());
+            }
+        }
+        Action::Stop => {
+            if let Some(run) = active {
+                run.cancel.cancel();
             }
         }
         Action::Watch => watch.follow(app),
@@ -767,6 +782,7 @@ mod tests {
             watch: None,
             load: LoadProfile::default(),
             mouse: true,
+            cargo: None,
         }
     }
 
@@ -783,6 +799,83 @@ mod tests {
         .await;
         let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
         (app, result)
+    }
+
+    /// `--cargo` end to end, with this test binary's
+    /// [`cargo::tests::TEST_PROCESS`] in cargo's place: the run binds,
+    /// spawns it, takes its token and events, shows its tests, and writes
+    /// one run file for the merged run.
+    #[tokio::test]
+    async fn a_cargo_run_follows_its_test_processes() {
+        let (history, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let opts = cargo_options(cargo::tests::TEST_PROCESS, history.path(), sockets.path());
+        let mut console = Scripted::new(&[("run #1 · failed", key('q'))]);
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        for shown in ["✓ ok", "✗ bad", "no baseline · --cargo runs"] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+        let files = history::run_files(history.path()).unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let run = history::read(&history.path().join(&files[0])).unwrap();
+        assert_eq!(run.mode, history::Mode::Cargo);
+        assert_eq!(run.outcome, RunOutcome::Failed);
+        assert_eq!(run.suites, ["fake".to_string()].into());
+        let tests: Vec<&str> = run.reports[0]
+            .tests
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(tests, ["ok", "bad"]);
+        assert!(run.fingerprint.is_some() && run.dropped_exact);
+        assert_eq!(app.run.planned, 2);
+        // The socket's directory is gone with the run.
+        assert_eq!(std::fs::read_dir(sockets.path()).unwrap().count(), 0);
+    }
+
+    /// Options for a `--cargo` run with this test binary's stand-in test
+    /// `process` in cargo's place, history in `history` and the socket's
+    /// directory in `sockets`.
+    fn cargo_options(process: &str, history: &Path, sockets: &Path) -> Options {
+        let process = cargo::Cargo {
+            program: std::env::current_exe().unwrap().into(),
+            subcommand: vec![],
+            targets: vec![],
+            args: vec![process.into(), "--exact".into()],
+            test_args: vec![],
+            socket_dir: cfg!(unix).then(|| sockets.to_path_buf()),
+        };
+        Options {
+            history: Some(history.to_path_buf()),
+            cargo: Some(process),
+            ..options(vec![])
+        }
+    }
+
+    /// `x` during a `--cargo` run interrupts cargo: the test that hung ends
+    /// as cancelled, and so does the recorded run.
+    #[tokio::test]
+    async fn x_interrupts_a_cargo_run() {
+        let (history, sockets) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let opts = cargo_options(
+            cargo::tests::HANGING_PROCESS,
+            history.path(),
+            sockets.path(),
+        );
+        let mut console = Scripted::new(&[("hangs", key('x')), ("run #1 · cancelled", key('q'))]);
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert!(console.showed("stopping the run"));
+        let files = history::run_files(history.path()).unwrap();
+        let run = history::read(&history.path().join(&files[0])).unwrap();
+        assert_eq!(run.outcome, RunOutcome::Cancelled);
+        let hangs = &run.reports[0].tests[0];
+        assert!(
+            matches!(&hangs.outcome, apitest::Outcome::Skipped { reason } if reason == "cancelled"),
+            "{hangs:?}"
+        );
     }
 
     /// A whole session: the first run, skipping its pause, `e` on a suite,
@@ -1449,6 +1542,7 @@ mod tests {
             }),
             load: LoadProfile::default(),
             mouse: true,
+            cargo: None,
         }
     }
 

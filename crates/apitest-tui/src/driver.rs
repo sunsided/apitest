@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Cancel;
-use apitest::events::{EventReceiver, EventSink, observe_run};
+use apitest::events::{Event, EventReceiver, EventSink, observe_run};
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{LoadPlan, LoadReport, Scenario, run_load};
 use apitest::runner::{
@@ -16,6 +16,7 @@ use apitest::runner::{
 };
 use apitest::suite::Suite;
 
+use crate::cargo::{self, Cargo, Record};
 use crate::load_tab::LoadProfile;
 use crate::prompt::{Asked, TuiPrompter};
 
@@ -30,6 +31,8 @@ pub(crate) struct Done {
     /// For a run that was to update the lockfile: whether it did, or why
     /// not, masked.
     pub(crate) lock: Option<String>,
+    /// For a `--cargo` run: what its file records besides its events.
+    pub(crate) cargo: Option<Record>,
 }
 
 /// Starts runs of the loaded suites.
@@ -44,13 +47,42 @@ pub(crate) struct Runner {
     /// Whether the loaded suites are only part of the project's, so a
     /// lockfile update keeps the usage of the others.
     pub(crate) partial: bool,
+    /// With `--cargo`, runs run this instead of the loaded suites.
+    pub(crate) cargo: Option<Cargo>,
+}
+
+/// The events of a run in progress.
+#[derive(Debug)]
+pub(crate) enum Events {
+    /// From the sink of a run in this process.
+    Sink(EventReceiver),
+    /// Merged from the test processes of a `--cargo` run.
+    Merged(mpsc::UnboundedReceiver<Event>),
+}
+
+impl Events {
+    /// The next event; `None` once the stream ended.
+    pub(crate) async fn recv(&mut self) -> Option<Event> {
+        match self {
+            Events::Sink(rx) => rx.recv().await,
+            Events::Merged(rx) => rx.recv().await,
+        }
+    }
+
+    /// The next event if one is queued.
+    pub(crate) fn try_recv(&mut self) -> Option<Event> {
+        match self {
+            Events::Sink(rx) => rx.try_recv(),
+            Events::Merged(rx) => rx.try_recv().ok(),
+        }
+    }
 }
 
 /// A run in progress.
 #[derive(Debug)]
 pub(crate) struct ActiveRun {
     /// Its events.
-    pub(crate) rx: EventReceiver,
+    pub(crate) rx: Events,
     /// The task running it.
     pub(crate) task: JoinHandle<Done>,
     /// Stops it; its cleanups still run.
@@ -79,6 +111,7 @@ impl Runner {
             cfg,
             prompts,
             partial: false,
+            cargo: None,
         }
     }
 
@@ -98,9 +131,12 @@ impl Runner {
     /// Starts a run of the tests `select` picks, in the suites named
     /// `only`, or in every suite without it. Suite and run fixtures, hooks
     /// and the drift check run again, so a rerun behaves like
-    /// `apitest run`.
+    /// `apitest run`. With `--cargo`, cargo runs the tests instead.
     pub(crate) fn start(&self, select: Selection, only: Option<&BTreeSet<String>>) -> ActiveRun {
-        self.spawn(select, only, false)
+        match &self.cargo {
+            Some(c) => cargo::start(c, &select),
+            None => self.spawn(select, only, false),
+        }
     }
 
     /// Starts a run of the tests `select` picks in every suite that writes
@@ -170,7 +206,11 @@ impl Runner {
             .await
         });
 
-        ActiveRun { rx, task, cancel }
+        ActiveRun {
+            rx: Events::Sink(rx),
+            task,
+            cancel,
+        }
     }
 }
 
@@ -214,7 +254,12 @@ async fn run_all(suites: &[Suite], cfg: &RunConfig, partial: bool) -> (Done, boo
             Ok(Some(why)) => format!("lockfile not updated: {why}"),
             Err(e) => cfg.redactor.redact(&format!("lockfile not updated: {e:#}")),
         });
-    (Done { errors, lock }, passed)
+    let done = Done {
+        errors,
+        lock,
+        cargo: None,
+    };
+    (done, passed)
 }
 
 #[cfg(test)]

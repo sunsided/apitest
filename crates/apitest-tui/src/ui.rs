@@ -296,7 +296,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lines[11],
-            " r rerun · f failed · a all · / filter · t timings · b baseline · e edit · ? help · q quit"
+            " r rerun · f failed · a all · x stop · / filter · t timings · b baseline · e edit · ? help · q quit"
         );
 
         app.on_event(&finished(RunOutcome::Passed), later);
@@ -392,6 +392,6 @@ pub(crate) mod tests {
 │void_invoice                            ███││                                                     │
 │refund                                     ││                                                     │
 └───────────────────────────────────────────┘└─────────────────────────────────────────────────────┘
- r rerun · f failed · a all · / filter · t timings · b baseline · e edit · ? help · q quit
+ r rerun · f failed · a all · x stop · / filter · t timings · b baseline · e edit · ? help · q quit
 ";
 }

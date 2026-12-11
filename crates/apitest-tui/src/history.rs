@@ -83,8 +83,8 @@ pub(crate) enum Mode {
     /// Loaded and run by this process.
     #[default]
     InProcess,
-    /// Compiled Rust suites under cargo; not written by this build, but
-    /// read, so such a run is listed instead of unreadable.
+    /// Compiled Rust suites under cargo (`--cargo`), merged from their
+    /// test processes.
     Cargo,
 }
 
@@ -98,6 +98,17 @@ pub(crate) struct Dropped {
     pub(crate) logs: u64,
     /// Other events after the lifecycle limit.
     pub(crate) lifecycle: u64,
+}
+
+/// One of the fingerprints of a merged `--cargo` run whose processes
+/// disagreed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FingerprintEntry {
+    /// What went into it, readable, secret values masked.
+    pub(crate) inputs: Vec<(String, String)>,
+    /// The tests started under it.
+    pub(crate) tests: Vec<String>,
 }
 
 /// The cause chains of one suite, which its report doesn't serialize.
@@ -144,6 +155,14 @@ pub(crate) struct RunFile {
     /// The host the run ran on; `None` if mixed.
     #[serde(default)]
     pub(crate) host: Option<String>,
+    /// A merged run's fingerprints with the tests started under each,
+    /// when its processes disagreed (`fingerprint` is then `None`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) fingerprints: BTreeMap<String, FingerprintEntry>,
+    /// A merged run's hosts with the tests started on each, when its
+    /// processes disagreed (`host` is then `None`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) hosts: BTreeMap<String, Vec<String>>,
     /// Cause chains by suite name.
     #[serde(default)]
     pub(crate) chains: BTreeMap<String, SuiteChains>,
@@ -280,6 +299,8 @@ impl Recorder {
                 fingerprint: None,
                 fingerprint_inputs: vec![],
                 host: None,
+                fingerprints: BTreeMap::new(),
+                hosts: BTreeMap::new(),
                 chains: BTreeMap::new(),
                 dropped_exact: true,
                 truncated: false,
@@ -305,7 +326,8 @@ impl Recorder {
                 f.fingerprint = Some(fingerprint.clone());
                 f.fingerprint_inputs.clone_from(fingerprint_inputs);
                 f.host = Some(host.clone());
-                f.suites = suites.iter().map(|s| s.suite.clone()).collect();
+                // A merged `--cargo` run sends one per test process.
+                f.suites.extend(suites.iter().map(|s| s.suite.clone()));
             }
             Event::Request(r) => f.requests.push(RequestEvent {
                 capture: None,

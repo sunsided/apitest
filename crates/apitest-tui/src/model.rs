@@ -66,7 +66,8 @@ impl RunInfo {
                 host,
                 ..
             } => {
-                self.planned = suites.iter().map(|s| s.tests.len()).sum();
+                // A merged `--cargo` run sends one per test process.
+                self.planned += suites.iter().map(|s| s.tests.len()).sum::<usize>();
                 self.fingerprint = Some(fingerprint.clone());
                 self.fingerprint_inputs.clone_from(fingerprint_inputs);
                 self.host = Some(host.clone());

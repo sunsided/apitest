@@ -32,6 +32,11 @@ pub(crate) const RUN_TAB: &[Binding] = &[
         help: "Run everything again",
     },
     Binding {
+        keys: "x",
+        bar: Some("stop"),
+        help: "Stop the current run; cleanups still run (under --cargo, cargo is interrupted)",
+    },
+    Binding {
         keys: "w",
         bar: Some("watch"),
         help: "Watch mode on or off: rerun when a suite file, apitest.nova, a .env file or a spec changes",
