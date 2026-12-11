@@ -277,7 +277,7 @@ struct ReportArgs {
     /// Write a self-contained HTML report.
     #[arg(long)]
     html: Option<PathBuf>,
-    /// Write a Markdown summary with Mermaid charts, for PR comments and
+    /// Write a Markdown summary, for PR comments and
     /// `$GITHUB_STEP_SUMMARY`.
     #[arg(long)]
     markdown: Option<PathBuf>,

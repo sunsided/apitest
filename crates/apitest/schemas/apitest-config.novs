@@ -123,7 +123,7 @@ record Reports:
   json?: string @len(1..)
   # Self-contained HTML report path.
   html?: string @len(1..)
-  # Markdown summary path, with Mermaid charts (PR comments, $GITHUB_STEP_SUMMARY).
+  # Markdown summary path (PR comments, $GITHUB_STEP_SUMMARY).
   markdown?: string @len(1..)
 
 # Trace-context propagation. On by default with W3C `traceparent`.
