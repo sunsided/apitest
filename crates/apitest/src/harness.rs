@@ -362,16 +362,9 @@ fn startup_failed(e: &anyhow::Error) -> ! {
 ///
 /// # Errors
 ///
-/// Names the first name two suites share.
+/// Names every name suites share (see [`crate::runner::run_suites`]).
 fn unique_names(plan: Plan) -> Result<Plan> {
-    let mut seen = std::collections::HashSet::new();
-    if let Some(s) = plan.suites.iter().find(|s| !seen.insert(s.name.as_str())) {
-        anyhow::bail!(
-            "two suites of the plan are named '{}'; suites are told apart by name, so rename one",
-            s.name
-        );
-    }
-
+    crate::runner::unique_names(&plan.suites)?;
     Ok(plan)
 }
 
@@ -888,10 +881,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(
-            e.contains("two suites of the plan are named 'billing'"),
-            "{e}"
-        );
+        assert!(e.contains("more than one suite is named 'billing'"), "{e}");
     }
 
     /// A failed run fixture skips the suites but not the `finally` checks.
