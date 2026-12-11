@@ -130,8 +130,13 @@ impl EventSink {
     }
 
     /// Redacts `event` with `redactor` and queues it, or counts it as dropped
-    /// (see [`EventSink`]). [`Event::Unknown`] is never queued.
+    /// (see [`EventSink`]). [`Event::Unknown`] is never queued, and nothing
+    /// is once the receiver is gone.
     pub(crate) fn emit(&self, event: Event, redactor: &Redactor) {
+        if self.0.tx.is_closed() {
+            return;
+        }
+
         if matches!(event, Event::Unknown) {
             debug_assert!(false, "Event::Unknown is only for reading");
             return;

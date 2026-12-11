@@ -118,6 +118,11 @@ harness = false
 required-features = ["harness"]
 
 [[test]]
+name = "events_env"
+harness = false
+required-features = ["harness"]
+
+[[test]]
 name = "billing_harness"
 harness = false
 required-features = ["harness", "axum", "rhai", "js"]
