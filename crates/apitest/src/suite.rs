@@ -237,6 +237,10 @@ pub struct Suite {
     pub headers: Vec<(String, String)>,
     /// Overrides the run's tracing configuration for this suite.
     pub tracing: Option<crate::trace::TracingConfig>,
+    /// Variables the suite needs, declared in the suite file. Merged with the
+    /// `requires:` of its `suites:` entry; while one is missing or empty, the
+    /// suite is skipped (see [`crate::runner::RunConfig::suite_unmet`]).
+    pub requires: Vec<String>,
     /// Keeps frontend resources alive (e.g. the JS worker pool) for as long as the suite exists.
     pub(crate) keepalive: Vec<Arc<dyn Any + Send + Sync>>,
 }
@@ -253,6 +257,7 @@ impl Suite {
             tests: vec![],
             headers: vec![],
             tracing: None,
+            requires: vec![],
             keepalive: vec![],
         }
     }
@@ -274,6 +279,13 @@ impl Suite {
     #[must_use]
     pub fn tracing(mut self, t: crate::trace::TracingConfig) -> Self {
         self.tracing = Some(t);
+        self
+    }
+
+    /// Declares variables the suite needs; see [`Suite::requires`](field@Suite::requires).
+    #[must_use]
+    pub fn requires<S: Into<String>>(mut self, vars: impl IntoIterator<Item = S>) -> Self {
+        self.requires.extend(vars.into_iter().map(Into::into));
         self
     }
 

@@ -97,9 +97,10 @@ fn draw_stats(f: &mut Frame, area: Rect, tab: &LoadTab, run: &LoadRun, now: Inst
         )
         .into(),
     ]);
-    let lines = match tab.last() {
-        Some(s) => stats_lines(s),
-        None => vec![Line::from("waiting for the first tick").dim()],
+    let lines = match (tab.last(), &run.end) {
+        (Some(s), _) => stats_lines(s),
+        (None, Some(Ok(r))) if r.skipped.is_some() => vec![Line::from("nothing ran").dim()],
+        (None, _) => vec![Line::from("waiting for the first tick").dim()],
     };
     let block = Block::bordered().title(title);
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -111,6 +112,7 @@ fn state(run: &LoadRun) -> (&'static str, Color) {
         (None, false) => ("running", Color::Cyan),
         (None, true) => ("stopping", Color::Yellow),
         (Some(Ok(_)), true) => ("stopped", Color::Yellow),
+        (Some(Ok(r)), false) if r.skipped.is_some() => ("skipped", Color::Yellow),
         (Some(Ok(r)), false) if r.passed() => ("passed", Color::Green),
         (Some(Ok(_)), false) => ("failed", Color::Red),
         (Some(Err(_)), _) => ("crashed", Color::Red),
@@ -200,10 +202,10 @@ fn draw_outcome(f: &mut Frame, area: Rect, tab: &LoadTab, run: &LoadRun) {
                 .iter()
                 .map(|e| format!("✗ teardown: {e}"));
             lines.extend(errors.chain(teardown).map(|e| Line::styled(e, red)));
-            lines.push(if report.passed() {
-                Line::from("PASSED").green().bold()
-            } else {
-                Line::from("FAILED").red().bold()
+            lines.push(match &report.skipped {
+                Some(reason) => Line::from(format!("SKIPPED  {reason}")).yellow(),
+                None if report.passed() => Line::from("PASSED").green().bold(),
+                None => Line::from("FAILED").red().bold(),
             });
         }
         Some(Err(message)) => lines.push(Line::styled(message.clone(), red)),
