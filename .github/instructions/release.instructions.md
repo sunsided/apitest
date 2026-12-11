@@ -17,6 +17,11 @@ applyTo: "**/Cargo.toml,GitVersion.yml,.github/workflows/publish-crates-io.yml,.
 - `apitest`, `apitest-macros` and `apitest-cli` publish to crates.io. They have
   `description`, `license`, `repository`, `readme`, `keywords` (at most 5) and `categories`
   (valid crates.io slugs), and inherit `rust-version`. `apitest-py` keeps `publish = false`.
+- `apitest-cli` installs two binaries: `apitest`, and `cargo-apitest` (the `cargo apitest`
+  subcommand, `required-features = ["tui"]`). The release archives and npm ship `apitest`
+  only; adding `cargo-apitest` there is a release decision, as is publishing `apitest-tui`
+  (`publish = false`), which `cargo install apitest-cli` from crates.io needs for either
+  the TUI or `cargo-apitest`.
 - Adding or renaming an npm platform touches `npm/cli/platforms.json`, the
   `optionalDependencies` in `npm/cli/package.json` and the target matrix in
   `release-binaries.yml` together.
