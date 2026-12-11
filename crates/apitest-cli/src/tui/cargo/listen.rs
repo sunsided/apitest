@@ -5,7 +5,7 @@
 //! under `--socket-dir`, else the first of `$XDG_RUNTIME_DIR`, `$TMPDIR`
 //! and `/tmp` that is set and not empty. An `owner` file names the TUI's
 //! process, so a later TUI can remove the directory once that process is
-//! gone.
+//! gone, or after 24 hours if the file was never written.
 
 use std::fmt::Write as _;
 use std::io;
@@ -180,6 +180,7 @@ pub(crate) mod unix {
     use std::fs;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
 
     use anyhow::{Context as _, Result, bail};
 
@@ -191,6 +192,9 @@ pub(crate) mod unix {
 
     /// The file in a socket directory that names its owner.
     const OWNER: &str = "owner";
+
+    /// How long a socket directory without a valid owner file is kept.
+    const ORPHAN_AGE: Duration = Duration::from_hours(24);
 
     /// The bytes of a socket path, without its terminating NUL, that
     /// `sun_path` holds.
@@ -351,26 +355,39 @@ pub(crate) mod unix {
     }
 
     /// Removes the stale socket directories in `parent`: named like one,
-    /// owned by this user, mode 0700, with an owner file whose process is
-    /// gone. A directory without a readable owner file stays.
+    /// owned by this user, mode 0700, and with an owner file whose process
+    /// is gone, or without a valid owner file and unchanged for
+    /// [`ORPHAN_AGE`] (a TUI that died before it wrote the file).
     ///
-    /// shortcut: the design also removes such a directory once it is 24
-    /// hours old; add that if leftovers from crashes before the owner
-    /// file was written turn up.
+    /// Outside Linux there is no start time to compare, so a reused pid
+    /// keeps a directory: the check that would tell (`proc_pidinfo` on
+    /// macOS) needs `unsafe`, which this crate forbids.
     pub(crate) fn sweep(parent: &Path) {
         let Ok(entries) = fs::read_dir(parent) else {
             return;
         };
         let uid = rustix::process::getuid().as_raw();
+        let now = SystemTime::now();
         for entry in entries.flatten() {
-            let stale = entry.file_name().to_string_lossy().starts_with(PREFIX)
-                && fs::symlink_metadata(entry.path())
-                    .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700)
-                && fs::read_to_string(entry.path().join(OWNER))
-                    .ok()
-                    .and_then(|t| owner_alive(&t))
-                    == Some(false);
-            if stale {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let ours = entry.file_name().to_string_lossy().starts_with(PREFIX)
+                && meta.is_dir()
+                && meta.uid() == uid
+                && meta.mode() & 0o777 == 0o700;
+            let owner = fs::read_to_string(entry.path().join(OWNER))
+                .ok()
+                .and_then(|t| owner_alive(&t));
+            let old = || {
+                meta.modified()
+                    .is_ok_and(|m| now.duration_since(m).is_ok_and(|age| age > ORPHAN_AGE))
+            };
+            let stale = match owner {
+                Some(alive) => !alive,
+                None => old(),
+            };
+            if ours && stale {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
@@ -465,8 +482,10 @@ pub(crate) mod unix {
             assert_eq!(owner_alive(&owner), Some(true));
         }
 
-        /// The sweep removes directories whose owner is gone and keeps live
-        /// ones, ones without an owner file and ones that aren't 0700.
+        /// The sweep removes directories whose owner is gone, and ones
+        /// without an owner file once they are older than 24 hours; it
+        /// keeps live ones, younger ones without an owner file and ones
+        /// that aren't 0700.
         #[test]
         fn the_sweep_removes_only_stale_directories() {
             let tmp = tempfile::tempdir().unwrap();
@@ -484,11 +503,18 @@ pub(crate) mod unix {
             let me = format!("{} -\n", std::process::id());
             let live = make("apitest-tui-live", Some(&me), 0o700);
             let bare = make("apitest-tui-bare", None, 0o700);
+            let orphan = make("apitest-tui-orphan", Some("garbled"), 0o700);
+            let day_ago = SystemTime::now() - ORPHAN_AGE - Duration::from_secs(60);
+            fs::File::open(&orphan)
+                .unwrap()
+                .set_modified(day_ago)
+                .unwrap();
             let open = make("apitest-tui-open", Some("4194305 1\n"), 0o755);
             let other = make("other-gone", Some("4194305 1\n"), 0o700);
 
             sweep(tmp.path());
             assert!(!gone.exists());
+            assert!(!orphan.exists());
             for kept in [live, bare, open, other] {
                 assert!(kept.exists(), "{}", kept.display());
             }
