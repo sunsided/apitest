@@ -9,6 +9,7 @@
 //! `apitest call` judges what it hides, or anything the redactor masks) is
 //! refused.
 
+use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -69,8 +70,44 @@ pub(crate) fn save(
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let name = unique_name(&text, &format!("{} {}", req.method, req.path));
     let added = add(lang, &text, suite, &name, req, (status, bound))?;
-    std::fs::write(path, added).with_context(|| format!("writing {}", path.display()))?;
+    replace(path, added.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     Ok(name)
+}
+
+/// Replaces the file at `path` with `bytes`, through a synced temporary
+/// file in its directory renamed over it, on Unix and Windows alike: a
+/// crash or a full disk leaves the old file whole, and a watcher never
+/// reads it half-written. The file keeps its permissions, and a symlink
+/// stays a symlink. A temporary file left by a failure is removed.
+///
+/// # Errors
+///
+/// Fails, writing nothing, when the file can't be opened for writing, as
+/// `fs::write` would; else when the file can't be resolved, or the
+/// temporary file can't be written or renamed over it.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // The rename replaces the link's target, not the link.
+    let path = std::fs::canonicalize(path)?;
+    // The rename only needs a writable directory, so it would replace a file
+    // that writing it never could; opening without truncating checks first.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            std::io::Error::new(e.kind(), format!("{} is not writable: {e}", path.display()))
+        })?;
+    let perms = std::fs::metadata(&path)?.permissions();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().set_permissions(perms)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    // Makes the rename itself durable; a platform that refuses to sync a
+    // directory still has the file replaced whole, so its error is ignored.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// Refuses a request that would write a credential into a suite file: a
@@ -572,5 +609,111 @@ mod tests {
             ..req()
         };
         refuse_secrets(&plain, &r).unwrap();
+    }
+
+    /// A save replaces the file with the step added, keeps its permissions
+    /// and leaves no temporary file behind.
+    #[test]
+    fn save_replaces_the_file_whole_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.rhai");
+        std::fs::write(&path, "let s = suite(\"api\");\n\ns\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Neither a temporary file's 0600 nor the usual 0644.
+            let perms = std::fs::Permissions::from_mode(0o640);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+
+        let name = save(&path, "api", &req(), 200, true, &Redactor::default()).unwrap();
+
+        assert_eq!(name, "GET /echo");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("s.test(\"GET /echo\""), "{text}");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["suite.rhai"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+    }
+
+    /// A save through a symlink writes its target and keeps the link.
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("suite.rhai");
+        let link = dir.path().join("link.rhai");
+        std::fs::write(&target, "let s = suite(\"api\");\n\ns\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        save(&link, "api", &req(), 200, true, &Redactor::default()).unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("s.test(\"GET /echo\""), "{text}");
+    }
+
+    /// A read-only suite file is refused and left as it was, with no
+    /// temporary file behind.
+    #[test]
+    fn save_refuses_a_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.rhai");
+        let text = "let s = suite(\"api\");\n\ns\n";
+        std::fs::write(&path, text).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // Root ignores the mode bits.
+        }
+
+        let e = save(&path, "api", &req(), 200, true, &Redactor::default()).unwrap_err();
+
+        assert!(format!("{e:#}").contains("is not writable"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["suite.rhai"]);
+    }
+
+    /// A save that fails in a read-only directory leaves the file as it was
+    /// and no temporary file behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_the_file_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.rhai");
+        let text = "let s = suite(\"api\");\n\ns\n";
+        std::fs::write(&path, text).unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            mode(0o700).unwrap();
+            return; // Root ignores the mode bits.
+        }
+
+        let saved = save(&path, "api", &req(), 200, true, &Redactor::default());
+        mode(0o700).unwrap();
+
+        assert!(saved.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["suite.rhai"]);
     }
 }
