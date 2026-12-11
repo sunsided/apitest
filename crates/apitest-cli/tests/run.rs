@@ -612,7 +612,10 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
         "{md}"
     );
     assert!(!md.contains("second line"), "{md}");
-    assert!(md.contains("xychart-beta horizontal"), "{md}");
+    assert!(
+        md.contains("### Slowest tests\n\n| # | Test | Time |"),
+        "{md}"
+    );
 }
 
 /// A project that declares `API_TOKEN_APITEST` for the whole run and

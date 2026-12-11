@@ -1,6 +1,6 @@
-//! The Markdown summary with Mermaid charts (`apitest run --markdown`), for
-//! pull-request comments and `$GITHUB_STEP_SUMMARY`, where GitHub renders
-//! Mermaid.
+//! The Markdown summary (`apitest run --markdown`), for pull-request
+//! comments and `$GITHUB_STEP_SUMMARY`. Plain tables and lists only: GitHub
+//! renders Mermaid charts too large and drops long axis labels.
 
 use std::fmt::Write as _;
 
@@ -11,12 +11,12 @@ use super::{Outcome, RunSummary, SuiteReport, duration};
 const MAX_FAILURES: usize = 50;
 
 /// Renders suites as a Markdown summary: the run's figures as a table, the
-/// slowest tests as a Mermaid `xychart-beta` bar chart, the outcomes as a
-/// Mermaid pie chart, and each failure with the first line of its message.
+/// slowest tests as a table, and each failure with the first line of its
+/// message.
 ///
 /// `wall_ms` is the run's wall time, as for [`RunSummary::render`]. Names
-/// and messages are escaped so they cannot break a table, a chart or the
-/// code block around it; the reports should come redacted, as
+/// and messages are escaped so they cannot break a table or a list; the
+/// reports should come redacted, as
 /// [`crate::run_suite`] returns them.
 #[must_use]
 pub fn markdown_report(suites: &[SuiteReport], wall_ms: f64) -> String {
@@ -28,8 +28,7 @@ pub fn markdown_report(suites: &[SuiteReport], wall_ms: f64) -> String {
     };
     let mut m = format!("## apitest: {verdict}\n\n");
     summary_table(&mut m, &summary, wall_ms);
-    slowest_chart(&mut m, &summary);
-    outcome_pie(&mut m, &summary);
+    slowest_table(&mut m, &summary);
     failure_list(&mut m, suites);
     m
 }
@@ -52,55 +51,25 @@ fn summary_table(m: &mut String, s: &RunSummary, wall_ms: f64) {
     );
 }
 
-/// Appends the slowest tests as a horizontal Mermaid bar chart, in
-/// milliseconds. Labels carry their rank, so two names that escape alike
-/// stay apart.
-fn slowest_chart(m: &mut String, s: &RunSummary) {
+/// Appends the slowest tests as a table, slowest first.
+fn slowest_table(m: &mut String, s: &RunSummary) {
     if s.slowest.is_empty() {
         return;
     }
 
-    let labels: Vec<String> = s
-        .slowest
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            format!(
-                "\"{}. {}\"",
-                i + 1,
-                label(&format!("{}::{}", t.suite, t.name))
-            )
-        })
-        .collect();
-    let bars: Vec<String> = s.slowest.iter().map(|t| format!("{:.0}", t.ms)).collect();
-    let _ = writeln!(
-        m,
-        "### Slowest tests\n\n```mermaid\nxychart-beta horizontal\n  title \"Slowest tests (ms)\"\n  \
-         x-axis [{}]\n  y-axis \"ms\"\n  bar [{}]\n```\n",
-        labels.join(", "),
-        bars.join(", ")
-    );
-}
-
-/// Appends the passed, failed and skipped counts as a Mermaid pie chart,
-/// leaving out empty slices; nothing if no test was selected.
-fn outcome_pie(m: &mut String, s: &RunSummary) {
-    let slices: Vec<String> = [
-        ("passed", s.passed),
-        ("failed", s.failed),
-        ("skipped", s.skipped),
-    ]
-    .iter()
-    .filter(|(_, n)| *n > 0)
-    .map(|(what, n)| format!("  \"{what}\" : {n}\n"))
-    .collect();
-    if !slices.is_empty() {
+    m.push_str("### Slowest tests\n\n| # | Test | Time |\n|---:|---|---:|\n");
+    for (i, t) in s.slowest.iter().enumerate() {
         let _ = writeln!(
             m,
-            "```mermaid\npie title Outcomes\n{}```\n",
-            slices.concat()
+            "| {} | {}::{} | {} |",
+            i + 1,
+            md(&t.suite),
+            md(&t.name),
+            duration(t.ms)
         );
     }
+
+    m.push('\n');
 }
 
 /// Appends a list of what failed: suite setup and teardown, tests and
@@ -169,22 +138,6 @@ fn md(s: &str) -> String {
     o
 }
 
-/// `s` as the inside of a double-quoted Mermaid label. Mermaid has no
-/// escape for `"`, so quotes and backticks become `'`, line breaks spaces,
-/// and `<` `>` the angle quotes `‹` `›`, so no label ends its string, the chart line or
-/// the code block, nor reads as HTML.
-fn label(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '"' | '`' => '\'',
-            '<' => '‹',
-            '>' => '›',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,15 +151,7 @@ mod tests {
         }
     }
 
-    /// The mermaid code blocks of `m`, without their fences.
-    fn mermaid_blocks(m: &str) -> Vec<&str> {
-        m.split("```mermaid\n")
-            .skip(1)
-            .map(|b| b.split_once("```").unwrap().0)
-            .collect()
-    }
-
-    /// A small run: table, bar chart, pie chart and the failure with its
+    /// A small run: summary table, slowest tests and the failure with its
     /// first line only.
     #[test]
     fn small_run() {
@@ -225,27 +170,20 @@ mod tests {
              |---:|---:|---:|---:|---:|---:|---:|---:|\n\
              | 3 | 2 | 1 | 0 | 1.30 s | 1.26 s | 0 ms | 420 ms ± 552 ms |\n\n\
              ### Slowest tests\n\n\
-             ```mermaid\n\
-             xychart-beta horizontal\n\
-             \x20 title \"Slowest tests (ms)\"\n\
-             \x20 x-axis [\"1. a::slow\", \"2. a::fast\", \"3. b::boom\"]\n\
-             \x20 y-axis \"ms\"\n\
-             \x20 bar [1200, 50, 10]\n\
-             ```\n\n\
-             ```mermaid\n\
-             pie title Outcomes\n\
-             \x20 \"passed\" : 2\n\
-             \x20 \"failed\" : 1\n\
-             ```\n\n\
+             | # | Test | Time |\n\
+             |---:|---|---:|\n\
+             | 1 | a::slow | 1.20 s |\n\
+             | 2 | a::fast | 50 ms |\n\
+             | 3 | b::boom | 10 ms |\n\n\
              ### Failures\n\n\
              - **b::boom**: bad\n\n"
         );
     }
 
     /// Names with `|`, backticks, `<` and newlines stay in their table cell
-    /// or list item, and in their quoted chart label.
+    /// or list item.
     #[test]
-    fn escapes_names_and_labels() {
+    fn escapes_names() {
         let name = "<script>x</script> | `rm` \"q\"\n```\nnext";
         let mut dirty = ok("clean", 1.0);
         dirty.teardown_errors.push("gone | `x`".into());
@@ -277,20 +215,17 @@ mod tests {
             "{m}"
         );
 
-        // Two mermaid blocks, closed by their own fences: no label ends one.
-        assert_eq!(m.matches("```").count(), 4, "{m}");
-        let chart = mermaid_blocks(&m)[0];
-        assert!(!chart.contains('`') && !chart.contains('<'), "{chart}");
-        let axis = chart.lines().find(|l| l.contains("x-axis")).unwrap();
-        assert_eq!(axis.matches('"').count(), 4, "{axis}");
+        // The slowest-tests row keeps the name in its cell, and nothing
+        // opens a code block.
         assert!(
-            axis.contains("\"1. s|‹b›::‹script›x‹/script› | 'rm' 'q' ''' next\""),
-            "{axis}"
+            m.contains(&format!("| 1 | s\\|\\<b\\>::{expected} | 5 ms |\n")),
+            "{m}"
         );
+        assert!(!m.contains("```"), "{m}");
     }
 
     /// `@name` in a test name or message pings no one once posted: a word
-    /// joiner follows every `@` outside the code fences.
+    /// joiner follows every `@`.
     #[test]
     fn breaks_mentions() {
         let m = markdown_report(
@@ -304,11 +239,8 @@ mod tests {
             m.contains("- **@\u{2060}team::ping @\u{2060}octocat**: by @\u{2060}admin\n"),
             "{m}"
         );
-        let outside_fences: String = m.split("```").step_by(2).collect();
         assert!(
-            !outside_fences.contains("@t")
-                && !outside_fences.contains("@o")
-                && !outside_fences.contains("@a"),
+            !m.contains("@t") && !m.contains("@o") && !m.contains("@a"),
             "{m}"
         );
     }
@@ -337,7 +269,7 @@ mod tests {
 
         let m = markdown_report(&[suite("a", vec![ok("t", 3.0)])], 3.0);
         assert!(
-            mermaid_blocks(&m).len() == 2 && !m.contains("Failures"),
+            m.contains("| 1 | a::t | 3 ms |") && !m.contains("Failures"),
             "{m}"
         );
     }
