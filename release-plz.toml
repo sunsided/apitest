@@ -1,0 +1,60 @@
+# release-plz: on every push to main, .github/workflows/release-plz.yml opens or updates the
+# release PR (version bump plus CHANGELOG.md). Merging it creates the vX.Y.Z tag, and the tag
+# workflows publish: publish-crates-io.yml (crates.io) and release-binaries.yml (GitHub
+# Release, npm). release-plz itself never publishes and never creates the GitHub Release.
+# Reference: https://release-plz.dev/docs/config
+[workspace]
+# Versions come from the vX.Y.Z tags, not crates.io: the tag workflows publish later (and the
+# first publish is manual), so crates.io lags behind the tag. git_only never runs cargo publish.
+git_only = true
+publish = false
+# Tag only when the release PR is merged, not on every push to main.
+release_always = false
+# The GitHub Release is created by release-binaries.yml, with the binaries attached.
+git_release_enable = false
+# One shared workspace version, one tag. Every package matches its last release against this
+# name (git-only mode), but only apitest-cli creates it (below).
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+# Library crates get cargo-semver-checks; an API break forces a breaking bump.
+semver_check = true
+# One CHANGELOG.md at the root, written by apitest-cli (below) with the other crates included.
+changelog_update = false
+# Release PR branches follow the branching model (scripts/check-branch.sh allows release/*).
+pr_branch_prefix = "release/plz-"
+# Imperative PR title (the default is "chore: release v..."). {{ package }} is set only for one
+# crate and {{ version }} only for one crate or a shared version; unset variables fail the render.
+pr_name = "Release{% if package and version %} {{ package }} v{{ version }}{% elif version %} v{{ version }}{% endif %}"
+# Commits are imperative ("Add X", "Fix Y"), not Conventional Commits, so release-plz matches
+# this regex against the whole message. Everything else is a patch bump. In 0.x the minor is the
+# breaking position; no custom_major_increment_regex, which would jump to 1.0.0.
+custom_minor_increment_regex = "\\A(Break|Change|Rename|Replace|Remove|Drop|Delete)\\b|(?m:^BREAKING CHANGE:)"
+# From 1.0.0 on, replace the line above with these two:
+# custom_minor_increment_regex = "\\A(Add|Introduce|Support|Allow|Implement|Expose)\\b"
+# custom_major_increment_regex = "\\ABreak\\b|(?m:^BREAKING CHANGE:)"
+
+[[package]]
+name = "apitest-cli"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./CHANGELOG.md"
+changelog_include = ["apitest", "apitest-macros"]
+
+[[package]]
+# Not published (publish = false in its Cargo.toml); git-only mode would otherwise process it.
+name = "apitest-py"
+release = false
+
+[changelog]
+commit_parsers = [
+  { message = "^(Merge|Release|Bump version)\\b", skip = true },
+  # Dependabot subjects carry an ecosystem prefix.
+  { message = "^Actions: ", skip = true },
+  { message = "^(Add|Introduce|Support|Allow|Implement|Expose)\\b", group = "Added" },
+  { message = "^(Fix|Correct|Resolve|Prevent|Repair)\\b", group = "Fixed" },
+  { message = "^Deprecate\\b", group = "Deprecated" },
+  { message = "^(Remove|Drop|Delete)\\b", group = "Removed" },
+  { message = "^(Secure|Harden)\\b", group = "Security" },
+  { message = "^((Cargo|npm|Docker): )?Bump\\b", group = "Dependencies" },
+  { message = "^.*", group = "Changed" },
+]

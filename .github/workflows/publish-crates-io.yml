@@ -1,5 +1,6 @@
 # Publishes every publishable crate on a vX.Y.Z (or vX.Y.Z-beta.N) tag. One shared workspace
-# version (GitVersion mode, CONTRIBUTING.md): the tag is stamped into Cargo.toml before publishing.
+# version: release-plz (release-plz.yml) tags the merged release PR, so the tag must equal the
+# version in Cargo.toml; `verify` fails otherwise.
 # Runs in the `crates-io` environment (tags v*.*.* only), authenticated by crates.io trusted publishing.
 name: Publish
 
@@ -25,6 +26,15 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - name: Check that the tag matches the workspace version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          mismatched="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r --arg tag "$tag" '.packages[] | select(.version != $tag) | "\(.name) \(.version)"')"
+          if [ -n "$mismatched" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version: $mismatched"
+            exit 1
+          fi
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
@@ -48,13 +58,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: cargo-edit
-      - name: Stamp the tag's version into the workspace
-        run: |
-          sh scripts/zero-version.sh
-          cargo set-version "${GITHUB_REF_NAME#v}"
       - name: Skip crates whose version is already on crates.io
         id: plan
         # The first release is published by hand, and re-runs must be harmless.
@@ -80,10 +83,9 @@ jobs:
         id: auth
       - name: Publish (cargo orders the workspace by dependency)
         if: steps.plan.outputs.pending != '0'
-        # --allow-dirty: the stamped version is an intentional, uncommitted change.
         run: |
           # shellcheck disable=SC2086 # EXCLUDES is a list of flags, split on purpose
-          cargo publish --workspace --locked --allow-dirty $EXCLUDES
+          cargo publish --workspace --locked $EXCLUDES
         env:
           EXCLUDES: ${{ steps.plan.outputs.excludes }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

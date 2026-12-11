@@ -57,13 +57,17 @@ jobs:
           target: ${{ matrix.target }}
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-auditable,cargo-edit
-      - name: Stamp the tag's version into the workspace
+          tool: cargo-auditable
+      - name: Check that the tag matches the workspace version
         run: |
-          sh scripts/zero-version.sh
-          cargo set-version "${GITHUB_REF_NAME#v}"
+          tag="${GITHUB_REF_NAME#v}"
+          mismatched="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r --arg tag "$tag" '.packages[] | select(.version != $tag) | "\(.name) \(.version)"')"
+          if [ -n "$mismatched" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version: $mismatched"
+            exit 1
+          fi
       - name: Build (cargo auditable embeds the dependency tree)
-        # --locked is safe: cargo set-version updated Cargo.lock along with the manifests.
         run: cargo auditable build --release --locked -p "$CRATE" --bin "$BIN" --bin "$CARGO_BIN" --target "$TARGET"
         env:
           TARGET: ${{ matrix.target }}
@@ -134,7 +138,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # The tag already exists (pushed by `task release:tag`), so creating the Release with the
+      # The tag already exists (created by release-plz.yml), so creating the Release with the
       # workflow token is fine: only tags created by that token fail to trigger workflows.
       - name: Create the Release with the archives attached
         run: |
@@ -169,6 +173,7 @@ jobs:
         with:
           path: archives
           merge-multiple: true
+      # `build` already checked that the tag equals the Cargo version, so npm ships the same one.
       - name: Set the version from the tag
         run: node npm/scripts/set-version.mjs "$GITHUB_REF_NAME"
       - name: Build one package per platform
