@@ -179,6 +179,7 @@ fn snapshot(
         http_stats: http,
         iteration_stats: iterations,
         errors,
+        cancelled: false,
     }
 }
 
@@ -542,6 +543,10 @@ pub struct LoadReport {
     pub teardown_errors: Vec<String>,
     /// One report per scenario that ran, in plan order.
     pub scenarios: Vec<ScenarioReport>,
+    /// Whether [`RunConfig::cancel`] stopped the scenarios early; the
+    /// statistics then cover only what ran. Not serialized when `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 impl LoadReport {
@@ -569,7 +574,8 @@ impl LoadReport {
         }
     }
 
-    /// `true` if setup and teardown succeeded and every threshold held.
+    /// `true` if setup and teardown succeeded and every threshold held. A
+    /// [cancelled](Self::cancelled) run can pass on what it measured.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.setup_error.is_none()
@@ -580,7 +586,8 @@ impl LoadReport {
                 .all(|s| s.thresholds.iter().all(|t| t.passed))
     }
 
-    /// Human-readable summary: drift, per-scenario statistics, thresholds, verdict.
+    /// Human-readable summary: drift, per-scenario statistics, thresholds,
+    /// and the verdict `PASSED`, `FAILED` or `CANCELLED`.
     #[must_use]
     pub fn render(&self) -> String {
         use std::fmt::Write;
@@ -612,7 +619,12 @@ impl LoadReport {
             let _ = writeln!(s, "  ✗ teardown: {e}");
         }
 
-        let _ = writeln!(s, "  {}", if self.passed() { "PASSED" } else { "FAILED" });
+        let verdict = match (self.cancelled, self.passed()) {
+            (true, _) => "CANCELLED",
+            (false, true) => "PASSED",
+            (false, false) => "FAILED",
+        };
+        let _ = writeln!(s, "  {verdict}");
         s
     }
 }
@@ -680,6 +692,7 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         setup_error: None,
         teardown_errors: vec![],
         scenarios: vec![],
+        cancelled: false,
     };
     if let Some(error) = interactive_scenario(plan) {
         report.setup_error = Some(error);
@@ -703,6 +716,8 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         Err(e) => report.setup_error = Some(format!("{e:#}")),
         Ok(()) => run_scenarios(plan, &suite, &scx, &mut report).await,
     }
+    // Before the teardowns: a cancel during them cut nothing short.
+    report.cancelled = cfg.cancel.is_cancelled();
 
     report
         .teardown_errors
@@ -817,7 +832,7 @@ impl VuShared {
 
 /// Runs one scenario and returns its report plus cleanup errors. With an
 /// event sink set, it sends a [`Event::LoadTick`] every [`LOAD_TICK`] and a
-/// last one with the report's statistics.
+/// last one with the report's statistics, marked if the cancel stopped it.
 async fn run_scenario(
     suite: &Arc<Suite>,
     scx: &Ctx,
@@ -861,15 +876,12 @@ async fn run_scenario(
 
     let wall = started.elapsed();
     let (http, iterations) = metrics.summary(wall);
+    let cancelled = scx.config().cancel.is_cancelled();
     scx.config().emit(|| {
         let errors = metrics.sample_errors();
-        Event::LoadTick(snapshot(
-            &sc.name,
-            wall,
-            http.clone(),
-            iterations.clone(),
-            errors,
-        ))
+        let mut last = snapshot(&sc.name, wall, http.clone(), iterations.clone(), errors);
+        last.cancelled = cancelled;
+        Event::LoadTick(last)
     });
     let thresholds = evaluate_thresholds(thresholds, &http, &iterations);
     let report = ScenarioReport {
@@ -1253,6 +1265,10 @@ mod tests {
                 .iter()
                 .filter(|e| e.contains("undo failed"));
             assert_eq!(undone.count(), 2, "{:?}", report.teardown_errors);
+            assert!(report.cancelled, "{executor:?}");
+            assert!(report.render().ends_with("  CANCELLED\n"), "{executor:?}");
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["cancelled"], true);
         }
     }
 
