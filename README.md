@@ -1041,6 +1041,18 @@ No nextest process knows that it is the last one, which is why the run teardown 
 
 The locks live in `$TMPDIR/apitest-<run id>/`. `tests/nextest_locks.rs` checks the guarantees across processes. With `APITEST_NEXTEST_LOCKS=0` (escape hatch) the same tests fail, which shows that they really test the locks. With in-process servers, each nextest process has its own server and port, so each checks its own live spec. Against a shared service, the cache makes it one check per run.
 
+### `cargo apitest`
+
+`cargo apitest` runs a crate's Rust suites (test targets on `harness::main` or `#[apitest::test]`) the way the CLI runs suite files. Without a subcommand, or with `tui`, it opens the [terminal UI](#terminal-ui-apitest-tui) on them, as `apitest tui --cargo` does. `cargo apitest run` runs them without the UI and prints each suite, the [run summary](#run-summary) and the exit code of `apitest run`; `--junit`, `--json`, `--html` and `--markdown` write the reports. It takes cargo's selection and passes it on to `cargo test`, or `cargo nextest run` with `--nextest`: `-p`/`--package`, `--test`, `-F`/`--features`, `--all-features`, `--release` and `--manifest-path`. A filter and the arguments after `--` go to the test binaries, as with `cargo test`:
+
+```bash
+cargo apitest                                   # the TUI
+cargo apitest run --test api create --json target/api.json
+cargo apitest run --nextest -p billing --release -- --include-ignored
+```
+
+It doesn't parse libtest's output: it collects the event streams the test processes send to `APITEST_EVENTS` and merges them into one run, as the TUI does (see [Live progress](#live-progress---events-ndjson)). `run` exits 1 when a test failed, a test process crashed or cargo failed. When cargo failed but every apitest test passed (say a unit test of the crate failed), it prints cargo's output. It exits 2 when the run couldn't be carried out: when cargo failed before any test process connected (a build error; cargo's output goes to stderr), and when no test process connected at all, because no test target is an apitest harness. Other cargo flags (`--target`, `--profile`, `-j`) aren't passed on, and suite files from `apitest.nova` don't run in the same invocation.
+
 ### Interactive runs
 
 Some checks need a person: reading an inbox, clicking a magic link, approving something. Each run has one interactive policy, `ask`, `skip` or `fail` (`RunConfig::interactive`), which says what happens to such tests. The first match wins:
@@ -1085,7 +1097,7 @@ Retry runs the step again as `refund mail arrived (attempt 2)`, and so on until 
 
 ## CLI
 
-Install with `cargo install --path crates/apitest-cli` (binary: `apitest`), or use `cargo run -p apitest-cli --` as below.
+Install with `cargo install --path crates/apitest-cli`, or use `cargo run -p apitest-cli --` as below. It installs two binaries: `apitest`, and `cargo-apitest`, the [`cargo apitest`](#cargo-apitest) subcommand for Rust suites (built with the default `tui` feature; `--no-default-features` installs `apitest` alone).
 
 ```bash
 cargo run -p apitest --example demo_server -- 8080 1.0      # or 1.1 / 2.0
@@ -1267,7 +1279,7 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 
 **Mouse.** A click on a tab switches to it, a click on a row of the tree, the runs pane, the Call tab's form, response or history, the Contracts matrix or the Load list selects it (and gives that pane the keys), and a click on the row already selected in the pane with the keys does what `Enter` does. A click on a key hint in the key bar presses that key, so `u` still asks first. The wheel scrolls the pane under the pointer as its `↑` `↓` do (the Contracts findings: `PgUp` `PgDn`), and gives it the keys. A click never answers a prompt or the lockfile question; a click outside the help screen closes it. With the mouse captured, most terminals still select text with Shift-drag (Option-drag in some macOS terminals); `--no-mouse` leaves the mouse to the terminal altogether.
 
-**Rust suites: `--cargo`.** `apitest tui --cargo` runs test targets built on [`harness::main` or `#[apitest::test]`](#native-feeling-rust-tests-attribute-macros) under `cargo test`, or `cargo nextest run` with `--nextest`, and follows them as it follows an in-process run. `--test NAME` (repeatable) picks test targets; arguments after `--` go to cargo, and after a second `--` to the test binaries:
+**Rust suites: `--cargo`.** `cargo apitest` (see [`cargo apitest`](#cargo-apitest)) opens the same UI with cargo's own flags. `apitest tui --cargo` runs test targets built on [`harness::main` or `#[apitest::test]`](#native-feeling-rust-tests-attribute-macros) under `cargo test`, or `cargo nextest run` with `--nextest`, and follows them as it follows an in-process run. `--test NAME` (repeatable) picks test targets; arguments after `--` go to cargo, and after a second `--` to the test binaries:
 
 ```bash
 apitest tui --cargo --test api

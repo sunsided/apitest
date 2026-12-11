@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 mod call;
+#[cfg(feature = "tui")]
+mod cargo_apitest;
 mod check;
 mod drift;
 mod events;
@@ -17,6 +19,9 @@ mod targets;
 #[cfg(feature = "tui")]
 mod tui;
 mod vars;
+
+#[cfg(feature = "tui")]
+pub use cargo_apitest::main as cargo_main;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -393,6 +398,23 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 /// Panics when the tokio runtime cannot be built.
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    let choice = cli.color;
+    execute(choice, |redactor| async move {
+        Box::pin(run(cli, &redactor)).await
+    })
+}
+
+/// Runs `cmd` on a multi-threaded runtime, with a redactor that masks
+/// its output and its error, and maps its outcome to the exit codes
+/// documented on the crate; errors are coloured as `choice` says.
+///
+/// # Panics
+///
+/// Panics when the tokio runtime cannot be built.
+fn execute<F>(choice: ColorChoice, cmd: impl FnOnce(Redactor) -> F) -> ExitCode
+where
+    F: Future<Output = Result<bool>>,
+{
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -402,8 +424,7 @@ pub fn main() -> ExitCode {
     let redactor = Redactor::default();
     // Before any suite file is loaded: its top-level `print` is output too.
     redactor.activate();
-    let choice = cli.color;
-    let outcome = rt.block_on(run(cli, &redactor));
+    let outcome = rt.block_on(cmd(redactor.clone()));
     // A script callback stuck on a blocking thread must not keep the process alive.
     rt.shutdown_background();
     match outcome {

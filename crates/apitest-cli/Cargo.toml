@@ -22,6 +22,14 @@ doc = false
 # Its code and tests are in the library.
 test = false
 
+# `cargo apitest`. Cargo finds it on PATH; it needs the TUI's cargo runner.
+[[bin]]
+name = "cargo-apitest"
+path = "src/bin/cargo-apitest.rs"
+doc = false
+test = false
+required-features = ["tui"]
+
 [dependencies]
 apitest = { workspace = true, features = ["rhai", "js", "cucumber", "load", "diagnostics"] }
 anyhow.workspace = true
@@ -32,8 +40,8 @@ apitest-tui = { workspace = true, optional = true }
 
 [features]
 default = ["tui"]
-## `apitest tui`, the full-screen runner. Pulls in ratatui; build with
-## `--no-default-features` to leave it out.
+## `apitest tui`, the full-screen runner, and the `cargo-apitest` binary.
+## Pulls in ratatui; build with `--no-default-features` to leave them out.
 tui = ["dep:apitest-tui"]
 
 [dev-dependencies]
