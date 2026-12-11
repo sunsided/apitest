@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use apitest::events::{Event, RunOutcome};
+use apitest::load::LoadReport;
 use apitest::runner::Selection;
 
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
@@ -14,6 +15,7 @@ use crate::contracts::Contracts;
 use crate::driver::RunResult;
 use crate::env_tab::EnvTab;
 use crate::history::{self, Entry, History, RecordedSelection, Recorder, Runs};
+use crate::load_tab::LoadTab;
 use crate::model::RunInfo;
 use crate::prompt::{Asked, Modal, Mode};
 use crate::run_tab::{Focus, Request, RunTab};
@@ -33,6 +35,13 @@ pub(crate) enum Action {
     Watch,
     /// Start a run of these tests that updates the lockfile if it passes.
     UpdateLock(Selection),
+    /// Start a load run of test `test` of suite `suite`.
+    Load {
+        /// The suite's name.
+        suite: String,
+        /// The test's name.
+        test: String,
+    },
 }
 
 /// The tab on screen.
@@ -43,6 +52,8 @@ pub(crate) enum Tab {
     Run,
     /// The Contracts tab.
     Contracts,
+    /// The Load tab.
+    Load,
     /// The Env tab.
     Env,
 }
@@ -87,6 +98,8 @@ pub(crate) struct App {
     pub(crate) screen: Tab,
     /// The Contracts tab: pins, drift and coverage.
     pub(crate) contracts: Contracts,
+    /// The Load tab: the tests to load, and the current or last load run.
+    pub(crate) load: LoadTab,
     /// The file each suite was loaded from, by name; names that several
     /// files use are missing.
     files: HashMap<String, PathBuf>,
@@ -139,6 +152,7 @@ impl App {
             tab: RunTab::default(),
             screen: Tab::Run,
             contracts: Contracts::default(),
+            load: LoadTab::default(),
             files,
             help: false,
             modal: None,
@@ -199,6 +213,10 @@ impl App {
                 Some(action) => return action,
                 None => Request::Unhandled,
             },
+            Tab::Load => match self.load_key(key) {
+                Some(action) => return action,
+                None => Request::Unhandled,
+            },
             Tab::Env => match self.env_key(key) {
                 Some(action) => return action,
                 None => Request::Unhandled,
@@ -218,6 +236,7 @@ impl App {
                 KeyCode::Esc => self.close(),
                 KeyCode::Char('1') => self.screen = Tab::Run,
                 KeyCode::Char('3') => self.screen = Tab::Contracts,
+                KeyCode::Char('4') => self.screen = Tab::Load,
                 KeyCode::Char('5') => self.screen = Tab::Env,
                 _ => {}
             },
@@ -238,6 +257,68 @@ impl App {
         }
 
         Some(Action::None)
+    }
+
+    /// A key on the Load tab: `↑` `↓` select a test, `Enter` starts a load
+    /// run of it, `x` stops the load run; `None` leaves the key to the keys
+    /// every tab shares.
+    fn load_key(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.load.select(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.load.select(1),
+            KeyCode::Enter => return Some(self.start_load()),
+            KeyCode::Char('x') => return Some(self.stop_load()),
+            _ => return None,
+        }
+
+        Some(Action::None)
+    }
+
+    /// `Enter` on the Load tab: a load run of the selected test, unless the
+    /// variables don't resolve or a run or load run is in progress.
+    fn start_load(&mut self) -> Action {
+        if self.env.problem.is_some() {
+            self.screen = Tab::Env;
+            self.notice = Some("unresolved variables: nothing runs until they are set".into());
+            return Action::None;
+        }
+
+        if self.run.running() || self.load.running() {
+            self.notice = Some("a run is in progress".into());
+            return Action::None;
+        }
+
+        let Some(s) = self.load.selected() else {
+            self.notice = Some("no test to load".into());
+            return Action::None;
+        };
+        let action = Action::Load {
+            suite: s.suite.clone(),
+            test: s.test.clone(),
+        };
+        self.notice = None;
+        self.load.started(Instant::now());
+        action
+    }
+
+    /// `x` on the Load tab: marks the load run as stopping, if one is in
+    /// progress; the event loop then cancels it.
+    fn stop_load(&mut self) -> Action {
+        self.notice = Some(if self.load.running() {
+            self.load.stopping();
+            "stopping the load run; its cleanups still run".into()
+        } else {
+            "no load run to stop".into()
+        });
+        Action::None
+    }
+
+    /// The load run ended with `end`, `at`: once it did, `q` quits.
+    pub(crate) fn load_done(&mut self, end: Result<LoadReport, String>, at: Instant) {
+        self.load.done(end, at);
+        if self.quitting {
+            self.quit = true;
+        }
     }
 
     /// The variables were checked again, into `env`: a failed check shows
@@ -325,9 +406,14 @@ impl App {
         self.files = files;
     }
 
-    /// `q`: quits, or during a run quits once the run finished.
+    /// `q`: quits, or during a run quits once the run finished. A load run
+    /// is stopped first.
     fn request_quit(&mut self) {
-        if self.run.running() {
+        if self.load.running() {
+            self.load.stopping();
+            self.quitting = true;
+            self.notice = Some("stopping the load run to quit".into());
+        } else if self.run.running() {
             self.quitting = true;
             self.notice = Some("quitting once the run finished".into());
         } else {
@@ -344,7 +430,7 @@ impl App {
             return Action::None;
         }
 
-        if self.run.running() {
+        if self.run.running() || self.load.running() {
             self.notice = Some("a run is in progress".into());
             return Action::None;
         }

@@ -21,6 +21,7 @@ use crate::prompt::{Modal, Mode};
 mod contracts;
 mod env;
 mod history;
+mod load;
 mod run;
 mod timings;
 
@@ -37,6 +38,7 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     match app.screen {
         Tab::Run => run::draw(f, body, app, now),
         Tab::Contracts => contracts::draw(f, body, &app.contracts),
+        Tab::Load => load::draw(f, body, &app.load, now),
         Tab::Env => env::draw(f, body, app),
     }
     draw_footer(f, footer, app);
@@ -118,6 +120,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, now: Instant) {
     let all = [
         (Tab::Run, "Run"),
         (Tab::Contracts, "Contracts"),
+        (Tab::Load, "Load"),
         (Tab::Env, "Env"),
     ];
     for (tab, name) in all {
@@ -183,6 +186,7 @@ fn map(tab: Tab) -> &'static [keys::Binding] {
     match tab {
         Tab::Run => keys::RUN_TAB,
         Tab::Contracts => keys::CONTRACTS_TAB,
+        Tab::Load => keys::LOAD_TAB,
         Tab::Env => keys::ENV_TAB,
     }
 }
@@ -243,7 +247,7 @@ pub(crate) mod tests {
         let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(
             lines[0],
-            " apitest  [Run]  Contracts   Env                                     run #1 · running · 0/0 · 1.2 s"
+            " apitest  [Run]  Contracts   Load   Env                              run #1 · running · 0/0 · 1.2 s"
         );
         assert_eq!(
             lines[11],
@@ -320,7 +324,7 @@ pub(crate) mod tests {
 
     /// The Run tab of the sample run at 2.5 s, `create_invoice` selected.
     const SAMPLE: &str = r"
- apitest  [Run]  Contracts   Env                          run #1 · running · 2/4 · 1 failed · 2.5 s
+ apitest  [Run]  Contracts   Load   Env                   run #1 · running · 2/4 · 1 failed · 2.5 s
 ┌ Suites ───────────────────────────────────┐┌ billing::create_invoice ────────────────────────────┐
 │▾ billing                               1/4││  ✗ create_invoice  1.92 s                           │
 │  ✓ list_invoices                    212 ms││Steps                                                │

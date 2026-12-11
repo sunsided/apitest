@@ -329,7 +329,7 @@ mod tests {
 
     /// The Contracts tab of two contracts, `billing @ qa` selected.
     const SAMPLE: &str = r"
- apitest   Run  [Contracts]  Env
+ apitest   Run  [Contracts]  Load   Env
 ┌ Contracts × drift targets ─────────────────────────────────────────────────────────────────────────────────┐
 │  Contract  Version  Lock            Used  live        qa                                                   │
 │▸ billing   1.0.0    aaaaaaaa        1/2   ok          breaking                                             │
