@@ -207,13 +207,31 @@ impl Drop for Killed {
     }
 }
 
-/// Waits until `out` contains `needle`, or fails the test after 60 s.
+/// `seen` without its escape sequences (`ESC [` up to a letter), so text
+/// that styles or cursor moves split is whole again.
+#[cfg(target_os = "linux")]
+fn text(seen: &str) -> String {
+    let mut out = String::new();
+    let mut chars = seen.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next() == Some('[') {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+/// Waits until `out` contains `needle`, as written or with its escape
+/// sequences removed, or fails the test after 60 s.
 #[cfg(target_os = "linux")]
 fn wait_for(out: &std::sync::Mutex<Vec<u8>>, needle: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let seen = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
-        if seen.contains(needle) {
+        if seen.contains(needle) || text(&seen).contains(needle) {
             return;
         }
 
@@ -357,7 +375,6 @@ fn unresolved_variables_open_the_env_tab_and_ask_for_a_restart() {
 
     wait_for(&out, "(missing)");
     std::fs::write(p.0.join(".env"), "KEY=k\n").unwrap();
-    // Only cells that changed are redrawn, so the notice arrives in pieces.
     wait_for(&out, "not rerun: the variables resolve");
     stdin.write_all(b"q").unwrap();
     let status = wait_exit(&mut child);

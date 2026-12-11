@@ -104,11 +104,11 @@ mod tests {
             .var_default("USER_APITEST", "nobody");
         let mut app = App::new(Selection::All, std::collections::HashMap::new());
         app.checked(EnvTab::check(&cfg));
-        assert_eq!(app.shown, Tab::Run, "a passing check stays on Run");
+        assert_eq!(app.screen, Tab::Run, "a passing check stays on Run");
 
         let cfg = cfg.actor("b", "svc", Auth::bearer("${NOPE_APITEST}"));
         app.checked(EnvTab::check(&cfg));
-        assert_eq!(app.shown, Tab::Env);
+        assert_eq!(app.screen, Tab::Env);
         (app, cfg)
     }
 
@@ -127,12 +127,12 @@ mod tests {
             .collect();
         let shown = rows.join("\n");
         for want in [
-            " apitest   Run [Env]",
+            " apitest   Run   Contracts  [Env]",
             "NOPE_APITEST (used by actors.b.auth.token)",
             "│NOPE_APITEST  (missing)",
             "│PW_APITEST    ***        --var",
             "│USER_APITEST  demo       --var  hides vars:",
-            " a run · 1 Run tab · ? help · q quit",
+            " a run · ? help · q quit",
         ] {
             assert!(shown.contains(want), "{want:?} not in\n{shown}");
         }
@@ -153,9 +153,9 @@ mod tests {
         let notice = app.notice.clone().unwrap_or_default();
         assert!(notice.contains("unresolved variables"), "{notice}");
         app.on_key(key('1'));
-        assert_eq!(app.shown, Tab::Run);
+        assert_eq!(app.screen, Tab::Run);
         app.on_key(key('5'));
-        assert_eq!(app.shown, Tab::Env);
+        assert_eq!(app.screen, Tab::Env);
         for _ in 0..20 {
             app.on_key(key('j'));
         }
@@ -173,6 +173,6 @@ mod tests {
         assert!(app.help);
 
         app.checked(EnvTab::check(&cfg.var("NOPE_APITEST", "token-123")));
-        assert_eq!(app.shown, Tab::Run);
+        assert_eq!(app.screen, Tab::Run);
     }
 }

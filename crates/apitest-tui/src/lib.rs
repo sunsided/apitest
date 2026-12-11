@@ -18,6 +18,7 @@
 
 mod app;
 mod baseline;
+mod contracts;
 mod driver;
 mod env_tab;
 mod history;
@@ -84,6 +85,10 @@ pub struct Options {
     /// The `--tags` expression the suites were loaded with: runs of a
     /// tag-filtered set are recorded as narrowed, never as full runs.
     pub tags: Option<String>,
+    /// Whether the suites are only some of the project's, such as named
+    /// files: a lockfile update (`u`) then keeps the recorded usage of the
+    /// others, as `apitest run --update-lock` does. `--tags` counts too.
+    pub partial: bool,
     /// When a duration counts as changed against its baseline
     /// (`tui.regression` in `apitest.nova`).
     pub regression: Regression,
@@ -207,6 +212,7 @@ impl Watching {
             .filter(|names| self.paths.only_suites(&changed) && !names.is_empty());
         let checked = env_tab::EnvTab::check(&cfg);
         app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
+        app.contracts.load(&suites, &cfg);
         runner.reload(suites, cfg);
         self.paths = paths;
         self.follow(app);
@@ -283,7 +289,9 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
         app.with_history(dir, basis, Thresholds::from(&opts.regression));
     }
 
+    let partial = opts.partial || opts.tags.is_some();
     app.tags = opts.tags;
+    app.contracts.load(&opts.suites, &cfg);
     let mut watching = Watching::off();
     if let Some(w) = opts.watch {
         app.watch = Some(w.on);
@@ -291,7 +299,9 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
         watching.paths = w.paths;
     }
 
-    Ok((app, Runner::new(opts.suites, cfg), watching))
+    let mut runner = Runner::new(opts.suites, cfg);
+    runner.partial = partial;
+    Ok((app, runner, watching))
 }
 
 /// `cfg` and its selection. Under the interactive policy `ask`, tests ask
@@ -326,6 +336,10 @@ async fn event_loop(
                 match app.on_key(key) {
                     Action::None => {}
                     Action::Run(select) => active = start(app, runner, Action::Run(select)),
+                    Action::UpdateLock(select) => {
+                        active = Some(runner.start_locking(select));
+                        app.run_started(Instant::now());
+                    }
                     Action::Watch => watch.follow(app),
                     Action::Edit(path) => {
                         if let Err(e) = screen.edit(&path) {
@@ -338,6 +352,8 @@ async fn event_loop(
             event = next_event(active.as_mut()) => {
                 if fold(app, active.as_mut(), event) && let Some(run) = active.take() {
                     app.run_done(run.task.await);
+                    // The run may have written the lockfile.
+                    app.contracts.load(runner.suites(), &runner.cfg);
                     active = watch.rerun(app, runner);
                 }
             }
@@ -545,6 +561,7 @@ mod tests {
             files: [("s".to_string(), PathBuf::from("s.rhai"))].into(),
             history: None,
             tags: None,
+            partial: false,
             regression: Regression::default(),
             watch: None,
         }
@@ -842,6 +859,51 @@ mod tests {
         assert!(console.showed("quitting once the run finished"));
     }
 
+    /// The Contracts tab of a real run: its drift check against an
+    /// in-process live spec shows in the matrix; `u` asks first, and `y`
+    /// runs everything and writes the lockfile, which the tab then shows.
+    #[tokio::test]
+    async fn the_contracts_tab_shows_drift_and_updates_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("billing.json");
+        let pinned = contracts::tests::spec("1.0.0", &["a", "b"]);
+        std::fs::write(&spec, pinned.to_string()).unwrap();
+        // Only a new operation, which no suite uses: the run passes.
+        let live = contracts::tests::spec("1.1.0", &["a", "b", "c"]);
+        let billing = apitest::contract::Contract::pinned("billing", &spec)
+            .unwrap()
+            .live_document(live);
+        let suite = Suite::new("s")
+            .contract(billing)
+            .test("ok", |_cx| async { Ok(()) });
+        let mut opts = options(vec![suite]);
+        let lockfile = dir.path().join("apitest.lock.nova");
+        opts.cfg.lockfile = Some(lockfile.clone());
+
+        let mut console = Scripted::new(&[
+            ("run #1 · passed", key('3')),
+            ("→ ok", key('u')),
+            ("update the lockfile?", key('n')),
+            ("lockfile not changed", key('u')),
+            ("update the lockfile?", key('y')),
+            ("lockfile updated", key('q')),
+        ]);
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert!(console.showed("not locked"));
+        assert!(console.showed("Drift     pinned v1.0.0 vs live v1.1.0"));
+        let lock = apitest::contract::Lockfile::load(&lockfile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock.contract["billing"].version, "1.0.0");
+        let last = console.frames.last().unwrap();
+        assert!(
+            last.contains("0/2") && !last.contains("not locked"),
+            "{last}"
+        );
+    }
+
     /// `t` cycles the right pane through the timing views of a real run:
     /// the selected test's steps and cleanup on the waterfall, then the
     /// run's slowest steps, then percentiles.
@@ -1008,6 +1070,7 @@ mod tests {
             files,
             history: None,
             tags: None,
+            partial: false,
             regression: Regression::default(),
             watch: Some(Watch {
                 on: true,
@@ -1182,7 +1245,7 @@ mod tests {
                 .any(|f| f.contains("reloaded"))
         );
         assert!(console.frames.iter().all(|f| !f.contains("tok-secret-1")));
-        assert_eq!((app.shown, app.run.number), (app::Tab::Run, 1));
+        assert_eq!((app.screen, app.run.number), (app::Tab::Run, 1));
     }
 
     /// A change while a test runs cancels the run; its cleanup runs before

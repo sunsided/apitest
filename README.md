@@ -1199,9 +1199,11 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 | `e` | Open the selected suite's file in `$VISUAL` or `$EDITOR` |
 | `↑` `↓`, `Tab`, `←` `→` `Enter` | Move in the tree or the runs pane or scroll the detail pane, switch panes, fold suites; `Enter` in the runs pane opens a run |
 | `Esc` | Back from an opened run to the live one |
-| `1`, `5` | Switch to the Run tab, the Env tab |
+| `1` `3` `5` | Switch to the Run tab, the Contracts tab or the Env tab |
 | `?` | Help |
 | `q` | Quit; during a run it waits for the run to finish |
+
+**Contracts tab.** `3` shows a matrix of the pinned contracts (rows) against the selected drift targets (columns: the targets the drift check compares against, `live` unless `--against` or `drift.against` choose others), with `ok`, `compatible` or `breaking` in each cell, or `—` where the contract has no spec for that target. Each row also shows the pinned spec's version, the lockfile's pin (`stale` once the spec file changed since, until `apitest contract pin`) and the coverage: how many of the spec's operations the lockfile records as used. The pane below shows the selected cell: where the spec and its pin are, the drift findings grouped by severity, with the scope they were judged on (the used surface, or every operation without recorded usage), and which operations are used and which are not. The findings are the drift check of the latest run, the same check `apitest contract check` runs, already masked; a rerun of some suites replaces only their contracts' cells, and in watch mode a changed spec reruns and updates the tab. `↑` `↓` `←` `→` select a cell, `PgUp` `PgDn` scroll the findings, and `u` runs everything and writes the lockfile if the run passes, as `apitest run --update-lock` does, after asking (`y` goes ahead, any other key cancels).
 
 **Env tab.** `5` shows every variable the configuration uses: each `${NAME}` in the actors, signing keys and JWKS URLs, and every name set by `--var`, a `.env` file or `vars:`. Each row has the value, where it comes from (`--var`, `environment`, the `.env` file, `vars:`) and the sources it hides, such as `--var  hides .env, vars:`. Values pass through the redactor, and a secret is shown as `***`: a value used by a secret field (a password, token, client secret or HMAC key), a name such as `API_TOKEN`, or a match of a `redact:` pattern. Missing and empty variables are red. The tab is read-only.
 
@@ -1332,7 +1334,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 - **Reports.** JUnit and JSON exist; CTRF, TAP or a live event stream (JSON lines) for dashboards would be next.
 - **Type-safe Rust clients.** Generating progenitor clients from the pinned spec would add compile-time pinning on top of the runtime check.
 - **Agent exploration over MCP.** An optional `apitest mcp` session where an agent explores the live API as authenticated actors, with journalled rollback, and exports what it did as a `.rs` or `.rhai` test. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/mcp-exploration.md).
-- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. It reruns on file changes in watch mode, asks the prompts of interactive tests in a modal, and shows the variables and their sources on the Env tab. Still to come: a key to stop a run, and views for `call`, contract drift and load. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
+- **Terminal UI.** `apitest tui` is a prototype with the Run tab and its timing views (see above). It keeps a history of runs and compares durations with a baseline from it. It reruns on file changes in watch mode, and asks the prompts of interactive tests in a modal. It has a Contracts tab with the drift matrix and coverage, and an Env tab with the variables and their sources. Still to come: a key to stop a run, and views for `call` and load. See the [design doc](https://github.com/sunsided/apitest/blob/main/docs/design/tui.md).
 - **NOVA schemas.** Ship `.novs` schemas for `apitest.nova` and the lockfile so editors can validate them.
 
 ## License
