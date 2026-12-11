@@ -210,7 +210,8 @@ async fn run(args: RunArgs) -> Result<bool> {
     let cargo = args.select.cargo();
     crate::tui::cargo::check_listener(cargo.socket_dir.clone())?;
     let cancel = Cancel::default();
-    cancel_on_ctrl_c(cancel.clone());
+    // A second Ctrl-C exits at once: its test processes must not outlive it.
+    cancel_on_ctrl_c(cancel.clone(), crate::tui::cargo::kill_running);
     let color = use_color(ColorChoice::Auto, &std::io::stdout());
 
     eprintln!("running cargo {}", cargo.subcommand.join(" "));
