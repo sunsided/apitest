@@ -25,7 +25,7 @@ tempfile = "3"
 unicode-width = "0.2"
 
 [dev-dependencies]
-apitest = { workspace = true, features = ["axum"] }
+apitest = { workspace = true, features = ["axum", "rhai", "js", "cucumber"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 
 [lints]

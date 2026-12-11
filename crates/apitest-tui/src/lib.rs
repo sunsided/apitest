@@ -1539,6 +1539,111 @@ mod tests {
         server.shutdown().await.unwrap();
     }
 
+    /// Suite files of suites `f` (Gherkin), `j` (JavaScript) and `r`
+    /// (Rhai) in `dir`, each with one test, by suite name.
+    fn suite_files(dir: &Path) -> HashMap<String, PathBuf> {
+        let files = [
+            (
+                "f",
+                "f.feature",
+                "Feature: f\n\n  Scenario: ok\n    Given \"a\" is an anonymous actor on \"hub\"\n",
+            ),
+            (
+                "j",
+                "j.js",
+                "const j = suite(\"j\");\nj.test(\"ok\", (cx) => {});\n",
+            ),
+            (
+                "r",
+                "r.rhai",
+                "let r = suite(\"r\");\nr.test(\"ok\", |cx| {});\nr\n",
+            ),
+        ];
+        files
+            .into_iter()
+            .map(|(name, file, text)| {
+                let path = dir.join(file);
+                std::fs::write(&path, text).unwrap();
+                (name.to_string(), path)
+            })
+            .collect()
+    }
+
+    /// The keys that compose a call as `admin` with a query, a header and
+    /// a body, send it and save it to each suite file; then add a key
+    /// header, send again, and try to save that.
+    fn save_script() -> Vec<(&'static str, KeyEvent)> {
+        let enter = code(KeyCode::Enter);
+        let typed = |text: &'static str| {
+            let keys = text.chars().map(|c| ("", key(c)));
+            std::iter::once(("", enter))
+                .chain(keys)
+                .chain([("", enter)])
+        };
+        let mut script = vec![
+            ("run #1 · passed", key('2')),
+            (" Request ", key('j')),
+            ("", key('l')),
+        ];
+        script.extend([("", key('j')), ("", key('j')), ("", key('j'))]);
+        script.push(("", enter));
+        script.push(("", code(KeyCode::Backspace)));
+        script.extend("/echo".chars().map(|c| ("", key(c))));
+        script.push(("", enter));
+        script.push(("", key('j')));
+        script.extend(typed("page=2"));
+        script.push(("", key('j')));
+        script.extend(typed("X-Tenant: 42"));
+        script.extend([("", key('j')), ("", key('j')), ("", enter), ("", key('j'))]);
+        script.extend([
+            ("{\"n\": [1, null]}", key('s')),
+            ("HTTP 200", key('S')),
+            ("of suite f", key('l')),
+            ("", key('S')),
+            ("of suite j", key('l')),
+            ("", key('S')),
+            ("of suite r", key('k')),
+            ("", key('k')),
+        ]);
+        script.extend(typed("X-Api-Key: zzz-SECRET-1"));
+        script.extend([
+            ("", key('s')),
+            ("> X-Api-Key: ***", key('S')),
+            ("not saved", key('q')),
+        ]);
+        script
+    }
+
+    /// `S` writes the shown call into a Rhai, a JavaScript and a Gherkin
+    /// file, each of which loads and passes against the server; a call
+    /// with a credential header is refused, and no file holds a secret.
+    #[tokio::test]
+    async fn s_saves_the_call_as_a_step_in_each_language() {
+        let server = echo_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = suite_files(dir.path());
+        let mut opts = call_options(&server.base_url());
+        opts.files = files.clone();
+        let mut console = Scripted::new(&save_script());
+        console.saves.push_back("{\"n\": [1, null]}".into());
+        let (_, result) = drive(&mut console, opts).await;
+        result.unwrap();
+        assert!(console.showed("not saved: header 'X-Api-Key' holds a credential"));
+
+        let cfg = call_options(&server.base_url()).cfg;
+        for path in files.values() {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("/echo") && !text.contains("SECRET"), "{text}");
+            let suites =
+                apitest::script::load_suites(path, &apitest::script::LoadOptions::default())
+                    .unwrap();
+            let reports = apitest::run_suites(&suites, &cfg).await;
+            assert_eq!(reports[0].tests.len(), 2, "{text}");
+            assert!(reports[0].passed(), "{text}\n{}", reports[0].render());
+        }
+        server.shutdown().await.unwrap();
+    }
+
     #[test]
     fn a_conflicting_selection_fails_before_the_screen() {
         let mut opts = options(vec![]);

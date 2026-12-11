@@ -99,6 +99,12 @@ pub(crate) const CALL_TAB: &[Binding] = &[
         help: "Send the request; Esc cancels it while it is in flight",
     },
     Binding {
+        keys: "S",
+        bar: Some("save as step"),
+        help: "Add the shown call to the suite in the form's last row, as a test with the call as its step, \
+               expecting its status; refused while the call holds a credential",
+    },
+    Binding {
         keys: "↑ ↓",
         bar: None,
         help: "Move in the form, the response or the history",
