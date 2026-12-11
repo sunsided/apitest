@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, anyhow};
 
-use apitest::events::{Event, EventReceiver, EventSink};
+use apitest::events::{EventSink, write_ndjson};
 
 /// Where `--events` writes.
 #[derive(Clone, Debug)]
@@ -61,7 +61,7 @@ impl Writer {
         };
         let (sink, rx) = EventSink::new();
 
-        let thread = std::thread::spawn(move || write(rx, out));
+        let thread = std::thread::spawn(move || write_ndjson(rx, out));
         Ok((Some(Writer(Some(thread))), Some(sink)))
     }
 
@@ -87,20 +87,4 @@ impl Drop for Writer {
             let _ = h.join();
         }
     }
-}
-
-/// Writes events from `rx` to `out` until `RunFinished` or the end of the queue.
-fn write(mut rx: EventReceiver, mut out: Box<dyn Write + Send>) -> std::io::Result<()> {
-    while let Some(event) = rx.blocking_recv() {
-        let last = matches!(event, Event::RunFinished { .. });
-        let mut line = serde_json::to_vec(&event)?;
-        line.push(b'\n');
-        out.write_all(&line)?;
-        out.flush()?;
-        if last {
-            break;
-        }
-    }
-
-    Ok(())
 }
