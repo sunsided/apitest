@@ -91,6 +91,46 @@ pub(crate) const RUN_TAB: &[Binding] = &[
     },
 ];
 
+/// The keys at the prompt of an interactive test, which takes every key
+/// while it is open.
+pub(crate) const PROMPT: &[Binding] = &[
+    Binding {
+        keys: "Enter c y",
+        bar: None,
+        help: "Continue; at a confirm: yes; at a retry (also r): run the step again",
+    },
+    Binding {
+        keys: "f n",
+        bar: None,
+        help: "Fail the test, with an optional note (Enter fails, Esc goes back)",
+    },
+    Binding {
+        keys: "s",
+        bar: None,
+        help: "Skip the test",
+    },
+    Binding {
+        keys: "a",
+        bar: None,
+        help: "Fail the test and stop the run; cleanups still run",
+    },
+    Binding {
+        keys: "l",
+        bar: None,
+        help: "Show or hide the last response",
+    },
+    Binding {
+        keys: "Esc",
+        bar: None,
+        help: "At an ask: from the answer to these keys and back (an ask_secret shows •)",
+    },
+    Binding {
+        keys: "q Ctrl-C",
+        bar: None,
+        help: "Don't quit while a test waits: answer the prompt, or abort with a",
+    },
+];
+
 /// The key bar: `r rerun · f failed · … · q quit`. `w` shows whether
 /// watch mode is on (`watch`), and is left out without watch mode.
 pub(crate) fn bar(map: &[Binding], watch: Option<bool>) -> String {

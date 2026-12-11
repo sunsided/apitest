@@ -133,13 +133,17 @@ fn notes(s: &SuiteNode) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// `  ✓ list_invoices    212 ms ▲`, or a spinner and the elapsed time;
-/// `▲` or `▼` where the duration changed against the baseline.
+/// `  ✓ list_invoices    212 ms ▲`, or a spinner and the elapsed time, or
+/// `⏸ waiting for you` at a prompt; `▲` or `▼` where the duration changed
+/// against the baseline.
 fn test_line(app: &App, t: &TestNode, width: usize, now: Instant) -> Line<'static> {
     let tree = &app.tree;
     let (mark, style, mut right) = match &t.status {
         Status::Queued => ('·', Style::new().dim(), "queued".to_string()),
         Status::Waiting => ('◷', Style::new().yellow(), "waiting".into()),
+        Status::Running if app.waiting_on(&t.id) => {
+            ('⏸', Style::new().yellow(), "waiting for you".into())
+        }
         Status::Running => {
             let ms = tree.ms_at(now) - t.began_at.unwrap_or(0.0);
             let tenths = Duration::from_secs_f64(ms.max(0.0) / 1000.0).as_millis() / 100;

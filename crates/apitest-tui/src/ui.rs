@@ -1,5 +1,5 @@
 //! Drawing the state: header with tabs and run status, the tab, the key
-//! bar, and the help screen on top.
+//! bar, and the help screen and an open prompt on top.
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -8,13 +8,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use apitest::events::RunOutcome;
+use apitest::prompt::PromptKind;
 
 use crate::app::App;
 use crate::keys;
 use crate::model::RunInfo;
+use crate::prompt::{Modal, Mode};
 
 mod history;
 mod run;
@@ -35,6 +37,72 @@ pub(crate) fn draw(f: &mut Frame, app: &App, now: Instant) {
     if app.help {
         draw_help(f, body);
     }
+
+    if let Some(m) = &app.modal {
+        draw_prompt(f, body, m);
+    }
+}
+
+/// The open prompt, centred over `area`: the test and step, the message,
+/// the last response if asked for, what is typed (an `ask_secret` answer as
+/// `•` only) and the keys.
+fn draw_prompt(f: &mut Frame, area: Rect, m: &Modal) {
+    let p = &m.prompt;
+    let (title, color) = match p.kind {
+        PromptKind::Pause => (" ⏸ waiting for you ", Color::Yellow),
+        PromptKind::Retry => (" step failed: retry? ", Color::Red),
+        _ => (" ? waiting for you ", Color::Yellow),
+    };
+    let mut lines = vec![
+        Line::from(match &p.step {
+            Some(step) => format!("{} · step '{step}'", p.test),
+            None => p.test.clone(),
+        })
+        .bold(),
+    ];
+    lines.push(Line::default());
+    lines.extend(p.message.lines().map(|l| Line::from(l.to_string())));
+    if m.last {
+        lines.push(Line::default());
+        lines.push(Line::from("Last response").bold());
+        let last = p.last_response.as_deref().unwrap_or("(no response yet)");
+        lines.extend(last.lines().map(|l| Line::from(l.to_string()).dim()));
+    }
+
+    lines.push(Line::default());
+    match m.mode {
+        Mode::Answer if p.kind == PromptKind::AskSecret => {
+            let hidden = "•".repeat(m.answer.chars().count());
+            lines.push(Line::from(format!("> {hidden}▏")));
+        }
+        Mode::Answer => lines.push(Line::from(format!("> {}▏", m.answer))),
+        Mode::Note => lines.push(Line::from(format!("note (optional): {}▏", m.note))),
+        Mode::Menu => {}
+    }
+
+    let width = area.width.saturating_sub(4).min(80);
+    let inner = usize::from(width.saturating_sub(2)).max(1);
+    let rows = |l: &Line| l.width().max(1).div_ceil(inner);
+    let keys = Line::from(m.keys()).cyan();
+    let key_rows = u16::try_from(rows(&keys)).unwrap_or(u16::MAX);
+    let text_rows: usize = lines.iter().map(rows).sum();
+    let height = u16::try_from(text_rows + 2)
+        .unwrap_or(u16::MAX)
+        .saturating_add(key_rows)
+        .min(area.height);
+    let popup = area.centered(Constraint::Length(width), Constraint::Length(height));
+    f.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::new().fg(color));
+    // The keys get rows of their own: a message that wraps more than
+    // estimated, or a narrow terminal, cuts the message, never the keys.
+    let [text, below] = Layout::vertical([Constraint::Min(0), Constraint::Length(key_rows)])
+        .areas(block.inner(popup));
+    f.render_widget(block, popup);
+    let wrap = Wrap { trim: false };
+    f.render_widget(Paragraph::new(lines).wrap(wrap), text);
+    f.render_widget(Paragraph::new(keys).wrap(wrap), below);
 }
 
 /// The tab bar on the left; on the right the shown run's status, what it
@@ -90,12 +158,16 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// The help screen, centred over `area`.
+/// The help screen, centred over `area`: the Run tab's keys, then the
+/// prompt's.
 fn draw_help(f: &mut Frame, area: Rect) {
-    let lines: Vec<Line> = keys::help(keys::RUN_TAB)
+    let mut lines: Vec<Line> = keys::help(keys::RUN_TAB)
         .into_iter()
         .map(Line::from)
         .collect();
+    lines.push(Line::default());
+    lines.push(Line::from("At the prompt of an interactive test").bold());
+    lines.extend(keys::help(keys::PROMPT).into_iter().map(Line::from));
     let width = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
     let height = lines.len() + 2;
     let popup = area.centered(
@@ -181,6 +253,32 @@ pub(crate) mod tests {
         let shown = screen(&app, now, 100, 5);
         assert!(shown.contains("run #1 · crashed"), "{shown}");
         assert!(shown.contains("the run crashed: oops"), "{shown}");
+    }
+
+    /// The keys of a prompt stay whole on an 80-column terminal and in a
+    /// narrow split, also under a message too long for the popup.
+    #[test]
+    fn a_prompt_shows_all_its_keys_when_narrow() {
+        use apitest::prompt::{Prompt, PromptKind};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (kind, width) in [(PromptKind::Ask, 80), (PromptKind::Pause, 60)] {
+            let mut app = App::new(Selection::All, std::collections::HashMap::new());
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            let prompt = Prompt {
+                kind,
+                test: "s::t".into(),
+                step: None,
+                message: "check the inbox ".repeat(60),
+                last_response: None,
+            };
+            app.prompt(crate::prompt::Asked { prompt, reply });
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let shown = screen(&app, Instant::now(), width, 24);
+            // Wrapped where needed: `a abort` and `run` may sit on two rows.
+            let whole = shown.contains("a abort run") || shown.contains("│run ");
+            assert!(shown.contains("a abort") && whole, "{kind}: {shown}");
+        }
     }
 
     #[test]

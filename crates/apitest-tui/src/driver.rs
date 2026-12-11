@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Cancel;
 use apitest::events::{EventReceiver, EventSink, observe_run};
 use apitest::runner::{RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite};
 use apitest::suite::Suite;
+
+use crate::prompt::{Asked, TuiPrompter};
 
 /// What a finished run task hands back: the errors of the run fixtures'
 /// teardown, masked. The reports arrive as events.
@@ -19,8 +22,11 @@ pub(crate) type RunResult = Result<Vec<String>, JoinError>;
 pub(crate) struct Runner {
     /// The suites, shared with every run task.
     suites: Arc<Vec<Suite>>,
-    /// The configuration each run starts from.
+    /// The configuration each run starts from; its prompter sends to
+    /// `prompts`.
     pub(crate) cfg: RunConfig,
+    /// The prompts of the runs' interactive tests, for the UI to answer.
+    pub(crate) prompts: mpsc::UnboundedReceiver<Asked>,
 }
 
 /// A run in progress.
@@ -35,12 +41,24 @@ pub(crate) struct ActiveRun {
 }
 
 impl Runner {
-    /// A runner of `suites` under `cfg`.
-    pub(crate) fn new(suites: Vec<Suite>, cfg: RunConfig) -> Self {
+    /// A runner of `suites` under `cfg`, whose tests ask the person through
+    /// [`Runner::prompts`] instead of the terminal, which the UI owns.
+    pub(crate) fn new(suites: Vec<Suite>, mut cfg: RunConfig) -> Self {
+        let (tx, prompts) = mpsc::unbounded_channel();
+        cfg.prompter = Arc::new(TuiPrompter(tx));
         Self {
             suites: Arc::new(suites),
             cfg,
+            prompts,
         }
+    }
+
+    /// Runs `suites` under `cfg` from now on, asking through the same
+    /// channel.
+    pub(crate) fn reload(&mut self, suites: Vec<Suite>, mut cfg: RunConfig) {
+        cfg.prompter = Arc::clone(&self.cfg.prompter);
+        self.suites = Arc::new(suites);
+        self.cfg = cfg;
     }
 
     /// Starts a run of the tests `select` picks, in the suites named

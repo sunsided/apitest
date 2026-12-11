@@ -10,6 +10,8 @@
 //!     keys[key reader thread] -->|KeyEvent| loop[event loop]
 //!     run[run task: observe_run] -->|Event| loop
 //!     watcher[notify watcher] -->|changed path| loop
+//!     run -->|Prompt, through TuiPrompter| loop
+//!     loop -->|Verdict| run
 //!     loop -->|Action::Run, a watch rerun| run
 //!     loop -->|draw| screen[terminal]
 //! ```
@@ -20,6 +22,7 @@ mod driver;
 mod history;
 mod keys;
 mod model;
+mod prompt;
 mod run_tab;
 #[cfg(test)]
 mod sample;
@@ -38,7 +41,7 @@ use anyhow::{Result, bail};
 
 use apitest::config::Regression;
 use apitest::events::Event;
-use apitest::interactive::{InteractivePolicy, under_agent};
+use apitest::interactive::under_agent;
 use apitest::runner::{RunConfig, Selection};
 use apitest::suite::Suite;
 
@@ -167,6 +170,8 @@ impl Watching {
             }
             Some(run) => {
                 run.cancel.cancel();
+                // After the cancel: the closed prompt fails its test, and its cleanups run.
+                app.withdraw_prompt();
                 app.notice = Some("files changed: stopping the run to rerun".into());
                 None
             }
@@ -197,7 +202,7 @@ impl Watching {
         let only = Some(watch::suites_of(&changed, &files))
             .filter(|names| self.paths.only_suites(&changed) && !names.is_empty());
         app.reloaded(suites.iter().map(|s| s.name.clone()).collect(), files);
-        *runner = Runner::new(suites, cfg);
+        runner.reload(suites, cfg);
         self.paths = paths;
         self.follow(app);
 
@@ -282,19 +287,14 @@ fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
     Ok((app, Runner::new(opts.suites, cfg), watching))
 }
 
-/// `cfg` and its selection, with the terminal left to the UI: tests that
-/// would ask the person at it skip instead.
+/// `cfg` and its selection. Under the interactive policy `ask`, tests ask
+/// the person in a modal ([`Runner::new`] plugs the prompter in).
 ///
 /// # Errors
 ///
 /// Fails on a conflicting selection.
-fn ready(mut cfg: RunConfig) -> Result<(Selection, RunConfig)> {
-    let base = cfg.selection()?;
-    if cfg.interactive == InteractivePolicy::Ask {
-        cfg.interactive = InteractivePolicy::Skip;
-    }
-
-    Ok((base, cfg))
+fn ready(cfg: RunConfig) -> Result<(Selection, RunConfig)> {
+    Ok((cfg.selection()?, cfg))
 }
 
 /// Draws, reads keys, run events and changed files, and starts runs,
@@ -311,6 +311,7 @@ async fn event_loop(
     watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
     while !app.done() {
+        app.drop_withdrawn_prompt();
         screen.draw(app, Instant::now())?;
         tokio::select! {
             key = screen.next_key() => {
@@ -329,6 +330,7 @@ async fn event_loop(
                     }
                 }
             }
+            Some(asked) = runner.prompts.recv() => open_prompt(app, active.as_ref(), asked),
             event = next_event(active.as_mut()) => {
                 if fold(app, active.as_mut(), event) && let Some(run) = active.take() {
                     app.run_done(run.task.await);
@@ -350,6 +352,15 @@ async fn event_loop(
     }
 
     Ok(())
+}
+
+/// Opens `asked` in `app`, unless the `active` run is cancelled: a prompt
+/// sent just before watch mode cancelled it is dropped, and fails as
+/// cancelled.
+fn open_prompt(app: &mut App, active: Option<&ActiveRun>, asked: prompt::Asked) {
+    if !active.is_some_and(|run| run.cancel.is_cancelled()) {
+        app.prompt(asked);
+    }
 }
 
 /// The next event of the active run; never resolves without one.
@@ -394,6 +405,7 @@ mod tests {
     use apitest::context::Scope;
     use apitest::dsl::step;
     use apitest::events::RunOutcome;
+    use apitest::interactive::InteractivePolicy;
     use apitest::runner::Selection;
     use apitest::suite::TestOpts;
 
@@ -481,8 +493,8 @@ mod tests {
 
     /// Suite `s`, with a run fixture whose teardown fails, a test with
     /// nested steps, a log line and a failing cleanup, a failing test and
-    /// one that asks the person at the terminal; and suite `broken`, whose
-    /// setup fails.
+    /// one that pauses for the person; and suite `broken`, whose setup
+    /// fails.
     fn suites() -> Vec<Suite> {
         let s = Suite::new("s")
             .fixture_with_teardown(
@@ -497,7 +509,9 @@ mod tests {
                 step("outer", step("inner", async { Ok(()) })).await
             })
             .test("bad", |_cx| async { bail!("boom") })
-            .test_with("ask", TestOpts::interactive(), |_cx| async { Ok(()) });
+            .test_with("ask", TestOpts::interactive(), |cx| async move {
+                cx.pause("plug in the reader").await
+            });
         let broken = Suite::new("broken")
             .setup(|_cx| async { bail!("no db") })
             .test("never", |_cx| async { Ok(()) });
@@ -505,7 +519,7 @@ mod tests {
     }
 
     /// Options for `suites`, with `s` loaded from `s.rhai`, asking the
-    /// person at the terminal as `--interactive ask` would.
+    /// person as `--interactive ask` would.
     fn options(suites: Vec<Suite>) -> Options {
         let cfg = RunConfig {
             interactive: InteractivePolicy::Ask,
@@ -537,11 +551,13 @@ mod tests {
         (app, result)
     }
 
-    /// A whole session: the first run, `e` on a suite, walking and
-    /// filtering the tree, scrolling the detail, `f` for a second run, `q`.
+    /// A whole session: the first run, skipping its pause, `e` on a suite,
+    /// walking and filtering the tree, scrolling the detail, `f` for a
+    /// second run, `q`.
     #[tokio::test]
     async fn keys_drive_runs_and_the_screen_shows_them() {
         let mut console = Scripted::new(&[
+            ("plug in the reader", key('s')),
             ("db gone", key('e')),
             ("no editor here", key('j')),
             ("", key('j')),
@@ -592,6 +608,209 @@ mod tests {
         }
     }
 
+    /// Interactive tests that pause, confirm, ask, ask for a secret, retry
+    /// a step and abort the run, each answered in the modal.
+    fn people() -> Suite {
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let interactive = TestOpts::interactive;
+        Suite::new("people")
+            .test_with("pause", interactive(), |cx| async move {
+                cx.defer("note", |_| async { Ok(()) });
+                step("inbox", cx.pause("check the inbox")).await
+            })
+            .test_with("confirm", interactive(), |cx| async move {
+                cx.confirm("invoice ok?").await
+            })
+            .test_with("skip", interactive(), |cx| async move {
+                cx.pause("plug in the card").await
+            })
+            .test_with("ask", interactive(), |cx| async move {
+                let code = cx.ask("enter the code").await?;
+                anyhow::ensure!(code == "42", "got {code}");
+                Ok(())
+            })
+            .test_with("secret", interactive(), |cx| async move {
+                let pw = cx.ask_secret("password?").await?;
+                anyhow::ensure!(pw == SECRET, "wrong password");
+                Ok(())
+            })
+            .test_with("retry", interactive(), move |_cx| {
+                let tries = tries.clone();
+                async move {
+                    apitest::dsl::step_retry("mail arrived", || {
+                        let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            anyhow::ensure!(n > 0, "no mail yet");
+                            Ok(())
+                        }
+                    })
+                    .await
+                }
+            })
+            .test_with("abort", interactive(), |cx| async move {
+                cx.pause("last one").await
+            })
+            .test_with("never", interactive(), |_cx| async { Ok(()) })
+    }
+
+    /// A password typed at an `ask_secret` in [`people`].
+    const SECRET: &str = "Zebra-77";
+
+    /// The keys that answer the prompts of [`people`], each first key cued
+    /// on its own prompt: Ctrl-C, `q` and `l` at the pause, then Enter; no
+    /// with a note; skip; an answer; the secret; retry; abort; `q` once the
+    /// run ended.
+    fn answers() -> Vec<(&'static str, KeyEvent)> {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let enter = code(KeyCode::Enter);
+        let mut script = vec![
+            ("check the inbox", ctrl_c),
+            ("answer the prompt first", key('q')),
+            ("", key('l')),
+            ("(no response yet)", enter),
+            ("Enter/y yes", key('n')),
+            ("note (optional)", key('l')),
+            ("", key('a')),
+            ("", key('t')),
+            ("", key('e')),
+            ("", enter),
+            ("plug in the card", key('s')),
+            ("type the answer, Enter sends", key('4')),
+            ("", key('2')),
+            ("> 42", enter),
+            ("(hidden)", key('Z')),
+        ];
+        script.extend(SECRET.chars().skip(1).map(|c| ("", key(c))));
+        script.extend([
+            ("> ••••••••", enter),
+            ("Enter/r retry", key('r')),
+            ("last one", key('a')),
+            ("run #1 · cancelled", key('q')),
+        ]);
+        script
+    }
+
+    /// Every prompt opens a modal over the Run tab, and the tree shows the
+    /// test waiting. `q` and Ctrl-C don't quit there. Continue, fail with
+    /// a note, skip, an answer, a masked secret, retry and abort each end
+    /// their test as at the terminal; the secret is never drawn or
+    /// written to the history.
+    #[tokio::test]
+    async fn the_modal_answers_every_kind_of_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("runs");
+        let mut opts = options(vec![people()]);
+        opts.history = Some(dir.clone());
+        let mut console = Scripted::new(&answers());
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        let status = |name: &str| {
+            let t = app.tree.suites[0].tests.iter().find(|t| t.name == name);
+            t.unwrap().status.clone()
+        };
+        assert_eq!(status("pause"), tree::Status::Passed);
+        assert_eq!(status("confirm"), tree::Status::Failed);
+        assert_eq!(
+            status("skip"),
+            tree::Status::Skipped("skipped at a pause".into())
+        );
+        for passed in ["ask", "secret", "retry"] {
+            assert_eq!(status(passed), tree::Status::Passed, "{passed}");
+        }
+        assert_eq!(status("abort"), tree::Status::Failed);
+        assert_eq!(status("never"), tree::Status::Skipped("cancelled".into()));
+        for shown in [
+            "⏸ waiting for you",
+            "people::pause · step 'inbox'",
+            "note (optional): late▏",
+            "people::secret",
+        ] {
+            assert!(console.showed(shown), "never showed {shown:?}");
+        }
+        assert!(!console.showed(SECRET), "the secret was drawn");
+        assert!(!console.showed("Zebra"), "part of the secret was drawn");
+
+        let runs = history::run_files(&dir).unwrap();
+        let text = std::fs::read_to_string(dir.join(&runs[0])).unwrap();
+        assert!(!text.contains(SECRET), "{text}");
+        for recorded in ["answered no: late", "answer: 42", "provided"] {
+            assert!(text.contains(recorded), "{recorded} not in {text}");
+        }
+        let pause = &app.tree.suites[0].tests[0];
+        assert!(
+            pause.phases.iter().any(|p| p.label == "cleanup note"),
+            "{pause:?}"
+        );
+    }
+
+    /// A file change while a prompt is open cancels the run and closes the
+    /// prompt: the test fails at once, its cleanup runs, and the rerun
+    /// starts.
+    #[tokio::test]
+    async fn a_change_during_a_prompt_closes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+        let suite = {
+            let log = log.clone();
+            move || {
+                let log = log.clone();
+                let test = move |cx: apitest::Ctx| {
+                    let log = log.clone();
+                    async move {
+                        let first = {
+                            let mut l = log.lock().unwrap();
+                            l.push("start");
+                            l.len() == 1
+                        };
+                        let cleanup = log.clone();
+                        cx.defer("note", move |_| async move {
+                            cleanup.lock().unwrap().push("cleanup");
+                            Ok(())
+                        });
+                        if first {
+                            cx.pause("first look").await?;
+                        }
+                        Ok(())
+                    }
+                };
+                vec![Suite::new("s").test_with("asks", TestOpts::interactive(), test)]
+            }
+        };
+        let asking = |mut l: Loaded| {
+            l.cfg.interactive = InteractivePolicy::Ask;
+            l
+        };
+        let mut opts = watching(&dir, suite(), {
+            let dir = dir.clone();
+            move || Ok(asking(loaded(&dir, suite())))
+        });
+        opts.cfg.interactive = InteractivePolicy::Ask;
+        opts.history = Some(dir.join("runs"));
+        let mut console = Scripted::new(&[("first look", touch(0)), ("run #2 · passed", key('q'))]);
+        console.touched = vec![dir.join("s.rhai")];
+        let (app, result) = drive(&mut console, opts).await;
+        result.unwrap();
+
+        assert!(app.modal.is_none());
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["start", "cleanup", "start", "cleanup"]
+        );
+        let outcomes: Vec<RunOutcome> = history::run_files(&dir.join("runs"))
+            .unwrap()
+            .iter()
+            .map(|n| {
+                let text = std::fs::read_to_string(dir.join("runs").join(n)).unwrap();
+                serde_json::from_str::<history::RunFile>(&text)
+                    .unwrap()
+                    .outcome
+            })
+            .collect();
+        assert_eq!(outcomes, [RunOutcome::Cancelled, RunOutcome::Passed]);
+    }
+
     /// `q` while a test still runs waits for the run, then quits.
     #[tokio::test]
     async fn q_during_a_run_quits_once_it_finished() {
@@ -615,6 +834,7 @@ mod tests {
     #[tokio::test]
     async fn t_shows_the_timing_views_of_a_run() {
         let mut console = Scripted::new(&[
+            ("plug in the reader", key('s')),
             ("run #1 · failed", key('j')),
             ("", key('t')),
             ("Waterfall · s::ok", key('t')),
