@@ -1167,7 +1167,7 @@ reports:
   markdown: ../target/apitest/summary.md
 ```
 
-The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup, code or math, and chart labels lose their quotes, backticks and line breaks. A test name that starts with `@` can still mention a GitHub user when the summary is posted as a comment.
+The renderers are `apitest::report::html_report` and `markdown_report`, next to `junit_xml`. Every value is escaped: HTML escapes all text, Markdown backslash-escapes the characters that would end a table cell or open markup, code or math, and chart labels lose their quotes, backticks and line breaks. An `@` is followed by an invisible word joiner, so a test named `@someone` mentions no one when the summary is posted as a comment.
 
 apitest only writes the file. To show it in a GitHub Actions run, append it to the job summary, and to post it on the pull request, use `gh pr comment`:
 

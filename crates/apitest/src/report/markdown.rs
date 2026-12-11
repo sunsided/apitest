@@ -147,7 +147,8 @@ fn failure_list(m: &mut String, suites: &[SuiteReport]) {
 /// `s` as inline Markdown text that stays on one line and in its table
 /// cell: line breaks become spaces, control characters go, and characters
 /// that start markup, end a cell, form an HTML tag or entity, or open math
-/// on GitHub get a backslash.
+/// on GitHub get a backslash. An `@` is followed by U+2060 WORD JOINER, so
+/// posting the summary as a comment pings no one.
 fn md(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -157,6 +158,9 @@ fn md(s: &str) -> String {
                 o.push('\\');
                 o.push(c);
             }
+            // GitHub links `@name` in comments; a word joiner after the `@`
+            // breaks the mention but renders as nothing.
+            '@' => o.push_str("@\u{2060}"),
             c if c.is_control() => {}
             c => o.push(c),
         }
@@ -282,6 +286,30 @@ mod tests {
         assert!(
             axis.contains("\"1. s|‹b›::‹script›x‹/script› | 'rm' 'q' ''' next\""),
             "{axis}"
+        );
+    }
+
+    /// `@name` in a test name or message pings no one once posted: a word
+    /// joiner follows every `@` outside the code fences.
+    #[test]
+    fn breaks_mentions() {
+        let m = markdown_report(
+            &[suite(
+                "@team",
+                vec![test("ping @octocat", failed("by @admin"), 1.0, 0.0)],
+            )],
+            1.0,
+        );
+        assert!(
+            m.contains("- **@\u{2060}team::ping @\u{2060}octocat**: by @\u{2060}admin\n"),
+            "{m}"
+        );
+        let outside_fences: String = m.split("```").step_by(2).collect();
+        assert!(
+            !outside_fences.contains("@t")
+                && !outside_fences.contains("@o")
+                && !outside_fences.contains("@a"),
+            "{m}"
         );
     }
 
