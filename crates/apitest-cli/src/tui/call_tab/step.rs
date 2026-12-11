@@ -82,26 +82,32 @@ pub(crate) fn save(
 ///
 /// # Errors
 ///
-/// `PermissionDenied`, writing nothing, when the file is read-only; else
-/// fails when the file can't be resolved, or the temporary file can't be
-/// written or renamed over it.
+/// Fails, writing nothing, when the file can't be opened for writing, as
+/// `fs::write` would; else when the file can't be resolved, or the
+/// temporary file can't be written or renamed over it.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // The rename replaces the link's target, not the link.
     let path = std::fs::canonicalize(path)?;
+    // The rename only needs a writable directory, so it would replace a file
+    // that writing it never could; opening without truncating checks first.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            std::io::Error::new(e.kind(), format!("{} is not writable: {e}", path.display()))
+        })?;
     let perms = std::fs::metadata(&path)?.permissions();
-    // A rename would replace a read-only file, which writing it never could.
-    if perms.readonly() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{} is read-only", path.display()),
-        ));
-    }
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().set_permissions(perms)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&path).map(drop).map_err(|e| e.error)
+    tmp.persist(&path).map_err(|e| e.error)?;
+    // Makes the rename itself durable; a platform that refuses to sync a
+    // directory still has the file replaced whole, so its error is ignored.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// Refuses a request that would write a credential into a suite file: a
@@ -666,10 +672,43 @@ mod tests {
         let mut perms = std::fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&path, perms).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // Root ignores the mode bits.
+        }
 
         let e = save(&path, "api", &req(), 200, true, &Redactor::default()).unwrap_err();
 
-        assert!(format!("{e:#}").contains("is read-only"), "{e:#}");
+        assert!(format!("{e:#}").contains("is not writable"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["suite.rhai"]);
+    }
+
+    /// A save that fails in a read-only directory leaves the file as it was
+    /// and no temporary file behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_the_file_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.rhai");
+        let text = "let s = suite(\"api\");\n\ns\n";
+        std::fs::write(&path, text).unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            mode(0o700).unwrap();
+            return; // Root ignores the mode bits.
+        }
+
+        let saved = save(&path, "api", &req(), 200, true, &Redactor::default());
+        mode(0o700).unwrap();
+
+        assert!(saved.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
