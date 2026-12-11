@@ -514,7 +514,7 @@ fn put_test(report: &mut SuiteReport, t: TestReport) {
 /// `output`.
 fn build_failed(output: Vec<String>, ms: f64) -> Vec<Event> {
     let id = format!("{BUILD_SUITE}::build");
-    let message = "cargo failed before any test process connected; its output is in Logs";
+    let message = "the run failed before any test process connected; cargo's output and the error are in Logs";
     let report = TestReport {
         name: "build".into(),
         id: id.clone(),
@@ -794,6 +794,45 @@ mod tests {
         m.closed(1, false);
         let (out, _) = m.finish(Exit::default(), 1.0);
         assert_eq!(outcome(&out), RunOutcome::Passed);
+    }
+
+    /// A rerun of two ids runs cargo twice, one process each: the UI's run
+    /// plans and finishes both. The test of an earlier failed build is
+    /// gone once the rerun starts.
+    #[test]
+    fn a_two_id_rerun_counts_both_tests() {
+        let mut app = crate::app::App::new(
+            apitest::runner::Selection::All,
+            std::collections::HashMap::new(),
+        );
+        let t = Instant::now();
+        app.run_started(t);
+        let failed = Exit {
+            failed: true,
+            output: vec!["error[E0425]".into()],
+            ..Exit::default()
+        };
+        for e in Merge::default().finish(failed, 1.0).0 {
+            app.on_event(&e, t);
+        }
+        let build = |app: &crate::app::App| app.tree.suites.iter().any(|s| s.name == BUILD_SUITE);
+        assert!(build(&app));
+
+        app.run_started(t);
+        assert!(!build(&app));
+        let mut m = Merge::default();
+        for (conn, id) in [(0, "s::a"), (1, "s::b")] {
+            let run = process("f", "h", id, Outcome::Passed, RunOutcome::Passed);
+            for e in feed(&mut m, conn, run) {
+                app.on_event(&e, t);
+            }
+            assert_eq!(app.run.planned, conn + 1);
+        }
+        for e in m.finish(Exit::default(), 1.0).0 {
+            app.on_event(&e, t);
+        }
+        assert_eq!((app.run.planned, app.run.finished), (2, 2));
+        assert_eq!(app.run.ended.map(|(_, o)| o), Some(RunOutcome::Passed));
     }
 
     /// Two crashes give one line each; a crash outranks a failure.

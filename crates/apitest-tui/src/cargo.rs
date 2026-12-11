@@ -594,6 +594,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// A listener that can't be bound when a run starts ends the run as
+    /// failed, with the error in the logs of its `[cargo]::build` test,
+    /// and records nothing; cargo doesn't start.
+    #[tokio::test]
+    async fn a_listener_that_fails_ends_the_run_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Cargo::new(false, vec![], vec![], vec![]);
+        c.program = "no-such-cargo".into();
+        c.socket_dir = Some(dir.path().join("missing"));
+        let mut run = start(&c, &Selection::All);
+        let mut events = vec![];
+        while let Some(e) = run.rx.recv().await {
+            events.push(e);
+        }
+        let done = run.task.await.unwrap();
+
+        assert!(!done.cargo.unwrap().connected());
+        assert!(events.iter().any(|e| matches!(e, Event::Log { line, .. }
+            if line.starts_with("listening for the test processes failed"))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Log { line, .. }
+            if line.contains("no-such-cargo"))));
+        assert!(matches!(
+            events.last(),
+            Some(Event::RunFinished {
+                outcome: apitest::events::RunOutcome::Failed,
+                ..
+            })
+        ));
+    }
+
     /// `cargo test --test api` with `--no-fail-fast` added.
     fn api() -> Cargo {
         Cargo::new(false, vec!["api".into()], vec![], vec![])
