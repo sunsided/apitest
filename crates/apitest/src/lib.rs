@@ -28,6 +28,7 @@
 struct ReadmeDoctests;
 
 pub mod auth;
+pub mod call;
 pub mod config;
 pub mod context;
 pub mod contract;

@@ -154,6 +154,23 @@ proptest! {
         let _ = parse_duration(&s);
     }
 
+    /// A parsed header is one a request can carry, and an error never
+    /// quotes the value, which may be a credential.
+    #[test]
+    fn headers_parse_to_sendable_pairs_or_errors_without_the_value(
+        name in "[ -~]{0,12}",
+        value in "[ -~\t\r\n]{0,24}",
+    ) {
+        let secret = format!("s3cr3t{value}");
+        match apitest::call::parse_header(&format!("{name}:{secret}")) {
+            Ok((k, v)) => {
+                prop_assert!(reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_ok());
+                prop_assert!(reqwest::header::HeaderValue::from_str(&v).is_ok());
+            }
+            Err(e) => prop_assert!(!e.contains("s3cr3t"), "{e}"),
+        }
+    }
+
     /// Every comparison operator is accepted, for both metric groups.
     #[test]
     fn thresholds_accept_every_operator(

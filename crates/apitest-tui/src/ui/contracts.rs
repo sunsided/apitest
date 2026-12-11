@@ -333,7 +333,10 @@ mod tests {
 
         app.on_key(key('?'));
         let shown = screen(&app, Instant::now(), 120, 20);
-        assert!(shown.contains("Switch tabs: 1 Run, 3 Contracts"), "{shown}");
+        assert!(
+            shown.contains("Switch tabs: 1 Run, 2 Call, 3 Contracts"),
+            "{shown}"
+        );
         assert!(shown.contains("like --update-lock; asks first"), "{shown}");
     }
 
@@ -361,7 +364,7 @@ mod tests {
 
     /// The Contracts tab of two contracts, `billing @ qa` selected.
     const SAMPLE: &str = r"
- apitest   Run  [Contracts]  Load   Env
+ apitest   Run   Call  [Contracts]  Load   Env
 ┌ Contracts × drift targets ─────────────────────────────────────────────────────────────────────────────────┐
 │  Contract  Version  Lock            Used  live        qa                                                   │
 │▸ billing   1.0.0    aaaaaaaa        1/2   ok          breaking                                             │

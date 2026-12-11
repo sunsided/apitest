@@ -759,7 +759,17 @@ impl Contract {
 
     /// Validates a response: `status` must be documented for operation `id`,
     /// and `body` must match its JSON schema if it has one.
-    pub(crate) fn validate_response(&self, id: &str, status: u16, body: &Value) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Fails on an unknown operation, an undocumented status, or a body that
+    /// breaks the schema; the error names what and where.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned, i.e. a thread panicked while
+    /// validating a response.
+    pub fn validate_response(&self, id: &str, status: u16, body: &Value) -> Result<()> {
         let op = self.operation(id)?;
         let Some(key) = op.response_key(status) else {
             let documented: Vec<&str> = op.responses.keys().map(String::as_str).collect();

@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 
-use apitest::runner::RunConfig;
+use crate::runner::RunConfig;
 
 /// Refuses a method that is not an HTTP token and a path that would not be
 /// sent as typed (see [`check_path`]).
@@ -135,7 +135,7 @@ fn without_credentials(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use apitest::runner::RunConfig;
+    use crate::runner::RunConfig;
 
     use super::{check_request, check_service, check_service_url};
 

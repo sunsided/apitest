@@ -147,7 +147,6 @@ dependencies = [
  "apitest-tui",
  "axum",
  "clap",
- "reqwest",
  "serde_json",
  "tokio",
 ]
@@ -179,6 +178,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "anyhow",
  "apitest",
+ "axum",
  "hdrhistogram",
  "notify",
  "ratatui",

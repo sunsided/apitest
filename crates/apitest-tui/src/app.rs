@@ -11,6 +11,8 @@ use apitest::load::LoadReport;
 use apitest::runner::Selection;
 
 use crate::baseline::{Baselines, Shown, Thresholds, unusable};
+use crate::call_tab::CallTab;
+use crate::call_tab::send::Request as CallRequest;
 use crate::contracts::Contracts;
 use crate::driver::RunResult;
 use crate::env_tab::EnvTab;
@@ -35,6 +37,10 @@ pub(crate) enum Action {
     Watch,
     /// Start a run of these tests that updates the lockfile if it passes.
     UpdateLock(Selection),
+    /// Send this request from the Call tab.
+    Send(Box<CallRequest>),
+    /// Edit the Call tab's body in the editor.
+    EditBody,
     /// Start a load run of test `test` of suite `suite`.
     Load {
         /// The suite's name.
@@ -50,6 +56,8 @@ pub(crate) enum Tab {
     /// The Run tab.
     #[default]
     Run,
+    /// The Call tab.
+    Call,
     /// The Contracts tab.
     Contracts,
     /// The Load tab.
@@ -98,6 +106,8 @@ pub(crate) struct App {
     pub(crate) screen: Tab,
     /// The Contracts tab: pins, drift and coverage.
     pub(crate) contracts: Contracts,
+    /// The Call tab: one request at a time, and those before.
+    pub(crate) call: CallTab,
     /// The Load tab: the tests to load, and the current or last load run.
     pub(crate) load: LoadTab,
     /// The file each suite was loaded from, by name; names that several
@@ -152,6 +162,7 @@ impl App {
             tab: RunTab::default(),
             screen: Tab::Run,
             contracts: Contracts::default(),
+            call: CallTab::default(),
             load: LoadTab::default(),
             files,
             help: false,
@@ -209,6 +220,10 @@ impl App {
 
         let request = match self.screen {
             Tab::Run => self.tab.on_key(key, &mut self.tree),
+            Tab::Call => match self.call_key(key) {
+                Some(action) => return action,
+                None => Request::Unhandled,
+            },
             Tab::Contracts => match self.contracts_key(key) {
                 Some(action) => return action,
                 None => Request::Unhandled,
@@ -235,6 +250,7 @@ impl App {
                 KeyCode::Char('w') => return self.toggle_watch(),
                 KeyCode::Esc => self.close(),
                 KeyCode::Char('1') => self.screen = Tab::Run,
+                KeyCode::Char('2') => self.screen = Tab::Call,
                 KeyCode::Char('3') => self.screen = Tab::Contracts,
                 KeyCode::Char('4') => self.screen = Tab::Load,
                 KeyCode::Char('5') => self.screen = Tab::Env,

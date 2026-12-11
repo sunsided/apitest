@@ -7,8 +7,8 @@
 
 use anyhow::{Result, anyhow, bail};
 
-use apitest::auth::{ActorConfig, Auth, LoginFlow};
-use apitest::runner::RunConfig;
+use crate::auth::{ActorConfig, Auth, LoginFlow};
+use crate::runner::RunConfig;
 
 /// Checks that actor `name` may send to `service` with the given `-H` headers.
 /// `source` names the config file in messages.
@@ -53,6 +53,7 @@ fn login_service(actor: &ActorConfig) -> Option<&str> {
 /// The headers an actor's credentials end up in: `Authorization`, an API-key
 /// header, or the header its service's login flow names. Empty for an actor
 /// without credentials, which leaves `Authorization` to the caller.
+#[must_use]
 pub fn credential_headers(cfg: &RunConfig, actor: &ActorConfig) -> Vec<String> {
     if actor.auth == Auth::None {
         return vec![];
@@ -210,8 +211,8 @@ fn check_login_path(flow: &LoginFlow, login_service: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use apitest::auth::{ActorConfig, Auth, LoginFlow};
-    use apitest::runner::RunConfig;
+    use crate::auth::{ActorConfig, Auth, LoginFlow};
+    use crate::runner::RunConfig;
 
     use super::{check, credential_headers};
 
@@ -298,7 +299,7 @@ mod tests {
         let e = err(&c, "hub_admin", "hub", &[]);
         assert!(e.contains("must start with '/'"), "{e}");
 
-        let flow = LoginFlow::path("/login").mfa(apitest::Mfa::totp(
+        let flow = LoginFlow::path("/login").mfa(crate::Mfa::totp(
             "S",
             "https://elsewhere.test/mfa",
             "/id",

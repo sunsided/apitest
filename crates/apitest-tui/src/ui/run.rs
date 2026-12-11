@@ -21,7 +21,7 @@ use crate::timings::View;
 use crate::tree::{Failure, Row, Status, SuiteNode, TestNode};
 
 /// Spinner frames for running tests.
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+pub(super) const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// Width of the test names in the timeline.
 const LABEL: usize = 16;
