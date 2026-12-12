@@ -975,7 +975,7 @@ test billing-js::per-test setup and teardown                   ... ok
 test result: ok. 17 passed; 0 failed
 ```
 
-Filters (`cargo test -- create`) are applied before the run, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path.xml` to also get a JUnit report (ignored under nextest, which writes its own). Inside `#[tokio::test]`, `run_suite(&suite, &cfg).await.assert_passed()` works too. For frameworks other than axum, use `TestServer::spawn(|listener, shutdown| async move { … })`.
+Filters (`cargo test -- create`) are applied before the run, so suite fixtures still run exactly once. `APITEST_SELECT` (test ids, one per line) runs only those tests in place of the filter; `apitest tui --cargo` reruns a selection with it. Set `APITEST_JUNIT=path.xml` to also get a JUnit report (ignored under nextest, which writes its own). Inside `#[tokio::test]`, `run_suite(&suite, &cfg).await.assert_passed()` works too. For frameworks other than axum, use `TestServer::spawn(|listener, shutdown| async move { … })`.
 
 ### Native-feeling Rust tests: attribute macros
 
