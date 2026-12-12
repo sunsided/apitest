@@ -154,7 +154,8 @@ fn run_config(a: &Args, redactor: &Redactor) -> Result<(RunConfig, String)> {
         ..RunConfig::default()
     };
     let mut cfg = project.apply(base)?;
-    a.request.apply(&mut cfg, Some(&project))?;
+    a.request
+        .apply(&mut cfg, Some(&project), a.config.as_deref())?;
     // `requires:` is for the scripts of runs; a call runs none, and the
     // `${NAME}`s its actors use are still checked. Cleared after the flags,
     // so an untrusted `vars:` command is just a missing variable here.

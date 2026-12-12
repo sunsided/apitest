@@ -6,7 +6,7 @@
 //! apitest call hub GET /me --as hub_admin --redact 'cust-[0-9]+'
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use clap::Args;
@@ -39,13 +39,19 @@ pub(crate) struct Flags {
 impl Flags {
     /// Layers the flags over `cfg`: adds the `--redact` patterns and `--var`
     /// variables, reads the `.env` files, then runs the trusted `vars:`
-    /// commands whose variables are still unset (see [`crate::command_vars`]).
+    /// commands whose variables are still unset (see [`crate::command_vars`]);
+    /// `config` is the `--config` the project came from, if any.
     ///
     /// # Errors
     ///
     /// Fails on an invalid `--redact` pattern, a `.env` file that is missing
     /// (when required), unreadable or malformed, or a failing `vars:` command.
-    pub(crate) fn apply(&self, cfg: &mut RunConfig, project: Option<&ProjectConfig>) -> Result<()> {
+    pub(crate) fn apply(
+        &self,
+        cfg: &mut RunConfig,
+        project: Option<&ProjectConfig>,
+        config: Option<&Path>,
+    ) -> Result<()> {
         for re in &self.redact {
             cfg.redactor
                 .pattern(re)
@@ -58,7 +64,7 @@ impl Flags {
         }
 
         if let Some(p) = project {
-            crate::command_vars::resolve(cfg, p)?;
+            crate::command_vars::resolve(cfg, p, config)?;
         }
 
         Ok(())

@@ -21,8 +21,8 @@ applyTo: "crates/apitest/src/redact.rs,crates/apitest/src/dotenv.rs,crates/apite
 - The lookup order is `--var`, the environment, `.env` files, `vars:`. A change to it, or to
   the up-front `check_variables`, updates the README section on variables.
 - `vars:` commands run only when trusted (`crates/apitest-cli/src/trust.rs`): the trust
-  hash covers the argv, the project directory, the resolved program (the file that runs)
-  and the files the command names; prompts show names and argv escaped. Their
+  hash covers the argv as written, the project directory and the config file's path, and
+  nothing the command calls (direnv/mise model); prompts show names and argv escaped. Their
   output is a secret: registered with the redactor, never in reports, history or the
   run fingerprint (`RunConfig::command_vars` stays out of it).
 - `.env` parsing and redaction handle untrusted input: keep the property tests in

@@ -117,3 +117,38 @@ fn call_is_not_stopped_by_an_untrusted_command() {
     assert!(!out.contains("missing required"), "{out}");
     assert!(!p.path().join("ran").exists());
 }
+
+/// A trust file from an older apitest, whose pins covered more, is no crash:
+/// the command is untrusted with the hint, and trusting again fixes it.
+#[test]
+fn older_trust_file_asks_for_trust_again() {
+    let (p, config) = project();
+    let root = std::fs::canonicalize(p.path()).unwrap();
+    let old = format!("{{\"{}\": [\"{}\"]}}", root.display(), "ab".repeat(32));
+    std::fs::create_dir_all(config.path().join("apitest")).unwrap();
+    std::fs::write(config.path().join("apitest/trust.json"), old).unwrap();
+    let o = apitest(p.path(), config.path(), &["run"], &[]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}");
+    assert!(
+        out.contains("CV_TOKEN (untrusted command: run `apitest trust`)"),
+        "{out}"
+    );
+
+    let o = apitest(p.path(), config.path(), &["trust", "--yes"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = apitest(p.path(), config.path(), &["run"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+/// `apitest trust --help` says what trust does not pin.
+#[test]
+fn trust_help_says_scripts_are_not_pinned() {
+    let (p, config) = project();
+    let o = apitest(p.path(), config.path(), &["trust", "--help"], &[]);
+    let out = text(&o);
+    assert!(
+        out.contains("Scripts and programs the commands call are not pinned"),
+        "{out}"
+    );
+}
