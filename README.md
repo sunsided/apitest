@@ -29,6 +29,9 @@ API testing and load testing in Rust, with:
   - [Run setup and teardown](#run-setup-and-teardown)
 - [Writing tests](#writing-tests)
 - [Authentication](#authentication)
+  - [Response signatures](#response-signatures)
+  - [Response digests](#response-digests)
+  - [Second factor: TOTP codes](#second-factor-totp-codes)
   - [Variables, `.env` files and redaction](#variables-env-files-and-redaction)
 - [Tracing and headers](#tracing-and-headers)
 - [The same suite in four languages](#the-same-suite-in-four-languages)
@@ -38,19 +41,29 @@ API testing and load testing in Rust, with:
   - [Python suite](#python-suite)
   - [Assertion messages](#assertion-messages)
   - [Test data helpers](#test-data-helpers)
+  - [Contracts for several services](#contracts-for-several-services)
+  - [Waiting for something to happen](#waiting-for-something-to-happen)
   - [Per-test setup and teardown](#per-test-setup-and-teardown)
 - [Gherkin (Cucumber)](#gherkin-cucumber)
 - [Contract pinning](#contract-pinning)
 - [Using it as a library (axum example)](#using-it-as-a-library-axum-example)
   - [Native-feeling Rust tests: attribute macros](#native-feeling-rust-tests-attribute-macros)
   - [nextest](#nextest)
+  - [`cargo apitest`](#cargo-apitest)
+  - [Interactive runs](#interactive-runs)
 - [CLI](#cli)
+  - [Run summary](#run-summary)
+  - [HTML and Markdown reports](#html-and-markdown-reports)
+  - [Cancelling a run](#cancelling-a-run)
   - [Terminal diagnostics](#terminal-diagnostics)
+  - [Live progress: `--events ndjson`](#live-progress---events-ndjson)
+  - [Terminal UI: `apitest tui`](#terminal-ui-apitest-tui)
   - [One-off requests: `apitest call`](#one-off-requests-apitest-call)
 - [Load testing](#load-testing)
 - [Python bindings](#python-bindings)
 - [Tests](#tests)
 - [npm](#npm)
+- [GitHub Actions](#github-actions)
 - [Open questions / next steps](#open-questions--next-steps)
 - [License](#license)
 
@@ -1405,6 +1418,106 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 ## npm
 
 `npx @sunsided/apitest run suites/` or `npm i -D @sunsided/apitest`. It's the native binary, delivered the way esbuild, Biome and SWC do it: a launcher package plus per-platform packages selected through `optionalDependencies` (`os`/`cpu`/`libc`), with no postinstall script and no download at runtime. It also ships `types/index.d.ts`, so JS suites get autocompletion and type checking (`// @ts-check` + `/// <reference types="@sunsided/apitest" />`). Suites still run in QuickJS, not Node. Details, local testing and the release flow are in [`npm/README.md`](https://github.com/sunsided/apitest/blob/main/npm/README.md).
+
+## GitHub Actions
+
+Two composite actions in this repository, released with the same `v0.x.y` tags as the binaries (available from the first release after v0.2.1):
+
+- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner on every run (there is no cache), checks its build provenance with `gh attestation verify` (built by this repository's release workflow from that tag) and puts `apitest` and `cargo-apitest` on `PATH`.
+- [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
+
+`version` defaults to the action's own tag, else `latest`. When you pin the action by commit SHA, set `version` as well.
+
+```yaml
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<sha> # v6
+        with:
+          persist-credentials: false
+      # ... start the service under test ...
+      - uses: sunsided/apitest@<sha> # v0.x.y
+        with:
+          version: v0.x.y
+          working-directory: api-tests # holds apitest.nova
+          vars: |
+            API_USER=ci
+            API_PASS=${{ secrets.API_PASS }}
+```
+
+With the reports kept as an artifact:
+
+```yaml
+      - id: apitest
+        uses: sunsided/apitest@<sha> # v0.x.y
+        with:
+          version: v0.x.y
+          only: |
+            invoices
+          tags: '@smoke'
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@<sha> # v7
+        with:
+          name: apitest-reports
+          path: |
+            ${{ steps.apitest.outputs.junit }}
+            ${{ steps.apitest.outputs.html }}
+```
+
+Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line) and `token`. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
+
+The action does not post PR comments itself. Steps of one job share the runner, so a write token in any step after the suites would be reachable from the code under test. To comment on a PR, also from forks, keep the test workflow read-only, upload the report, and post it from a separate `workflow_run` workflow that runs no PR code:
+
+```yaml
+# In the test workflow (named "API tests"), after the apitest step:
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir apitest-comment
+          cp "$MD" apitest-comment/report.md
+          echo "$PR" > apitest-comment/pr
+        env:
+          MD: ${{ steps.apitest.outputs.markdown }}
+          PR: ${{ github.event.pull_request.number }}
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@<sha> # v7
+        with:
+          name: apitest-comment
+          path: apitest-comment
+```
+
+```yaml
+name: API test comment
+on:
+  workflow_run:
+    workflows: [API tests]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@<sha> # v8
+        with:
+          name: apitest-comment
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      # The artifact comes from PR code: use it as comment text only.
+      - run: |
+          pr="$(cat pr)"
+          case "$pr" in '' | *[!0-9]*) exit 1 ;; esac
+          gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body-file report.md --edit-last --create-if-none
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
 
 ## Open questions / next steps
 

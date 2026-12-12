@@ -1,0 +1,105 @@
+name: apitest
+description: Run apitest suites and write the report to the job summary.
+author: Markus Mayer
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: >-
+      apitest release to use, e.g. `v0.2.1` or `latest`. Default: the action's own tag when it is
+      referenced by a version tag, else `latest`.
+    required: false
+    default: ''
+  working-directory:
+    description: 'Directory to run in: where apitest.nova (or Cargo.toml with `cargo`) lives.'
+    required: false
+    default: .
+  files:
+    description: 'Suite files or directories, one per line. Default: `suites` from apitest.nova.'
+    required: false
+    default: ''
+  only:
+    description: Only run tests whose name contains this; one filter per line.
+    required: false
+    default: ''
+  tags:
+    description: 'Cucumber tag expression for .feature files, e.g. `@smoke and not @slow`.'
+    required: false
+    default: ''
+  vars:
+    description: Variables as `KEY=VALUE`, one per line (`--var`).
+    required: false
+    default: ''
+  env-files:
+    description: .env files to read instead of the project's, one per line (`--env-file`).
+    required: false
+    default: ''
+  args:
+    description: Further arguments for `apitest run` (or `cargo apitest run`), one per line.
+    required: false
+    default: ''
+  cargo:
+    description: >-
+      Run the crate's Rust suites with `cargo apitest run` instead of `apitest run`. Needs a Rust
+      toolchain; files, only, tags, vars and env-files do not apply (use args).
+    required: false
+    default: 'false'
+  token:
+    description: >-
+      Token for the GitHub CLI (download and attestation check). It is not in the environment
+      of the step that runs the suites.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: apitest's exit code (0 passed, 1 tests failed, 2 error).
+    value: ${{ steps.run.outputs.exit-code }}
+  markdown:
+    description: Path of the Markdown report.
+    value: ${{ steps.reports.outputs.dir }}/report.md
+  junit:
+    description: Path of the JUnit XML report.
+    value: ${{ steps.reports.outputs.dir }}/junit.xml
+  json:
+    description: Path of the JSON report.
+    value: ${{ steps.reports.outputs.dir }}/report.json
+  html:
+    description: Path of the HTML report.
+    value: ${{ steps.reports.outputs.dir }}/report.html
+  version:
+    description: The apitest release used.
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    # The same step as setup/action.yml: a composite action cannot call a sibling by path.
+    - id: install
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/setup/install.sh"
+      env:
+        APITEST_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ inputs.token }}
+    # Created before the suites run, so the report outputs name this directory, not one the
+    # suites could have written to GITHUB_OUTPUT.
+    - id: reports
+      shell: bash
+      run: echo "dir=$(mktemp -d "$RUNNER_TEMP/apitest.XXXXXX")" >> "$GITHUB_OUTPUT"
+    # No token here: the suites run in this step.
+    - id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action-run.sh"
+      env:
+        REPORTS: ${{ steps.reports.outputs.dir }}
+        CARGO: ${{ inputs.cargo }}
+        FILES: ${{ inputs.files }}
+        ONLY: ${{ inputs.only }}
+        TAGS: ${{ inputs.tags }}
+        VARS: ${{ inputs.vars }}
+        ENV_FILES: ${{ inputs.env-files }}
+        ARGS: ${{ inputs.args }}
