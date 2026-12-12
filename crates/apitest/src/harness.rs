@@ -34,6 +34,9 @@
 //! and `suite::[teardown]`. Filters (`cargo test create`) are applied *before*
 //! running, so suite fixtures still run exactly once. Set `APITEST_JUNIT=path`
 //! to also write a `JUnit` XML report (not under nextest, which has its own).
+//! `APITEST_SELECT` (test ids, one per line) runs only those tests and
+//! replaces the command line's test filter; `apitest tui --cargo` reruns a
+//! selection with it in one `cargo test`.
 //!
 //! `APITEST_EVENTS=unix:<path>#<token>` (Unix) or
 //! `APITEST_EVENTS=tcp:127.0.0.1:<port>#<token>` sends the run's
@@ -77,6 +80,7 @@ mod hooks;
 mod stream;
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::PathBuf;
@@ -272,7 +276,8 @@ where
 {
     // First, while the process has no other thread: see `stream::take`.
     let events = stream::take().unwrap_or_else(|e| startup_failed(&e));
-    let args = Arguments::from_args();
+    let mut args = Arguments::from_args();
+    let select = select(std::env::var(SELECT).ok().as_deref(), &mut args);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -304,7 +309,7 @@ where
     let writer = events.map(|t| events_to(&t, &mut plan.config));
 
     let nextest_run = std::env::var("NEXTEST_RUN_ID").ok();
-    let suites = filtered_suites(&plan.suites, &args);
+    let suites = filtered_suites(&plan.suites, &args, select.as_ref());
 
     // Under nextest, hold cross-process locks for the whole process run.
     let _locks = match &nextest_run {
@@ -392,13 +397,32 @@ fn listed_trials(suites: &[Suite]) -> Vec<Trial> {
         .collect()
 }
 
-/// Copies of the suites holding only the selected tests; suites left empty are dropped.
-fn filtered_suites(suites: &[Suite], args: &Arguments) -> Vec<Suite> {
+/// The variable that limits a run to a list of test ids, one per line.
+const SELECT: &str = "APITEST_SELECT";
+
+/// The ids of `value`, the value of [`SELECT`], if it is set. They replace
+/// the command line's filter, which `apitest tui --cargo` sets to one of
+/// them so that test binaries without apitest run next to nothing.
+fn select(value: Option<&str>, args: &mut Arguments) -> Option<BTreeSet<String>> {
+    let ids = value?.lines().map(String::from).collect();
+    args.filter = None;
+    Some(ids)
+}
+
+/// Copies of the suites holding only the selected tests, those of `select`
+/// if given; suites left empty are dropped.
+fn filtered_suites(
+    suites: &[Suite],
+    args: &Arguments,
+    select: Option<&BTreeSet<String>>,
+) -> Vec<Suite> {
     let mut out = vec![];
     for s in suites {
         let mut s = s.clone();
         let ids: Vec<String> = s.tests.iter().map(|t| s.test_id(t)).collect();
-        let mut keep = ids.iter().map(|id| selected(args, id));
+        let mut keep = ids
+            .iter()
+            .map(|id| selected(args, id) && select.is_none_or(|s| s.contains(id)));
         s.tests.retain(|_| keep.next().unwrap_or(false));
         if !s.tests.is_empty() {
             out.push(s);
@@ -866,6 +890,25 @@ mod tests {
         for glyph in ["×", "─▶", "\x1b["] {
             assert!(!msg.contains(glyph), "{msg}");
         }
+    }
+
+    /// `APITEST_SELECT` limits the run to its ids and replaces the filter.
+    #[test]
+    fn apitest_select_filters() {
+        let suite = Suite::new("s")
+            .test("a", |_| async { Ok(()) })
+            .test("b", |_| async { Ok(()) })
+            .test("c", |_| async { Ok(()) });
+        let mut args = libtest_mimic::Arguments::from_iter(["t", "--exact", "s::a"]);
+        let select = super::select(Some("s::a\ns::c\nother::x"), &mut args);
+        let kept = super::filtered_suites(std::slice::from_ref(&suite), &args, select.as_ref());
+        let names: Vec<&str> = kept[0].tests.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+
+        let mut args = libtest_mimic::Arguments::from_iter(["t", "--exact", "s::a"]);
+        assert!(super::select(None, &mut args).is_none());
+        let kept = super::filtered_suites(&[suite], &args, None);
+        assert_eq!(kept[0].tests.len(), 1);
     }
 
     /// A plan with two suites of one name fails before anything runs.
