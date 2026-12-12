@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use clap::ColorChoice;
+use clap::{ArgGroup, ColorChoice};
 
 use apitest::config::{ProjectConfig, Regression};
 use apitest::contract::SpecSource;
@@ -46,6 +46,7 @@ use event_loop::{Loaded, Watch};
 use load_tab::LoadProfile;
 use watch::Watched;
 
+use crate::cargo_apitest::{SELECT_IDS, Select};
 use crate::{
     Common, Profile, drift, executor, extra_project, lifecycle, load_tagged, project_or_below,
     run_config, suite_files, use_color,
@@ -69,14 +70,9 @@ pub(crate) struct Args {
     /// Maximum number of parallel tests (default from config).
     #[arg(long)]
     max_parallel: Option<usize>,
-    /// Directory finished runs are kept in, for baselines and opening earlier
-    /// runs. Default: .apitest/runs next to apitest.nova, else in the current
-    /// directory.
-    #[arg(long, value_name = "DIR")]
-    history_dir: Option<PathBuf>,
-    /// Write no run files.
-    #[arg(long, conflicts_with = "history_dir")]
-    no_history: bool,
+    /// Where runs are kept.
+    #[command(flatten)]
+    history: History,
     /// Start in watch mode: rerun when a suite file, apitest.nova, a .env file
     /// or a local spec file changes. `w` turns it on and off.
     #[arg(long)]
@@ -97,29 +93,85 @@ pub(crate) struct Args {
 
 /// The flags of `apitest tui --cargo`.
 #[derive(clap::Args, Clone)]
+// The shared selection can't require `--cargo` itself: `cargo apitest` has none.
+#[command(group(ArgGroup::new("cargo_select").multiple(true).requires("on").args(SELECT_IDS)))]
 struct CargoArgs {
     /// Run Rust suites (`apitest::harness` test targets) under `cargo test`
     /// instead of loading suite files, following each test process's
     /// events. Arguments after `--` go to cargo; after a second `--`, to
-    /// the test binaries.
-    #[arg(long = "cargo", conflicts_with_all = ["files", "only", "tags", "max_parallel"])]
+    /// the test binaries. The flags for suite files are refused with it.
+    #[arg(long = "cargo", conflicts_with_all = CARGO_CONFLICTS)]
     on: bool,
-    /// With --cargo: run this test target, as `cargo test --test`
-    /// (repeatable).
-    #[arg(long = "test", value_name = "NAME", requires = "on")]
-    targets: Vec<String>,
-    /// With --cargo: run under `cargo nextest run` instead of `cargo test`.
-    #[arg(long, requires = "on")]
-    nextest: bool,
-    /// With --cargo, on Unix: the directory the event socket's private
-    /// directory goes in. Default: `$XDG_RUNTIME_DIR`, else `$TMPDIR`, else
-    /// /tmp.
-    #[arg(long, value_name = "DIR", requires = "on")]
-    socket_dir: Option<PathBuf>,
+    /// With --cargo: cargo's selection, as `cargo apitest` takes it.
+    #[command(flatten)]
+    select: Select,
     /// With --cargo: arguments for cargo, then after `--` for the test
     /// binaries.
     #[arg(last = true, value_name = "CARGO ARGS", requires = "on")]
     trailing: Vec<String>,
+}
+
+/// The flags of `apitest tui` that `--cargo` has no use for: the test
+/// processes load their own configuration, and the Load tab is off.
+const CARGO_CONFLICTS: [&str; 26] = [
+    "files",
+    "only",
+    "tags",
+    "max_parallel",
+    "config",
+    "base_url",
+    "lockfile",
+    "no_drift_check",
+    "against",
+    "against_spec",
+    "quiet",
+    "interactive",
+    "skip_interactive",
+    "vars",
+    "env_files",
+    "no_env_file",
+    "redact",
+    "user_agent",
+    "no_trace",
+    "trace_format",
+    "vus",
+    "duration",
+    "iterations",
+    "stages",
+    "thresholds",
+    "validate_every",
+];
+
+/// `--history-dir` / `--no-history`, shared by `apitest tui` and `cargo
+/// apitest`.
+#[derive(clap::Args, Clone)]
+pub(crate) struct History {
+    /// Directory finished runs are kept in, for baselines and opening earlier
+    /// runs. Default: .apitest/runs next to apitest.nova, else in the current
+    /// directory; for Rust suites, next to the --manifest-path, else in the
+    /// current directory.
+    #[arg(long, value_name = "DIR")]
+    history_dir: Option<PathBuf>,
+    /// Write no run files.
+    #[arg(long, conflicts_with = "history_dir")]
+    no_history: bool,
+}
+
+impl History {
+    /// The directory runs are kept in: `--history-dir`, else `.apitest/runs`
+    /// under `root`, else in the current directory; `None` with
+    /// `--no-history`.
+    fn dir(&self, root: Option<&Path>) -> Option<PathBuf> {
+        if self.no_history {
+            return None;
+        }
+
+        Some(
+            self.history_dir
+                .clone()
+                .unwrap_or_else(|| root.unwrap_or(Path::new("")).join(".apitest/runs")),
+        )
+    }
 }
 
 /// The Load tab's profile from the profile flags.
@@ -134,22 +186,6 @@ fn load_profile(p: &Profile) -> Result<LoadProfile> {
         thresholds: thresholds.collect::<Result<_>>()?,
         validate_every: p.validate_every,
     })
-}
-
-/// The directory runs are kept in: `--history-dir`, else `.apitest/runs`
-/// next to the project's config, else in the current directory; `None`
-/// with `--no-history`.
-fn history_dir(args: &Args, project: Option<&ProjectConfig>) -> Option<PathBuf> {
-    if args.no_history {
-        return None;
-    }
-
-    let default = || {
-        project
-            .map_or_else(PathBuf::new, |p| p.root.clone())
-            .join(".apitest/runs")
-    };
-    Some(args.history_dir.clone().unwrap_or_else(default))
 }
 
 /// Loads the project, the run configuration and the suites as `apitest run`
@@ -250,6 +286,23 @@ fn reloader(
     })
 }
 
+impl Args {
+    /// With `--cargo`: the cargo command and the UI's setup.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a current directory to fall back on.
+    fn cargo_ui(&self) -> Result<(Cargo, CargoUi)> {
+        let c = &self.cargo;
+        let mut parts = c.trailing.splitn(2, |a| a == "--");
+        let cargo_args = parts.next().unwrap_or_default().to_vec();
+        let test_args = parts.next().unwrap_or_default().to_vec();
+        let cargo = c.select.cargo(cargo_args, test_args);
+        let ui = CargoUi::new(&cargo, &self.history, self.watch, !self.no_mouse)?;
+        Ok((cargo, ui))
+    }
+}
+
 /// `apitest tui`: Rust suites under cargo with `--cargo` ([`run_cargo`]),
 /// else suite files ([`run_suites`]).
 ///
@@ -258,18 +311,7 @@ fn reloader(
 /// As those fail.
 pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     if args.cargo.on {
-        let c = &args.cargo;
-        let mut parts = c.trailing.splitn(2, |a| a == "--");
-        let cargo_args = parts.next().unwrap_or_default().to_vec();
-        let test_args = parts.next().unwrap_or_default().to_vec();
-        let mut cargo = Cargo::new(c.nextest, c.targets.clone(), cargo_args, test_args);
-        cargo.socket_dir.clone_from(&c.socket_dir);
-        let ui = CargoUi {
-            root: std::env::current_dir()?,
-            history: history_dir(&args, None),
-            watch: args.watch,
-            mouse: !args.no_mouse,
-        };
+        let (cargo, ui) = args.cargo_ui()?;
         run_cargo(cargo, ui).await
     } else {
         run_suites(args, redactor, color).await
@@ -291,7 +333,7 @@ pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> 
 async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     let load_profile = load_profile(&args.load)?;
     let (project, loaded) = load(&mut args, redactor)?;
-    let history = history_dir(&args, project.as_ref());
+    let history = args.history.dir(project.as_ref().map(|p| p.root.as_path()));
     let Loaded {
         suites,
         cfg,
@@ -364,6 +406,48 @@ pub(crate) struct CargoUi {
     pub(crate) watch: bool,
     /// Whether the UI takes the mouse.
     pub(crate) mouse: bool,
+}
+
+impl CargoUi {
+    /// The setup of a run of `cargo`: the root is the directory of its
+    /// `--manifest-path`, else the current one; runs are kept as `history`
+    /// says, by default under the root.
+    ///
+    /// # Errors
+    ///
+    /// Fails without `--manifest-path` and without a current directory.
+    pub(crate) fn new(cargo: &Cargo, history: &History, watch: bool, mouse: bool) -> Result<Self> {
+        let root = match manifest_path(&cargo.args) {
+            Some(m) => Path::new(m)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf(),
+            None => std::env::current_dir()?,
+        };
+        Ok(Self {
+            history: history.dir(Some(&root)),
+            root,
+            watch,
+            mouse,
+        })
+    }
+}
+
+/// The last `--manifest-path` of the cargo arguments `args`, as
+/// `--manifest-path P` or `--manifest-path=P`.
+fn manifest_path(args: &[String]) -> Option<&str> {
+    let mut found = None;
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--manifest-path" {
+            found = args.next().map(String::as_str).or(found);
+        } else if let Some(p) = a.strip_prefix("--manifest-path=") {
+            found = Some(p);
+        }
+    }
+
+    found
 }
 
 /// `apitest tui --cargo` and `cargo apitest`: no suites to load and no
@@ -501,46 +585,151 @@ mod tests {
         }
     }
 
-    /// The `--cargo` flags of a `tui` command line, or its parse error.
-    fn cargo(args: &[&str]) -> Result<super::CargoArgs, String> {
+    /// The arguments of a `tui` command line, or its parse error.
+    fn tui(args: &[&str]) -> Result<super::Args, String> {
         use clap::Parser as _;
 
         let line = ["apitest", "tui"].iter().chain(args);
         match crate::Cli::try_parse_from(line).map(|cli| cli.cmd) {
-            Ok(crate::Cmd::Tui(args)) => Ok(args.cargo),
+            Ok(crate::Cmd::Tui(args)) => Ok(args),
             Ok(_) => panic!("not a tui command"),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    /// `--cargo` takes test targets, nextest, a socket directory and
-    /// arguments for cargo and the test binaries after `--`; its flags need
-    /// it, and suite files, `--only` and `--tags` conflict with it.
+    /// `--cargo` takes cargo's selection as `cargo apitest` does, a socket
+    /// directory and arguments for cargo and the test binaries after `--`;
+    /// its flags need it, and suite files, `--only` and `--tags` conflict
+    /// with it.
     #[test]
     fn cargo_flags_parse_and_need_cargo() {
-        let c = cargo(&[
+        let args = tui(&[
             "--cargo",
             "--test",
             "api",
             "--nextest",
             "--socket-dir",
             "/s",
-            "--",
+            "-p",
+            "app",
             "--release",
+            "--",
+            "--workspace",
             "--",
             "--skip",
             "x",
         ])
         .unwrap();
-        assert!(c.on && c.nextest);
+        assert!(args.cargo.on);
+        let (c, _) = args.cargo_ui().unwrap();
+        assert_eq!(c.subcommand, ["nextest", "run"]);
         assert_eq!(c.targets, ["api"]);
         assert_eq!(c.socket_dir.as_deref(), Some(std::path::Path::new("/s")));
-        assert_eq!(c.trailing, ["--release", "--", "--skip", "x"]);
+        assert_eq!(
+            c.args,
+            [
+                "--package",
+                "app",
+                "--release",
+                "--workspace",
+                "--no-fail-fast"
+            ]
+        );
+        assert_eq!(c.test_args, ["--skip", "x"]);
 
-        assert!(cargo(&["--test", "api"]).is_err());
-        assert!(cargo(&["--socket-dir", "/s"]).is_err());
-        assert!(cargo(&["--cargo", "suite.rhai"]).is_err());
-        assert!(cargo(&["--cargo", "--only", "x"]).is_err());
+        for flags in [
+            &["--test", "api"][..],
+            &["--socket-dir", "/s"],
+            &["--manifest-path", "x/Cargo.toml"],
+            &["-p", "app"],
+            &["--release"],
+            &["--nextest"],
+        ] {
+            assert!(tui(flags).is_err(), "{flags:?} without --cargo");
+        }
+        assert!(tui(&["--cargo", "suite.rhai"]).is_err());
+        assert!(tui(&["--cargo", "--only", "x"]).is_err());
+    }
+
+    /// The flags for suite files and the Load tab are refused with
+    /// `--cargo`, which would ignore them; without it, they parse.
+    #[test]
+    fn cargo_refuses_the_flags_it_ignores() {
+        for flags in [
+            &["-c", "apitest.nova"][..],
+            &["-u", "http://x"],
+            &["--lockfile", "l"],
+            &["--no-drift-check"],
+            &["--against", "live"],
+            &["--against-spec", "a=b"],
+            &["-q"],
+            &["--interactive"],
+            &["--skip-interactive"],
+            &["--non-interactive"],
+            &["--var", "A=b"],
+            &["--env-file", ".env"],
+            &["--no-env-file"],
+            &["--redact", "x"],
+            &["--user-agent", "ua"],
+            &["--no-trace"],
+            &["--trace-format", "w3c"],
+            &["--vus", "2"],
+            &["--duration", "1s"],
+            &["--iterations", "3"],
+            &["--stages", "1s:1"],
+            &["--threshold", "http.p95 < 1s"],
+            &["--validate-every", "5"],
+            &["--max-parallel", "2"],
+            &["--tags", "@a"],
+        ] {
+            let with: Vec<&str> = ["--cargo"].iter().chain(flags).copied().collect();
+            let e = tui(&with).err();
+            assert!(
+                e.as_deref()
+                    .is_some_and(|e| e.contains("cannot be used with")),
+                "{flags:?} with --cargo: {e:?}"
+            );
+            assert!(tui(flags).is_ok(), "{flags:?} without --cargo");
+        }
+
+        let args = tui(&["--cargo", "--history-dir", "d", "--watch", "--no-mouse"]).unwrap();
+        let (_, ui) = args.cargo_ui().unwrap();
+        assert_eq!(ui.history.as_deref(), Some(std::path::Path::new("d")));
+        assert!(ui.watch && !ui.mouse);
+    }
+
+    /// `--manifest-path`, as a flag or after `--`, sets the root and the
+    /// default history location; `--history-dir` and `--no-history` win.
+    #[test]
+    fn the_manifest_path_sets_root_and_history() {
+        use std::path::Path;
+
+        for flags in [
+            &["--manifest-path", "x/Cargo.toml"][..],
+            &["--", "--manifest-path", "x/Cargo.toml"],
+            &["--", "--manifest-path=x/Cargo.toml"],
+        ] {
+            let with: Vec<&str> = ["--cargo"].iter().chain(flags).copied().collect();
+            let (_, ui) = tui(&with).unwrap().cargo_ui().unwrap();
+            assert_eq!(ui.root, Path::new("x"), "{flags:?}");
+            assert_eq!(
+                ui.history.as_deref(),
+                Some(Path::new("x/.apitest/runs")),
+                "{flags:?}"
+            );
+        }
+
+        let line = ["--cargo", "--manifest-path", "Cargo.toml", "--no-history"];
+        let (_, ui) = tui(&line).unwrap().cargo_ui().unwrap();
+        assert_eq!(ui.root, Path::new("."));
+        assert_eq!(ui.history, None);
+
+        let (_, ui) = tui(&["--cargo"]).unwrap().cargo_ui().unwrap();
+        assert_eq!(ui.root, std::env::current_dir().unwrap());
+        assert_eq!(
+            ui.history,
+            Some(std::env::current_dir().unwrap().join(".apitest/runs"))
+        );
     }
 
     /// Watch mode under `--cargo` watches `.rs` files and manifests, not

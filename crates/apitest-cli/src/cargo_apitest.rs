@@ -7,7 +7,7 @@
 //! when called directly.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -19,7 +19,7 @@ use apitest::Cancel;
 use apitest::SuiteReport;
 use apitest::events::{Event, RunOutcome};
 
-use crate::tui::{CargoUi, run_cargo};
+use crate::tui::{CargoUi, History, run_cargo};
 use crate::{ReportArgs, cancel_on_ctrl_c, execute, print_summary, use_color, write_reports};
 
 /// The command line of `cargo apitest`.
@@ -56,6 +56,12 @@ struct TuiArgs {
     /// What cargo runs.
     #[command(flatten)]
     select: Select,
+    /// The filter and the test binaries' arguments.
+    #[command(flatten)]
+    tests: TestArgs,
+    /// Where runs are kept.
+    #[command(flatten)]
+    history: History,
     /// Start in watch mode: rerun when a `.rs` file or `Cargo.toml` changes.
     #[arg(long)]
     watch: bool,
@@ -70,14 +76,18 @@ struct RunArgs {
     /// What cargo runs.
     #[command(flatten)]
     select: Select,
+    /// The filter and the test binaries' arguments.
+    #[command(flatten)]
+    tests: TestArgs,
     /// Report files to write.
     #[command(flatten)]
     reports: ReportArgs,
 }
 
-/// Cargo's selection, passed through to `cargo test` or `cargo nextest run`.
-#[derive(clap::Args)]
-struct Select {
+/// Cargo's selection, passed through to `cargo test` or `cargo nextest
+/// run`; shared by `cargo apitest` and `apitest tui --cargo`.
+#[derive(clap::Args, Clone)]
+pub(crate) struct Select {
     /// Package to test (repeatable).
     #[arg(short = 'p', long = "package", value_name = "SPEC")]
     packages: Vec<String>,
@@ -93,7 +103,8 @@ struct Select {
     /// Build in release mode.
     #[arg(long)]
     release: bool,
-    /// Path to Cargo.toml.
+    /// Path to Cargo.toml. Its directory is the root watch mode watches and
+    /// the runs are kept under.
     #[arg(long, value_name = "PATH")]
     manifest_path: Option<String>,
     /// Run under `cargo nextest run` instead of `cargo test`.
@@ -103,17 +114,25 @@ struct Select {
     /// Default: `$XDG_RUNTIME_DIR`, else `$TMPDIR`, else /tmp.
     #[arg(long, value_name = "DIR")]
     socket_dir: Option<PathBuf>,
-    /// Only run tests whose id contains this.
-    filter: Option<String>,
-    /// Arguments for the test binaries, after `--`.
-    #[arg(last = true, value_name = "TEST ARGS")]
-    test_args: Vec<String>,
 }
 
+/// The ids of [`Select`]'s arguments, for `apitest tui` to require
+/// `--cargo` with them.
+pub(crate) const SELECT_IDS: [&str; 8] = [
+    "packages",
+    "targets",
+    "features",
+    "all_features",
+    "release",
+    "manifest_path",
+    "nextest",
+    "socket_dir",
+];
+
 impl Select {
-    /// The cargo command: the flags go to cargo, the filter and the
-    /// arguments after `--` to the test binaries.
-    fn cargo(&self) -> Cargo {
+    /// The cargo command: the flags, then `extra`, go to cargo, and
+    /// `test_args` to the test binaries.
+    pub(crate) fn cargo(&self, extra: Vec<String>, test_args: Vec<String>) -> Cargo {
         let mut args = vec![];
         for p in &self.packages {
             args.extend(["--package".to_string(), p.clone()]);
@@ -130,23 +149,29 @@ impl Select {
         if let Some(m) = &self.manifest_path {
             args.extend(["--manifest-path".to_string(), m.clone()]);
         }
+        args.extend(extra);
 
-        let test_args = self.filter.iter().chain(&self.test_args).cloned().collect();
         let mut cargo = Cargo::new(self.nextest, self.targets.clone(), args, test_args);
         cargo.socket_dir.clone_from(&self.socket_dir);
         cargo
     }
+}
 
-    /// The crate's directory: the manifest's, else the current one.
-    fn root(&self) -> Result<PathBuf> {
-        match self.manifest_path.as_deref().map(Path::new) {
-            Some(m) => Ok(m
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."))
-                .to_path_buf()),
-            None => Ok(std::env::current_dir()?),
-        }
+/// The test binaries' arguments of `cargo apitest`, as `cargo test` takes
+/// them.
+#[derive(clap::Args)]
+struct TestArgs {
+    /// Only run tests whose id contains this.
+    filter: Option<String>,
+    /// Arguments for the test binaries, after `--`.
+    #[arg(last = true, value_name = "TEST ARGS")]
+    test_args: Vec<String>,
+}
+
+impl TestArgs {
+    /// The filter, then the arguments after `--`.
+    fn args(&self) -> Vec<String> {
+        self.filter.iter().chain(&self.test_args).cloned().collect()
     }
 }
 
@@ -176,6 +201,19 @@ pub fn main() -> ExitCode {
     })
 }
 
+impl TuiArgs {
+    /// The cargo command and the UI's setup.
+    ///
+    /// # Errors
+    ///
+    /// Fails without a current directory to fall back on.
+    fn ui(&self) -> Result<(Cargo, CargoUi)> {
+        let cargo = self.select.cargo(vec![], self.tests.args());
+        let ui = CargoUi::new(&cargo, &self.history, self.watch, !self.no_mouse)?;
+        Ok((cargo, ui))
+    }
+}
+
 /// `cargo apitest [tui]`: the UI of `apitest tui --cargo`.
 ///
 /// # Errors
@@ -183,15 +221,9 @@ pub fn main() -> ExitCode {
 /// Fails without a terminal or under a coding agent, pointing to `run`,
 /// and as [`run_cargo`] fails.
 async fn tui(args: TuiArgs) -> Result<bool> {
+    let (cargo, ui) = args.ui()?;
     crate::tui::preflight().context("`cargo apitest run` runs the suites without the TUI")?;
-    let root = args.select.root()?;
-    let ui = CargoUi {
-        history: Some(root.join(".apitest/runs")),
-        root,
-        watch: args.watch,
-        mouse: !args.no_mouse,
-    };
-    run_cargo(args.select.cargo(), ui).await
+    run_cargo(cargo, ui).await
 }
 
 /// `cargo apitest run`: runs cargo, merges the events of its test
@@ -207,7 +239,7 @@ async fn tui(args: TuiArgs) -> Result<bool> {
 /// output, which says which, goes to stderr), and when none connected:
 /// then nothing ran.
 async fn run(args: RunArgs) -> Result<bool> {
-    let cargo = args.select.cargo();
+    let cargo = args.select.cargo(vec![], args.tests.args());
     crate::tui::cargo::check_listener(cargo.socket_dir.clone())?;
     let cancel = Cancel::default();
     // A second Ctrl-C exits at once: its test processes must not outlive it.
@@ -283,7 +315,7 @@ mod tests {
         let line = ["cargo-apitest", "apitest", "run"].iter().chain(args);
         let line = strip(line.map(Into::into).collect());
         match Cli::try_parse_from(line).map(|cli| cli.cmd) {
-            Ok(Some(Cmd::Run(args))) => args.select.cargo(),
+            Ok(Some(Cmd::Run(args))) => args.select.cargo(vec![], args.tests.args()),
             Ok(_) => panic!("not a run command"),
             Err(e) => panic!("{e}"),
         }
@@ -352,5 +384,30 @@ mod tests {
         assert!(cli.cmd.is_none());
         assert_eq!(cli.tui.select.targets, ["api"]);
         assert!(cli.tui.watch);
+    }
+
+    /// `--manifest-path` sets the root and the default history location;
+    /// `--history-dir` and `--no-history` win.
+    #[test]
+    fn the_manifest_path_sets_root_and_history() {
+        use std::path::Path;
+
+        let ui = |args: &[&str]| {
+            let line = ["cargo-apitest", "apitest"].iter().chain(args);
+            let cli = Cli::try_parse_from(strip(line.map(Into::into).collect())).unwrap();
+            cli.tui.ui().unwrap().1
+        };
+        let u = ui(&["--manifest-path", "x/Cargo.toml", "filter"]);
+        assert_eq!(u.root, Path::new("x"));
+        assert_eq!(u.history.as_deref(), Some(Path::new("x/.apitest/runs")));
+
+        let u = ui(&["--manifest-path", "x/Cargo.toml", "--history-dir", "h"]);
+        assert_eq!(u.root, Path::new("x"));
+        assert_eq!(u.history.as_deref(), Some(Path::new("h")));
+
+        assert_eq!(ui(&["--no-history"]).history, None);
+        assert!(
+            Cli::try_parse_from(["cargo-apitest", "--no-history", "--history-dir", "h"]).is_err()
+        );
     }
 }
