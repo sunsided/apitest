@@ -8,12 +8,11 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
 use apitest::Cancel;
+use apitest::SuiteReport;
 use apitest::events::{Event, EventReceiver, EventSink, observe_run};
 use apitest::interactive::InteractivePolicy;
 use apitest::load::{LoadPlan, LoadReport, Scenario, run_load};
-use apitest::runner::{
-    RunConfig, RunFixtures, Selection, run_suite_in, selects_tests, skip_suite, update_lockfile,
-};
+use apitest::runner::{RunConfig, Selection, run_suites_reporting, update_lockfile};
 use apitest::suite::Suite;
 
 use crate::tui::cargo::{self, Cargo, Record};
@@ -26,8 +25,6 @@ pub(crate) type RunResult = Result<Done, JoinError>;
 /// What a run task ends with, besides its events.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Done {
-    /// The errors of the run fixtures' teardown, masked.
-    pub(crate) errors: Vec<String>,
     /// For a run that was to update the lockfile: whether it did, or why
     /// not, masked.
     pub(crate) lock: Option<String>,
@@ -215,38 +212,13 @@ impl Runner {
 }
 
 /// Runs `suites` under `cfg` between the run fixtures' setup and teardown,
-/// as `apitest run` does, and then updates the lockfile if `cfg` asks for
-/// it; a `partial` run is some of the loaded suites. Returns how it ended
-/// and whether the run passed.
+/// as `apitest run` does (the last suite's report carries their teardown
+/// failures), and then updates the lockfile if `cfg` asks for it; a
+/// `partial` run is some of the loaded suites. Returns how it ended and
+/// whether the run passed.
 async fn run_all(suites: &[Suite], cfg: &RunConfig, partial: bool) -> (Done, bool) {
-    let selected = suites.iter().any(|s| selects_tests(s, cfg));
-    let (setup, fixtures) = if selected {
-        match RunFixtures::setup(suites, cfg).await {
-            Ok(f) => (Ok(()), f),
-            Err(e) => (Err(e), RunFixtures::none()),
-        }
-    } else {
-        (Ok(()), RunFixtures::none())
-    };
-
-    let mut passed = setup.is_ok();
-    let mut reports = vec![];
-    for s in suites {
-        let report = match &setup {
-            Ok(()) => run_suite_in(s, cfg, &fixtures).await,
-            Err(e) => skip_suite(s, cfg, e),
-        };
-        passed &= report.passed();
-        reports.push(report);
-    }
-
-    let errors: Vec<String> = fixtures
-        .teardown()
-        .await
-        .iter()
-        .map(|e| cfg.redactor.redact(e))
-        .collect();
-    let passed = passed && errors.is_empty();
+    let (reports, _) = run_suites_reporting(suites, cfg, |_| {}).await;
+    let passed = reports.iter().all(SuiteReport::passed);
     let lock = cfg
         .update_lock
         .then(|| match update_lockfile(cfg, suites, &reports, partial) {
@@ -254,11 +226,7 @@ async fn run_all(suites: &[Suite], cfg: &RunConfig, partial: bool) -> (Done, boo
             Ok(Some(why)) => format!("lockfile not updated: {why}"),
             Err(e) => cfg.redactor.redact(&format!("lockfile not updated: {e:#}")),
         });
-    let done = Done {
-        errors,
-        lock,
-        cargo: None,
-    };
+    let done = Done { lock, cargo: None };
     (done, passed)
 }
 
@@ -347,6 +315,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A run fixture whose teardown fails fails the run: the last suite's
+    /// one `SuiteFinished` carries the error, and the run is failed.
+    #[tokio::test]
+    async fn a_failed_run_fixture_teardown_fails_the_last_suite() {
+        let fixture = Suite::new("a")
+            .fixture_with_teardown(
+                "db",
+                Scope::Run,
+                |_| async { Ok(1) },
+                |_| async { Err(anyhow::anyhow!("db gone")) },
+            )
+            .test("ok", |_cx| async { Ok(()) });
+        let other = Suite::new("b").test("ok", |_cx| async { Ok(()) });
+        let runner = Runner::new(vec![fixture, other], RunConfig::default());
+        let mut run = runner.start(Selection::All, None);
+        let mut finished = vec![];
+        let mut outcome = None;
+        while let Some(e) = run.rx.recv().await {
+            match e {
+                Event::SuiteFinished { report, .. } => finished.push(report),
+                Event::RunFinished { outcome: o, .. } => {
+                    outcome = Some(o);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(run.task.await.unwrap(), Done::default());
+        let names: Vec<&str> = finished.iter().map(|r| r.suite.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(finished[0].teardown_errors, Vec::<String>::new());
+        let errors = finished[1].teardown_errors.join("\n");
+        assert!(errors.contains("db gone"), "{errors}");
+        assert!(matches!(outcome, Some(RunOutcome::Failed)), "{outcome:?}");
     }
 
     /// A run that updates the lockfile writes nothing when a test failed,
