@@ -55,6 +55,7 @@ fn shown_value(v: &Var) -> String {
         State::Set => v.value.clone(),
         State::Empty => "(empty)".into(),
         State::Missing => "(missing)".into(),
+        State::Untrusted => "(untrusted command)".into(),
         State::Unreadable => "(not valid UTF-8)".into(),
     }
 }
@@ -167,6 +168,20 @@ mod tests {
         let token = app.env.vars.iter().find(|v| v.name == "API_TOKEN_APITEST");
         assert_eq!(token.map(|v| &v.state), Some(&State::Missing));
         assert_eq!(app.on_key(key('a')), Action::None);
+
+        let mut untrusted = cfg.clone();
+        untrusted.skipped_commands.insert(
+            "API_TOKEN_APITEST".into(),
+            apitest::runner::UNTRUSTED_COMMAND.into(),
+        );
+        let tab = EnvTab::check(&untrusted);
+        let token = tab
+            .vars
+            .iter()
+            .find(|v| v.name == "API_TOKEN_APITEST")
+            .unwrap();
+        assert_eq!(shown_value(token), "(untrusted command)");
+        assert!(tab.problem.unwrap().contains("run `apitest trust`"));
 
         app.checked(EnvTab::check(&cfg.var("API_TOKEN_APITEST", "t-123456")));
         assert_eq!(app.screen, Tab::Run);

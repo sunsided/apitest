@@ -46,7 +46,7 @@ pub use cancel::Cancel;
 use cancel::Cancelled;
 pub use run_fixtures::RunFixtures;
 pub use selection::Selection;
-pub use vars::{Requires, VarSource};
+pub use vars::{Requires, UNTRUSTED_COMMAND, VarSource};
 
 /// Run-wide settings.
 #[derive(Debug, Clone)]
@@ -67,6 +67,15 @@ pub struct RunConfig {
     pub env_file_origins: BTreeMap<String, Vec<PathBuf>>,
     /// Defaults (`vars:` in `apitest.nova`), used when no other source has the name.
     pub var_defaults: BTreeMap<String, String>,
+    /// Values of `vars:` commands (see
+    /// [`ProjectConfig::var_commands`](crate::config::ProjectConfig::var_commands)),
+    /// at the level of [`RunConfig::var_defaults`]. Secrets: kept out of the
+    /// run's fingerprint and the history.
+    pub command_vars: BTreeMap<String, String>,
+    /// `vars:` commands that were not run, with why: not trusted (yet,
+    /// [`UNTRUSTED_COMMAND`]), or not
+    /// runnable. The variable counts as missing, with that reason.
+    pub skipped_commands: BTreeMap<String, String>,
     /// Variables the project needs (`requires:` in `apitest.nova`), checked
     /// with the others before a run ([`RunConfig::check_variables`]).
     pub requires: Requires,
@@ -157,6 +166,8 @@ impl Default for RunConfig {
             env_file_vars: BTreeMap::new(),
             env_file_origins: BTreeMap::new(),
             var_defaults: BTreeMap::new(),
+            command_vars: BTreeMap::new(),
+            skipped_commands: BTreeMap::new(),
             requires: Requires::default(),
             suite_requires: BTreeMap::new(),
             redactor: crate::redact::Redactor::default(),

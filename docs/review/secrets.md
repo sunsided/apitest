@@ -1,6 +1,6 @@
 ---
 title: Variables and secrets
-applyTo: "crates/apitest/src/redact.rs,crates/apitest/src/dotenv.rs,crates/apitest/src/runner/vars.rs,crates/apitest/src/auth.rs,crates/apitest/src/call.rs,crates/apitest/src/call/**,crates/apitest/src/dsl/actor.rs,crates/apitest/src/report.rs,crates/apitest/src/report/**,crates/apitest/src/context.rs,crates/apitest/src/script/**,crates/apitest/src/cucumber/world.rs,crates/apitest/src/cucumber/builtin.rs,crates/apitest-cli/src/lib.rs,crates/apitest-cli/src/vars.rs,crates/apitest-cli/src/call.rs,crates/apitest-cli/src/call/**,crates/apitest-cli/src/tui/call_tab.rs,crates/apitest-cli/src/tui/call_tab/**,crates/apitest-cli/src/tui/ui/call.rs"
+applyTo: "crates/apitest/src/redact.rs,crates/apitest/src/dotenv.rs,crates/apitest/src/runner/vars.rs,crates/apitest/src/auth.rs,crates/apitest/src/call.rs,crates/apitest/src/call/**,crates/apitest/src/dsl/actor.rs,crates/apitest/src/report.rs,crates/apitest/src/report/**,crates/apitest/src/context.rs,crates/apitest/src/script/**,crates/apitest/src/cucumber/world.rs,crates/apitest/src/cucumber/builtin.rs,crates/apitest-cli/src/lib.rs,crates/apitest-cli/src/vars.rs,crates/apitest-cli/src/command_vars.rs,crates/apitest-cli/src/trust.rs,crates/apitest-cli/src/call.rs,crates/apitest-cli/src/call/**,crates/apitest-cli/src/tui/call_tab.rs,crates/apitest-cli/src/tui/call_tab/**,crates/apitest-cli/src/tui/ui/call.rs"
 summary: Secrets never reach output unmasked, errors never quote templates or .env content, the process environment is only read.
 ---
 
@@ -20,6 +20,11 @@ summary: Secrets never reach output unmasked, errors never quote templates or .e
   `RunConfig::env_file_vars`; never call `std::env::set_var` (it is `unsafe` in edition 2024).
 - The lookup order is `--var`, the environment, `.env` files, `vars:`. A change to it, or to
   the up-front `check_variables`, updates the README section on variables.
+- `vars:` commands run only when trusted (`crates/apitest-cli/src/trust.rs`): the trust
+  hash covers the argv, the project directory, the resolved program (the file that runs)
+  and the files the command names; prompts show names and argv escaped. Their
+  output is a secret: registered with the redactor, never in reports, history or the
+  run fingerprint (`RunConfig::command_vars` stays out of it).
 - `.env` parsing and redaction handle untrusted input: keep the property tests in
   `tests/it/props.rs` (no registered secret survives, redaction is idempotent, errors quote
   no value) and the `dotenv` fuzz target passing.

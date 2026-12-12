@@ -10,6 +10,9 @@
 //! test_timeout: @duration("30s")
 //! vars:                       # defaults; --var, the environment and .env files win
 //!   API_USER: demo
+//!   API_TOKEN:                # a command's stdout, once `apitest trust` allowed it
+//!     command: ["./scripts/mint-token", "--audience", "api"]
+//!     ttl: @duration("10m")
 //! env_files: [.env, .env.ci]  # default: .env and .env.local, if they exist
 //! redact:                     # regexes masked in logs, errors and reports
 //!   - "cust-[0-9]+"
@@ -147,6 +150,54 @@ impl SuiteEntry {
     }
 }
 
+/// A variable set from a command's output (`vars: { NAME: { command: [...] } }`).
+/// The command runs without a shell in [`ProjectConfig::root`], and only once
+/// the person trusted it; `apitest` does that, the library never runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VarCommand {
+    /// Program and arguments; never empty once parsed.
+    pub command: Vec<String>,
+    /// How long a fetched value stays fresh. `None`: once per process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<NovaDuration>,
+    /// How long the command may run. `None`: the caller's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<NovaDuration>,
+}
+
+/// One entry of `vars:`: a value, or a command that prints it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VarEntry {
+    /// A plain value.
+    Value(String),
+    /// A command whose output is the value.
+    Command(VarCommand),
+}
+
+/// The plain values of `vars:`, without the commands, which
+/// [`ProjectConfig::parse`] reads into [`ProjectConfig::var_commands`].
+fn plain_vars<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let all = BTreeMap::<String, VarEntry>::deserialize(d)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            VarEntry::Value(v) => Some((k, v)),
+            VarEntry::Command(_) => None,
+        })
+        .collect())
+}
+
+/// The commands of `vars:` (see [`ProjectConfig::var_commands`]).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CommandVars {
+    /// Every entry of `vars:`.
+    vars: BTreeMap<String, VarEntry>,
+}
+
 /// What the contract drift check compares the pins against (`drift:`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -241,8 +292,16 @@ pub struct ProjectConfig {
     /// Time limit for one fixture setup or teardown hook.
     pub hook_timeout: Option<NovaDuration>,
     /// Defaults for variables; `--var`, the environment and `.env` files win
-    /// (see [`RunConfig::lookup`]).
+    /// (see [`RunConfig::lookup`]). The commands of `vars:` are in
+    /// [`ProjectConfig::var_commands`].
+    #[serde(deserialize_with = "plain_vars")]
     pub vars: BTreeMap<String, String>,
+    /// Variables of `vars:` whose value is a command's output, at the same
+    /// level as [`ProjectConfig::vars`]. Not applied by
+    /// [`ProjectConfig::apply`]: the caller runs trusted ones into
+    /// [`RunConfig::command_vars`].
+    #[serde(skip)]
+    pub var_commands: BTreeMap<String, VarCommand>,
     /// `.env` files to read, relative to [`ProjectConfig::root`]; later files
     /// win. `None` reads [`DEFAULT_ENV_FILES`](crate::dotenv::DEFAULT_ENV_FILES)
     /// if they exist; listed files must exist.
@@ -316,9 +375,31 @@ impl ProjectConfig {
     ///
     /// Fails when `text` is not valid NOVA or does not match the schema; the
     /// message lists every issue with its path. Also fails when a drift target
-    /// uses a reserved name (`live`, `all`).
+    /// uses a reserved name (`live`, `all`), or a `vars:` command is empty or
+    /// has a control character in its name or arguments.
     pub fn parse(text: &str, what: &str) -> Result<ProjectConfig> {
-        let cfg: ProjectConfig = from_nova(&as_current_schema(text), CONFIG_SCHEMA, what)?;
+        let text = as_current_schema(text);
+        let mut cfg: ProjectConfig = from_nova(&text, CONFIG_SCHEMA, what)?;
+        let commands: CommandVars = from_nova(&text, CONFIG_SCHEMA, what)?;
+        for (name, entry) in commands.vars {
+            if let VarEntry::Command(c) = entry {
+                if c.command.is_empty() {
+                    bail!("{what}: vars.{name}.command needs a program");
+                }
+
+                // Shown when asking for trust: nothing in it may hide or fake a line.
+                if name
+                    .chars()
+                    .chain(c.command.concat().chars())
+                    .any(char::is_control)
+                {
+                    bail!("{what}: vars.{name:?}: control characters are not allowed in a command");
+                }
+
+                cfg.var_commands.insert(name, c);
+            }
+        }
+
         if let Some(name) = cfg
             .drift
             .targets
@@ -704,6 +785,38 @@ auth:
             ))
             .unwrap();
         assert_eq!(merged.drift_targets["prod"].specs.len(), 2);
+    }
+
+    /// A `vars:` entry is a value or a command; commands are kept apart and
+    /// never become defaults, and an empty one is refused.
+    #[test]
+    fn vars_take_commands() {
+        let cfg = ProjectConfig::parse(
+            "vars:\n  A: plain\n  TOKEN:\n    command: [\"./mint\", \"--aud\", \"api\"]\n    ttl: @duration(\"10m\")\n    timeout: @duration(\"5s\")\n  B:\n    command: [echo]\n",
+            "apitest.nova",
+        )
+        .unwrap();
+        assert_eq!(cfg.vars.len(), 1);
+        assert_eq!(cfg.vars["A"], "plain");
+        let token = &cfg.var_commands["TOKEN"];
+        assert_eq!(token.command, ["./mint", "--aud", "api"]);
+        assert_eq!(token.ttl, Some(NovaDuration(Duration::from_secs(600))));
+        assert_eq!(token.timeout, Some(NovaDuration(Duration::from_secs(5))));
+        assert_eq!(cfg.var_commands["B"].ttl, None);
+
+        let run = cfg.apply(RunConfig::default()).unwrap();
+        assert!(!run.var_defaults.contains_key("TOKEN"));
+        assert!(run.command_vars.is_empty());
+
+        let empty = ProjectConfig::parse("vars:\n  T: { command: [] }\n", "apitest.nova");
+        assert!(format!("{:#}", empty.unwrap_err()).contains("vars.T.command"));
+
+        let escape = "vars:\n  T: { command: [\"echo\", \"\\u001b[2Jok\"] }\n";
+        let e = format!(
+            "{:#}",
+            ProjectConfig::parse(escape, "apitest.nova").unwrap_err()
+        );
+        assert!(e.contains("control characters are not allowed"), "{e}");
     }
 
     #[test]

@@ -36,13 +36,14 @@ anyhow.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 clap = { version = "4.6", features = ["derive"] }
+# Replacing files whole (the trust file, suite files saved from the TUI).
+tempfile = "3"
 # The TUI's dependencies, behind the `tui` feature.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"], optional = true }
 hdrhistogram = { version = "7.6", default-features = false, optional = true }
 notify = { version = "8", optional = true }
 ratatui = { version = "0.30", optional = true }
 serde = { workspace = true, optional = true }
-tempfile = { version = "3", optional = true }
 unicode-width = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -59,7 +60,6 @@ tui = [
     "dep:ratatui",
     "dep:rustix",
     "dep:serde",
-    "dep:tempfile",
     "dep:unicode-width",
     "tokio/process",
     "tokio/io-util",

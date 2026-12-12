@@ -2,7 +2,7 @@
 //! value comes from, and the result of the variable check that gates runs.
 
 use apitest::redact::{MASK, is_secret_name};
-use apitest::runner::{RunConfig, VarSource};
+use apitest::runner::{RunConfig, UNTRUSTED_COMMAND, VarSource};
 
 /// What a variable's value is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub(crate) enum State {
     Empty,
     /// Not set by any source.
     Missing,
+    /// Its `vars:` command was not run: the person has not trusted it.
+    Untrusted,
     /// The environment has it, but not as valid UTF-8.
     Unreadable,
 }
@@ -73,10 +75,15 @@ fn var(cfg: &RunConfig, name: String, secret: bool) -> Var {
             let v = if masked { MASK.to_string() } else { v };
             (v, State::Set)
         }
+        Ok(None)
+            if cfg.skipped_commands.get(&name).map(String::as_str) == Some(UNTRUSTED_COMMAND) =>
+        {
+            (String::new(), State::Untrusted)
+        }
         Ok(None) => (String::new(), State::Missing),
         Err(_) => (String::new(), State::Unreadable),
     };
-    if state == State::Missing {
+    if matches!(state, State::Missing | State::Untrusted) {
         sources.clear();
     }
 
@@ -149,5 +156,18 @@ mod tests {
         let below = VarSource::EnvFile(Some(cwd.join("conf/.env")));
         assert_eq!(shown(&below), Path::new("conf/.env").display().to_string());
         assert_eq!(shown(&VarSource::Env), "environment");
+    }
+
+    /// A trusted command's value, as `apitest tui` resolves it into
+    /// `command_vars`, shows masked with its source, whatever its name.
+    #[test]
+    fn command_values_are_masked_with_their_source() {
+        let mut cfg = RunConfig::default();
+        cfg.command_vars.insert("PLAIN_NAME".into(), "ab".into());
+        let tab = EnvTab::check(&cfg);
+        let v = tab.vars.iter().find(|v| v.name == "PLAIN_NAME").unwrap();
+        assert_eq!(v.value, MASK);
+        assert_eq!(v.state, State::Set);
+        assert_eq!(v.sources, ["vars: command"]);
     }
 }
