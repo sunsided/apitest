@@ -146,7 +146,8 @@ fn older_trust_file_asks_for_trust_again() {
 fn trust_help_says_scripts_are_not_pinned() {
     let (p, config) = project();
     let o = apitest(p.path(), config.path(), &["trust", "--help"], &[]);
-    let out = text(&o);
+    // Clap wraps the help to the terminal width.
+    let out = text(&o).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         out.contains("Scripts and programs the commands call are not pinned"),
         "{out}"
