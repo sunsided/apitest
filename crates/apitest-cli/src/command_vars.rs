@@ -20,7 +20,7 @@ use apitest::config::{ProjectConfig, VarCommand};
 use apitest::redact::Redactor;
 use apitest::runner::RunConfig;
 
-use crate::trust::{Trusted, argv, project_root};
+use crate::trust::{Pin, Trusted, argv, project_root, shown};
 
 /// How long a command may run without `timeout:`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,16 +91,21 @@ fn resolve_with(
             continue;
         }
 
-        if !trusted.allows(root, command) {
-            cfg.untrusted_commands.insert(name.clone());
-            if !cfg.requires.vars.contains(name) {
-                cfg.requires.vars.push(name.clone());
+        // Resolved and hashed once: what runs is what was checked.
+        let pin = match Pin::of(root, &command.command) {
+            Ok(pin) if trusted.allows(&pin) => pin,
+            Err(e) if trusted.all => return Err(e.context(format!("variable {}", shown(name)))),
+            _ => {
+                cfg.untrusted_commands.insert(name.clone());
+                if !cfg.requires.vars.contains(name) {
+                    cfg.requires.vars.push(name.clone());
+                }
+
+                continue;
             }
+        };
 
-            continue;
-        }
-
-        let value = fetch(name, command, root, &cfg.redactor)?;
+        let value = fetch(name, command, &pin, root, &cfg.redactor)?;
         cfg.command_vars.insert(name.clone(), value);
     }
 
@@ -138,34 +143,44 @@ fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -
             .collect()
     };
     for (name, command, root) in expired {
-        if !trust(&root)?.allows(&root, &command) {
-            cfg.command_vars.remove(&name);
-            cfg.untrusted_commands.insert(name.clone());
-            continue;
-        }
+        let trusted = trust(&root)?;
+        let pin = match Pin::of(&root, &command.command) {
+            Ok(pin) if trusted.allows(&pin) => pin,
+            _ => {
+                cfg.command_vars.remove(&name);
+                cfg.untrusted_commands.insert(name.clone());
+                continue;
+            }
+        };
 
-        let value = fetch(&name, &command, &root, &cfg.redactor)?;
+        let value = fetch(&name, &command, &pin, &root, &cfg.redactor)?;
         cfg.command_vars.insert(name, value);
     }
 
     Ok(())
 }
 
-/// The value of variable `name` from `command` run in `root`: the one fetched
+/// The value of variable `name` from `command`, run as `pin` says in `root`: the one fetched
 /// before in this process, while it is the same command and not expired, else
 /// a new one. Either way registered with `redactor`.
 ///
 /// # Errors
 ///
 /// As [`run`].
-fn fetch(name: &str, command: &VarCommand, root: &Path, redactor: &Redactor) -> Result<String> {
+fn fetch(
+    name: &str,
+    command: &VarCommand,
+    pin: &Pin,
+    root: &Path,
+    redactor: &Redactor,
+) -> Result<String> {
     let mut fetched = FETCHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let value = match fetched.get(name) {
         Some(f) if f.command == *command && f.root == root && !f.expired() => f.value.clone(),
         _ => {
-            let value = run(name, command, root, redactor)?;
+            let value = run(name, command, &pin.program, root, redactor)?;
             let entry = Fetched {
                 command: command.clone(),
                 root: root.to_path_buf(),
@@ -180,29 +195,26 @@ fn fetch(name: &str, command: &VarCommand, root: &Path, redactor: &Redactor) -> 
     Ok(value)
 }
 
-/// Runs `command` for variable `name` in `root`, without a shell and without
-/// input, and returns its stdout, trimmed. A program given with a path is
-/// relative to `root`; a bare name is looked up in `PATH`.
+/// Runs `command` for variable `name` in `root` as `program` (its first
+/// element, already resolved by [`Pin::of`]), without a shell and without
+/// input, and returns its stdout, trimmed.
 ///
 /// # Errors
 ///
 /// Fails, naming the variable, when the command can't start, exits non-zero
 /// (with its stderr, masked by `redactor` and cut short), runs longer than
 /// its timeout, or prints something that is not UTF-8.
-fn run(name: &str, command: &VarCommand, root: &Path, redactor: &Redactor) -> Result<String> {
+fn run(
+    name: &str,
+    command: &VarCommand,
+    program: &Path,
+    root: &Path,
+    redactor: &Redactor,
+) -> Result<String> {
+    let name = shown(name);
     let shown = argv(&command.command);
-    let (program, args) = command
-        .command
-        .split_first()
-        .ok_or_else(|| anyhow!("variable {name}: the command is empty"))?;
-    // Relative to the project, not to wherever apitest was started.
-    let program = if program.contains(['/', '\\']) {
-        root.join(program)
-    } else {
-        PathBuf::from(program)
-    };
     let mut child = Command::new(program)
-        .args(args)
+        .args(command.command.iter().skip(1))
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

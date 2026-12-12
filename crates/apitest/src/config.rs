@@ -375,7 +375,8 @@ impl ProjectConfig {
     ///
     /// Fails when `text` is not valid NOVA or does not match the schema; the
     /// message lists every issue with its path. Also fails when a drift target
-    /// uses a reserved name (`live`, `all`), or a `vars:` command is empty.
+    /// uses a reserved name (`live`, `all`), or a `vars:` command is empty or
+    /// has a control character in its name or arguments.
     pub fn parse(text: &str, what: &str) -> Result<ProjectConfig> {
         let text = as_current_schema(text);
         let mut cfg: ProjectConfig = from_nova(&text, CONFIG_SCHEMA, what)?;
@@ -384,6 +385,15 @@ impl ProjectConfig {
             if let VarEntry::Command(c) = entry {
                 if c.command.is_empty() {
                     bail!("{what}: vars.{name}.command needs a program");
+                }
+
+                // Shown when asking for trust: nothing in it may hide or fake a line.
+                if name
+                    .chars()
+                    .chain(c.command.concat().chars())
+                    .any(char::is_control)
+                {
+                    bail!("{what}: vars.{name:?}: control characters are not allowed in a command");
                 }
 
                 cfg.var_commands.insert(name, c);
@@ -800,6 +810,13 @@ auth:
 
         let empty = ProjectConfig::parse("vars:\n  T: { command: [] }\n", "apitest.nova");
         assert!(format!("{:#}", empty.unwrap_err()).contains("vars.T.command"));
+
+        let escape = "vars:\n  T: { command: [\"echo\", \"\\u001b[2Jok\"] }\n";
+        let e = format!(
+            "{:#}",
+            ProjectConfig::parse(escape, "apitest.nova").unwrap_err()
+        );
+        assert!(e.contains("control characters are not allowed"), "{e}");
     }
 
     #[test]

@@ -102,3 +102,18 @@ fn exported_variable_overrides_the_command() {
     assert!(out.contains("token=from-env"), "{out}");
     assert!(!p.path().join("ran").exists());
 }
+
+/// `apitest call` ignores `requires:`, so an untrusted command's variable is
+/// only missing there: the call goes on (and fails to connect).
+#[test]
+fn call_is_not_stopped_by_an_untrusted_command() {
+    let (p, config) = project();
+    let nova = std::fs::read_to_string(p.path().join("apitest.nova")).unwrap();
+    let nova = format!("{nova}services:\n  hub: http://127.0.0.1:9\n");
+    std::fs::write(p.path().join("apitest.nova"), nova).unwrap();
+    let o = apitest(p.path(), config.path(), &["call", "hub", "GET", "/"], &[]);
+    let out = text(&o);
+    assert!(!out.contains("untrusted command"), "{out}");
+    assert!(!out.contains("missing required"), "{out}");
+    assert!(!p.path().join("ran").exists());
+}
