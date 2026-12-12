@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/sunsided/apitest/compare/v0.2.1...v0.2.2) - 2026-12-12
+
+### Changed
+
+- Pin only command lines when trusting vars: commands ([#233](https://github.com/sunsided/apitest/pull/233))
+- Take a variable from a command's output, behind a trust step ([#229](https://github.com/sunsided/apitest/pull/229))
+- Rerun a selection of tests under --cargo in one cargo invocation ([#227](https://github.com/sunsided/apitest/pull/227))
+- Use one run loop so a failed run-fixture teardown fails every report ([#226](https://github.com/sunsided/apitest/pull/226))
+- Share cargo's selection flags between tui --cargo and cargo apitest ([#224](https://github.com/sunsided/apitest/pull/224))
+- Write the harness lockfile before the last SuiteFinished ([#234](https://github.com/sunsided/apitest/pull/234))
+
 ## [0.2.1](https://github.com/sunsided/apitest/compare/v0.2.0...v0.2.1) - 2026-12-11
 
 ### Changed
