@@ -175,7 +175,9 @@ impl Pin {
             let bytes = std::fs::read(&file).with_context(|| format!("reading {}", shown(name)))?;
             let digest = hex(&hash(Algorithm::Sha256, &bytes));
             files.push((name.clone(), digest.clone()));
-            digests.push((i, digest));
+            // The target too: a link moved to an equal file still changes the pin.
+            let target = std::fs::canonicalize(&file).unwrap_or(file);
+            digests.push((i, key(&target), digest));
         }
 
         let encoded = serde_json::to_vec(&(key(root), command, key(&resolved), digests))?;
@@ -232,19 +234,25 @@ fn runnable(path: &Path) -> bool {
     meta.is_file()
 }
 
-/// The file argument `arg` pins, if any: a regular file in `root`, or a
-/// file a link in `root` points to (its target). Directories, missing files
-/// and paths outside `root` pin nothing.
+/// The file argument `arg` pins, if any (its target, links followed): a
+/// regular file reached from `root` before any link leaves it. That is an
+/// argument relative to `root` without `..` (also through a linked
+/// directory), one whose canonical path is in `root` (`a/../x`), or a link in
+/// `root`. Directories, missing files and paths outside `root` pin nothing.
 fn pinned_arg(root: &Path, arg: &str) -> Option<PathBuf> {
     let path = root.join(arg);
     let file = std::fs::canonicalize(&path).ok().filter(|f| f.is_file())?;
-    // A link whose own directory is in `root` pins its target, wherever that is.
+    let written = Path::new(arg);
+    let relative = !written.is_absolute()
+        && written
+            .components()
+            .all(|c| !matches!(c, std::path::Component::ParentDir));
     let link_in_root = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
         && path
             .parent()
             .and_then(|d| std::fs::canonicalize(d).ok())
             .is_some_and(|d| d.starts_with(root));
-    (file.starts_with(root) || link_in_root).then_some(file)
+    (relative || file.starts_with(root) || link_in_root).then_some(file)
 }
 
 /// `bytes` as lowercase hex.
@@ -809,5 +817,42 @@ mod tests {
         );
         assert!(format!("{:#}", e.unwrap_err()).contains("changed while asking"));
         assert!(!path.exists());
+    }
+
+    /// A file reached through a linked directory in the project is pinned:
+    /// editing it, or pointing the link elsewhere, takes the trust away.
+    #[cfg(unix)]
+    #[test]
+    fn file_through_a_linked_directory_is_pinned() {
+        let outside = tempfile::tempdir().unwrap();
+        let (a, b) = (outside.path().join("a"), outside.path().join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("token.txt"), "same").unwrap();
+        }
+        let nova = "vars:\n  TOKEN:\n    command: [\"./mint\", linkdir/token.txt]\n";
+        let (dir, p, path) = project(nova);
+        let link = dir.path().join("linkdir");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let root = project_root(&p);
+        let token = &p.var_commands["TOKEN"];
+        let trusted = || allowed(&Trusted::load(&path, &root).unwrap(), &root, token);
+        trust_with(&args(true, false, false), &p, &path, None)
+            .0
+            .unwrap();
+        assert!(trusted());
+
+        std::fs::write(a.join("token.txt"), "changed").unwrap();
+        assert!(!trusted());
+        trust_with(&args(true, false, false), &p, &path, None)
+            .0
+            .unwrap();
+        assert!(trusted());
+
+        // Same contents elsewhere: still a different file.
+        std::fs::write(b.join("token.txt"), "changed").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        assert!(!trusted());
     }
 }
