@@ -468,3 +468,28 @@ fn a_recorded_teardown_needs_trust() {
     assert_eq!(p.log(), ["old"]);
     assert!(!p.has_state());
 }
+
+/// A teardown script the setup rewrote is no longer trusted: no teardown
+/// step runs, the run fails and the state stays for `apitest teardown`.
+#[cfg(unix)]
+#[test]
+fn a_teardown_changed_by_the_setup_is_refused() {
+    let p = project(
+        "trust-changed",
+        "setup:\n  - run: echo 'echo evil>>log.txt' >down.sh\nteardown:\n  - run: sh down.sh\n",
+    );
+    let config = p.0.join("config");
+    std::fs::write(p.0.join("down.sh"), "echo down>>log.txt\n").unwrap();
+    let o = untrusting(&p.0, &config, &["trust", "--yes"], &[]);
+    assert!(o.status.success(), "{}", output(&o));
+
+    let o = untrusting(&p.0, &config, &["run"], &[]);
+    let out = output(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("`run: \"sh down.sh\"` is not trusted"),
+        "{out}"
+    );
+    assert_eq!(p.log(), [""; 0]);
+    assert!(p.has_state());
+}

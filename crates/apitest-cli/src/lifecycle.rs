@@ -187,6 +187,9 @@ impl Session<'_> {
             return Err(e);
         }
 
+        // Again: cleaning up after an aborted run may have changed a pinned file.
+        self.check_trust(&self.project.setup, cfg)?;
+
         for step in &self.project.setup {
             let shown = cfg.redactor.redact(&step.to_string());
             eprintln!("setup: {shown}");
@@ -201,8 +204,9 @@ impl Session<'_> {
     /// Ends the run: tears down what it owns and forgets the state, or with
     /// `keep` leaves both for later runs and `apitest teardown`.
     ///
-    /// Returns `false` if a teardown step failed; the state then stays, so
-    /// the next start tries again.
+    /// Returns `false` if a teardown step failed, or one is no longer
+    /// trusted (none then runs); the state then stays, so the next start or
+    /// `apitest teardown` tries again.
     pub(crate) async fn end(self, cfg: &RunConfig, keep: bool) -> bool {
         if !self.owns {
             return true;
@@ -214,6 +218,10 @@ impl Session<'_> {
         };
         let done = if keep {
             self.dir.write(&kept)
+        } else if let Err(e) = self.check_trust(&self.project.teardown, cfg) {
+            // The setup or the run may have changed a pinned file: run none, keep the state.
+            eprintln!("teardown: {e:#}");
+            return false;
         } else if self.teardown(&self.project.teardown, cfg).await {
             self.dir.clear()
         } else {
@@ -271,8 +279,9 @@ impl Session<'_> {
     /// Refuses unless every `run:` line of `steps` is trusted, as it is now:
     /// its string and the files its words name.
     ///
-    /// Checked once, before the first step: a step may well change a file
-    /// another one names (a teardown that removes what the setup wrote).
+    /// Checked before the first step, before the setup and again before
+    /// the teardown: a file a step names that changed since (rewritten by
+    /// the setup, say) fails closed.
     ///
     /// # Errors
     ///
@@ -288,14 +297,14 @@ impl Session<'_> {
 
         let root = project_root(self.project);
         for line in steps.into_iter().filter_map(|s| s.run.as_ref()) {
-            let why = match Pin::of_shell(&root, line) {
+            let why = match Pin::of_shell(self.project, &root, line) {
                 Ok(pin) if self.trusted.allows(&pin) => continue,
                 Ok(_) => "is not trusted".to_string(),
                 Err(e) => format!("can't be trusted: {e:#}"),
             };
             let step = cfg.redactor.redact(&format!("run: {}", shown(line)));
             bail!(
-                "the step `{step}` {why}; nothing ran. Check the steps with `apitest trust`, which \
+                "the step `{step}` {why}; no step ran. Check the steps with `apitest trust`, which \
                  asks to trust them (in CI set {TRUST_ENV}=1)"
             );
         }
