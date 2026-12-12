@@ -1424,7 +1424,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 Two composite actions in this repository, released with the same `v0.x.y` tags as the binaries (available from the first release after v0.2.1):
 
 - [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner on every run (there is no cache), checks its build provenance with `gh attestation verify` (built by this repository's release workflow from that tag) and puts `apitest` and `cargo-apitest` on `PATH`.
-- [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary, optionally posts it as a PR comment, and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
+- [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
 
 `version` defaults to the action's own tag, else `latest`. When you pin the action by commit SHA, set `version` as well.
 
@@ -1448,26 +1448,13 @@ jobs:
             API_PASS=${{ secrets.API_PASS }}
 ```
 
-With a PR comment, which is created once and updated on later runs, and the reports kept as an artifact:
+With the reports kept as an artifact:
 
 ```yaml
-on: pull_request
-
-jobs:
-  api:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@<sha> # v6
-        with:
-          persist-credentials: false
       - id: apitest
         uses: sunsided/apitest@<sha> # v0.x.y
         with:
           version: v0.x.y
-          comment: true
           only: |
             invoices
           tags: '@smoke'
@@ -1480,11 +1467,9 @@ jobs:
             ${{ steps.apitest.outputs.html }}
 ```
 
-Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line), `token` and `comment-author`. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
+Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line) and `token`. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
 
-The token is not in the environment of the step that runs the suites. Steps of one job still share the runner, so `comment: true` is allowed on `pull_request` events only, where the token is scoped to the PR; any other event fails before a suite runs. On a PR from a fork that token is read-only, and posting fails with a warning. Only the comment by `comment-author` (default `github-actions[bot]`) that carries the action's marker is updated.
-
-For fork PRs, keep the test workflow read-only, upload the report, and post it from a separate `workflow_run` workflow that runs no PR code:
+The action does not post PR comments itself. Steps of one job share the runner, so a write token in any step after the suites would be reachable from the code under test. To comment on a PR, also from forks, keep the test workflow read-only, upload the report, and post it from a separate `workflow_run` workflow that runs no PR code:
 
 ```yaml
 # In the test workflow (named "API tests"), after the apitest step:

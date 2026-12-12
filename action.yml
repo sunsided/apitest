@@ -1,5 +1,5 @@
 name: apitest
-description: Run apitest suites, write the report to the job summary and optionally a PR comment.
+description: Run apitest suites and write the report to the job summary.
 author: Markus Mayer
 branding:
   icon: check-circle
@@ -46,23 +46,10 @@ inputs:
       toolchain; files, only, tags, vars and env-files do not apply (use args).
     required: false
     default: 'false'
-  comment:
-    description: >-
-      Post the report as a PR comment, updated in place on later runs. Only on `pull_request`
-      events (anything else fails before any suite runs); needs `pull-requests: write`. On a
-      fork PR the token is read-only and posting fails with a warning.
-    required: false
-    default: 'false'
-  comment-author:
-    description: >-
-      Login the PR comment is posted as; only its comment with the marker is updated. Set it when
-      `token` is not the default `GITHUB_TOKEN`.
-    required: false
-    default: github-actions[bot]
   token:
     description: >-
-      Token for the GitHub CLI (download, attestation check, PR comment). It is not in the
-      environment of the step that runs the suites.
+      Token for the GitHub CLI (download and attestation check). It is not in the environment
+      of the step that runs the suites.
     required: false
     default: ${{ github.token }}
 
@@ -97,11 +84,8 @@ runs:
         APITEST_VERSION: ${{ inputs.version }}
         ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ inputs.token }}
-    - if: inputs.comment == 'true'
-      shell: bash
-      run: bash "$GITHUB_ACTION_PATH/scripts/action-comment.sh" check
-    # Created before the suites run, so the comment step trusts this path, not one the suites
-    # could have written to GITHUB_OUTPUT.
+    # Created before the suites run, so the report outputs name this directory, not one the
+    # suites could have written to GITHUB_OUTPUT.
     - id: reports
       shell: bash
       run: echo "dir=$(mktemp -d "$RUNNER_TEMP/apitest.XXXXXX")" >> "$GITHUB_OUTPUT"
@@ -119,14 +103,3 @@ runs:
         VARS: ${{ inputs.vars }}
         ENV_FILES: ${{ inputs.env-files }}
         ARGS: ${{ inputs.args }}
-    # Runs after a failed run too; reads only the report file.
-    - if: ${{ !cancelled() && inputs.comment == 'true' && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
-      shell: bash
-      run: |
-        bash --noprofile --norc "$GITHUB_ACTION_PATH/scripts/action-comment.sh" post ||
-          echo "::warning::apitest: could not post the PR comment (a fork PR's token is read-only; else check pull-requests: write)"
-      env:
-        BASH_ENV: ''
-        REPORTS: ${{ steps.reports.outputs.dir }}
-        AUTHOR: ${{ inputs.comment-author }}
-        GH_TOKEN: ${{ inputs.token }}

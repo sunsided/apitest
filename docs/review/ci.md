@@ -35,6 +35,6 @@ summary: Keep task ci, ci.yml and hooks in sync; pinned, least-privilege workflo
   `scripts/action-*.sh`, called as `bash "$GITHUB_ACTION_PATH/..."`. The step that runs the
   suites gets no token and runs apitest without `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`
   and `GITHUB_STATE`. No cache: every run downloads the archive and verifies its attestation.
-  The run action keeps apitest's exit code as the step's, and allows PR comments on
-  `pull_request` only, refusing anything else before any suite runs.
+  The run action keeps apitest's exit code as the step's and posts no PR comments: a write
+  token belongs in a separate `workflow_run` job, never in a step after the suites.
   `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.

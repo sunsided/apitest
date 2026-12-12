@@ -38,7 +38,7 @@ cmd+=(--markdown "$md" --junit "$out/junit.xml" --json "$out/report.json" --html
 add "" "$ARGS"
 
 set +e
-# The suites cannot set outputs, env or PATH for later steps.
+# Hygiene, not isolation: code on the runner can still reach the runner's files.
 env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE "${cmd[@]}"
 code=$?
 set -e
