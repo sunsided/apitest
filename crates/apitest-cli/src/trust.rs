@@ -238,12 +238,13 @@ fn runnable(path: &Path) -> bool {
 fn pinned_arg(root: &Path, arg: &str) -> Option<PathBuf> {
     let path = root.join(arg);
     let file = std::fs::canonicalize(&path).ok().filter(|f| f.is_file())?;
-    let written = Path::new(arg);
-    let in_root = !written.is_absolute()
-        && written
-            .components()
-            .all(|c| !matches!(c, std::path::Component::ParentDir));
-    (in_root || file.starts_with(root)).then_some(file)
+    // A link whose own directory is in `root` pins its target, wherever that is.
+    let link_in_root = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+        && path
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|d| d.starts_with(root));
+    (file.starts_with(root) || link_in_root).then_some(file)
 }
 
 /// `bytes` as lowercase hex.
@@ -751,14 +752,19 @@ mod tests {
     fn prompt_shows_what_is_pinned() {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("conf"), "v1").unwrap();
-        let nova = "vars:\n  TOKEN:\n    command: [\"./mint\", aud.txt, link, missing, \"--opt=aud.txt\"]\n";
+        let nova = "vars:\n  TOKEN:\n    command: [\"./mint\", aud.txt, link, missing, \"--opt=aud.txt\", sub/../aud.txt, ../aud.txt]\n";
         let (dir, p, path) = project(nova);
         std::os::unix::fs::symlink(outside.path().join("conf"), dir.path().join("link")).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
         let (_, out) = trust_with(&args(false, true, false), &p, &path, None);
         let lines: Vec<&str> = out.lines().filter(|l| l.contains("pins ")).collect();
-        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(lines.len(), 4, "{out}");
         assert!(lines[0].trim().starts_with("pins ./mint sha256:"), "{out}");
         assert!(lines[2].trim().starts_with("pins link sha256:"), "{out}");
+        assert!(
+            lines[3].trim().starts_with("pins sub/../aud.txt sha256:"),
+            "{out}"
+        );
         assert!(out.contains("runs "), "{out}");
         assert!(out.contains("Not pinned:"), "{out}");
 

@@ -170,9 +170,10 @@ mod tests {
         assert_eq!(app.on_key(key('a')), Action::None);
 
         let mut untrusted = cfg.clone();
-        untrusted
-            .untrusted_commands
-            .insert("API_TOKEN_APITEST".into());
+        untrusted.skipped_commands.insert(
+            "API_TOKEN_APITEST".into(),
+            apitest::runner::UNTRUSTED_COMMAND.into(),
+        );
         let tab = EnvTab::check(&untrusted);
         let token = tab
             .vars

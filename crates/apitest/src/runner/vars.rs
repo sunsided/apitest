@@ -186,7 +186,7 @@ impl RunConfig {
             .map(|k| (k.clone(), false))
             .collect();
         // A command's output is a secret, run or not.
-        for name in self.command_vars.keys().chain(&self.untrusted_commands) {
+        for name in self.command_vars.keys().chain(self.skipped_commands.keys()) {
             out.insert(name.clone(), true);
         }
 
@@ -261,8 +261,8 @@ impl RunConfig {
                     }
                 }
                 Err(_) => missing.push(format!("{name} (not valid UTF-8)")),
-                Ok(_) if self.untrusted_commands.contains(name) => {
-                    missing.push(format!("{name} (untrusted command: run `apitest trust`)"));
+                Ok(_) if self.skipped_commands.contains_key(name) => {
+                    missing.push(format!("{name} ({})", self.skipped_commands[name]));
                 }
                 Ok(_) => missing.push(name.clone()),
             }
@@ -396,6 +396,10 @@ fn process_env(key: &str) -> Result<Option<String>> {
 fn env_name(key: &str) -> bool {
     !key.is_empty() && !key.contains(['=', '\0'])
 }
+
+/// Why a `vars:` command was not run when the person has not trusted it
+/// (see [`RunConfig::skipped_commands`]).
+pub const UNTRUSTED_COMMAND: &str = "untrusted command: run `apitest trust`";
 
 /// Variables a project or suite file needs (`requires:` in `apitest.nova`),
 /// with where to get them.

@@ -12,13 +12,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use apitest::config::{ProjectConfig, VarCommand};
 use apitest::redact::Redactor;
-use apitest::runner::RunConfig;
+use apitest::runner::{RunConfig, UNTRUSTED_COMMAND};
 
 use crate::trust::{Pin, Trusted, argv, project_root, shown};
 
@@ -54,9 +55,9 @@ static FETCHED: Mutex<BTreeMap<String, Fetched>> = Mutex::new(BTreeMap::new());
 
 /// Runs the trusted commands of `project`'s `vars:` whose variables no higher
 /// source of `cfg` has, into [`RunConfig::command_vars`]. An untrusted one is
-/// not run: its variable is required and marked in
-/// [`RunConfig::untrusted_commands`], so the variable check stops the run
-/// with a hint to run `apitest trust`.
+/// not run, and neither is one whose program is missing: its variable is
+/// required and listed in [`RunConfig::skipped_commands`] with the reason, so
+/// the variable check stops the run with a hint (run `apitest trust`, say).
 ///
 /// # Errors
 ///
@@ -84,7 +85,7 @@ fn resolve_with(
 ) -> Result<()> {
     for (name, command) in &project.var_commands {
         cfg.command_vars.remove(name);
-        cfg.untrusted_commands.remove(name);
+        cfg.skipped_commands.remove(name);
         // A higher source wins, and then the command never runs. A non-UTF-8
         // environment value counts as set; the variable check reports it.
         if !matches!(cfg.try_lookup(name), Ok(None)) {
@@ -92,17 +93,8 @@ fn resolve_with(
         }
 
         // Resolved and hashed once: what runs is what was checked.
-        let pin = match Pin::of(root, &command.command) {
-            Ok(pin) if trusted.allows(&pin) => pin,
-            Err(e) if trusted.all => return Err(e.context(format!("variable {}", shown(name)))),
-            _ => {
-                cfg.untrusted_commands.insert(name.clone());
-                if !cfg.requires.vars.contains(name) {
-                    cfg.requires.vars.push(name.clone());
-                }
-
-                continue;
-            }
+        let Some(pin) = checked(cfg, name, Pin::of(root, &command.command), trusted) else {
+            continue;
         };
 
         let value = fetch(name, command, &pin, root, &cfg.redactor)?;
@@ -112,9 +104,28 @@ fn resolve_with(
     Ok(())
 }
 
+/// `pin` when `trusted` lets it run. Else the variable `name` loses its
+/// value and is required, with the reason: not trusted, or not runnable
+/// (its program is missing, say), so the variable check stops the run.
+fn checked(cfg: &mut RunConfig, name: &str, pin: Result<Pin>, trusted: &Trusted) -> Option<Pin> {
+    let why = match pin {
+        Ok(pin) if trusted.allows(&pin) => return Some(pin),
+        Ok(_) => UNTRUSTED_COMMAND.to_string(),
+        Err(e) => format!("command not runnable: {e:#}"),
+    };
+    cfg.command_vars.remove(name);
+    cfg.skipped_commands.insert(name.to_string(), why);
+    if !cfg.requires.vars.iter().any(|v| v == name) {
+        cfg.requires.vars.push(name.to_string());
+    }
+
+    None
+}
+
 /// Fetches again the values of `cfg` whose `ttl` has passed, if their
 /// commands are still trusted; for `apitest tui` before each run. A command
-/// no longer trusted drops its value.
+/// no longer trusted, or no longer runnable, drops its value and is required
+/// (see [`checked`]).
 ///
 /// # Errors
 ///
@@ -144,13 +155,8 @@ fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -
     };
     for (name, command, root) in expired {
         let trusted = trust(&root)?;
-        let pin = match Pin::of(&root, &command.command) {
-            Ok(pin) if trusted.allows(&pin) => pin,
-            _ => {
-                cfg.command_vars.remove(&name);
-                cfg.untrusted_commands.insert(name.clone());
-                continue;
-            }
+        let Some(pin) = checked(cfg, &name, Pin::of(&root, &command.command), &trusted) else {
+            continue;
         };
 
         let value = fetch(&name, &command, &pin, &root, &cfg.redactor)?;
@@ -221,8 +227,9 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("variable {name}: starting `{shown}`"))?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let (tx, output) = mpsc::channel();
+    drain(child.stdout.take(), true, tx.clone());
+    drain(child.stderr.take(), false, tx);
 
     let timeout = command.timeout.map_or(DEFAULT_TIMEOUT, |t| t.0);
     let deadline = Instant::now() + timeout;
@@ -241,10 +248,21 @@ fn run(
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    // shortcut: a grandchild left running after a normal exit keeps the pipes
-    // open and this waits for it; give the reads a deadline if that bites.
-    let stderr = stderr.join().unwrap_or_default();
-    let stdout = stdout.join().unwrap_or_default();
+    // A grandchild left running can hold the pipes open after the exit; the
+    // timeout bounds waiting for them too.
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match output.recv_timeout(left) {
+            Ok((true, bytes)) => stdout = Some(bytes),
+            Ok((false, bytes)) => stderr = Some(bytes),
+            Err(_) => bail!(
+                "variable {name}: `{shown}` timed out after {timeout:?} (something it started still holds its output open)"
+            ),
+        }
+    }
+
+    let (stdout, stderr) = (stdout.unwrap_or_default(), stderr.unwrap_or_default());
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let mut stderr = redactor.redact(stderr.trim());
@@ -262,16 +280,16 @@ fn run(
 }
 
 /// Reads `pipe` to the end on a thread of its own, so neither pipe fills up
-/// while the other is read.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+/// while the other is read, and sends what it read with `is_stdout` to `tx`.
+fn drain(pipe: Option<impl Read + Send + 'static>, is_stdout: bool, tx: Sender<(bool, Vec<u8>)>) {
     std::thread::spawn(move || {
         let mut out = vec![];
         if let Some(mut pipe) = pipe {
             let _ = pipe.read_to_end(&mut out);
         }
 
-        out
-    })
+        let _ = tx.send((is_stdout, out));
+    });
 }
 
 #[cfg(all(test, unix))]
@@ -356,7 +374,7 @@ mod tests {
         let (dir, p) = project("  CV_UNTRUSTED:\n    command: [sh, -c, \"touch ran\"]\n");
         let cfg = resolved(&p, &Trusted::default()).unwrap();
         assert!(!dir.path().join("ran").exists());
-        assert!(cfg.untrusted_commands.contains("CV_UNTRUSTED"));
+        assert_eq!(cfg.skipped_commands["CV_UNTRUSTED"], UNTRUSTED_COMMAND);
         let e = format!("{:#}", cfg.check_variables().unwrap_err());
         assert!(
             e.contains("CV_UNTRUSTED (untrusted command: run `apitest trust`)"),
@@ -375,7 +393,7 @@ mod tests {
         assert!(!dir.path().join("ran").exists());
         assert_eq!(cfg.lookup("CV_VAR").as_deref(), Some("given"));
         assert!(cfg.command_vars.is_empty());
-        assert!(cfg.untrusted_commands.is_empty());
+        assert!(cfg.skipped_commands.is_empty());
     }
 
     /// A value is fetched once, and again once its ttl has passed.
@@ -404,6 +422,60 @@ mod tests {
         refresh_with(&mut cfg, |_| Ok(Trusted::default())).unwrap();
         assert_eq!(runs(), 3);
         assert!(cfg.lookup("CV_TTL").is_none());
-        assert!(cfg.untrusted_commands.contains("CV_TTL"));
+        assert_eq!(cfg.skipped_commands["CV_TTL"], UNTRUSTED_COMMAND);
+        assert!(cfg.requires.vars.contains(&"CV_TTL".to_string()));
+    }
+
+    /// A grandchild that keeps the output open can't outlast the timeout.
+    #[test]
+    fn timeout_bounds_a_grandchild_holding_the_output() {
+        let (_dir, mut p) =
+            project("  CV_BACKGROUND:\n    command: [sh, -c, \"sleep 30 & echo v\"]\n");
+        let cmd = p.var_commands.get_mut("CV_BACKGROUND").unwrap();
+        cmd.timeout = Some(NovaDuration(Duration::from_millis(300)));
+        let started = Instant::now();
+        let e = format!("{:#}", resolved(&p, &all()).unwrap_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            e.contains("variable CV_BACKGROUND: `sh -c \"sleep 30 & echo v\"` timed out"),
+            "{e}"
+        );
+    }
+
+    /// A program that is not there, even with every command trusted, leaves
+    /// the variable missing and required, with the reason.
+    #[test]
+    fn missing_program_is_a_missing_variable() {
+        let (_dir, p) = project("  CV_NOPROG:\n    command: [./nope]\n");
+        let cfg = resolved(&p, &all()).unwrap();
+        let e = format!("{:#}", cfg.check_variables().unwrap_err());
+        assert!(
+            e.contains("CV_NOPROG (command not runnable: program ./nope not found)"),
+            "{e}"
+        );
+    }
+
+    /// On refresh, a program gone missing drops the value and requires the
+    /// variable, with the reason.
+    #[test]
+    fn refresh_of_a_missing_program_requires_the_variable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, mut p) = project("  CV_GONE:\n    command: [./mint]\n");
+        let mint = dir.path().join("mint");
+        std::fs::write(&mint, "#!/bin/sh\necho v\n").unwrap();
+        std::fs::set_permissions(&mint, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.var_commands.get_mut("CV_GONE").unwrap().ttl = Some(NovaDuration(Duration::ZERO));
+        let mut cfg = resolved(&p, &all()).unwrap();
+        assert_eq!(cfg.lookup("CV_GONE").as_deref(), Some("v"));
+
+        std::fs::remove_file(&mint).unwrap();
+        refresh_with(&mut cfg, |_| Ok(all())).unwrap();
+        assert!(cfg.lookup("CV_GONE").is_none());
+        assert!(cfg.requires.vars.contains(&"CV_GONE".to_string()));
+        let e = format!("{:#}", cfg.check_variables().unwrap_err());
+        assert!(
+            e.contains("CV_GONE (command not runnable: program ./mint not found)"),
+            "{e}"
+        );
     }
 }
