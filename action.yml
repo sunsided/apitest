@@ -48,9 +48,9 @@ inputs:
     default: 'false'
   comment:
     description: >-
-      Post the report as a PR comment, updated in place on later runs. Needs
-      `pull-requests: write`. Refused (the step fails before any suite runs) on
-      `pull_request_target` from a fork.
+      Post the report as a PR comment, updated in place on later runs. Only on `pull_request`
+      events (anything else fails before any suite runs); needs `pull-requests: write`. On a
+      fork PR the token is read-only and posting fails with a warning.
     required: false
     default: 'false'
   comment-author:
@@ -61,8 +61,8 @@ inputs:
     default: github-actions[bot]
   token:
     description: >-
-      Token for the GitHub CLI (download, attestation check, PR comment). The step that runs the
-      suites never sees it.
+      Token for the GitHub CLI (download, attestation check, PR comment). It is not in the
+      environment of the step that runs the suites.
     required: false
     default: ${{ github.token }}
 
@@ -72,60 +72,46 @@ outputs:
     value: ${{ steps.run.outputs.exit-code }}
   markdown:
     description: Path of the Markdown report.
-    value: ${{ steps.run.outputs.markdown }}
+    value: ${{ steps.reports.outputs.dir }}/report.md
   junit:
     description: Path of the JUnit XML report.
-    value: ${{ steps.run.outputs.junit }}
+    value: ${{ steps.reports.outputs.dir }}/junit.xml
   json:
     description: Path of the JSON report.
-    value: ${{ steps.run.outputs.json }}
+    value: ${{ steps.reports.outputs.dir }}/report.json
   html:
     description: Path of the HTML report.
-    value: ${{ steps.run.outputs.html }}
+    value: ${{ steps.reports.outputs.dir }}/report.html
   version:
     description: The apitest release used.
-    value: ${{ steps.resolve.outputs.version }}
+    value: ${{ steps.install.outputs.version }}
 
 runs:
   using: composite
   steps:
-    # The same steps as setup/action.yml: a composite action cannot call a sibling by path.
-    - id: resolve
+    # The same step as setup/action.yml: a composite action cannot call a sibling by path.
+    - id: install
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/setup/resolve.sh"
+      run: bash "$GITHUB_ACTION_PATH/setup/install.sh"
       env:
         APITEST_VERSION: ${{ inputs.version }}
         ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ inputs.token }}
-    # Caches the release archive, not the binaries: install.sh verifies it on every run.
-    - id: cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ steps.resolve.outputs.cache }}
-        key: apitest-${{ steps.resolve.outputs.archive }}
-    - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/setup/install.sh"
-      env:
-        VERSION: ${{ steps.resolve.outputs.version }}
-        ARCHIVE: ${{ steps.resolve.outputs.archive }}
-        CACHE: ${{ steps.resolve.outputs.cache }}
-        DIR: ${{ steps.resolve.outputs.dir }}
-        GH_TOKEN: ${{ inputs.token }}
-    # Saved only after the attestation check passed.
-    - if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ steps.resolve.outputs.cache }}
-        key: apitest-${{ steps.resolve.outputs.archive }}
     - if: inputs.comment == 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/scripts/action-comment.sh" check
+    # Created before the suites run, so the comment step trusts this path, not one the suites
+    # could have written to GITHUB_OUTPUT.
+    - id: reports
+      shell: bash
+      run: echo "dir=$(mktemp -d "$RUNNER_TEMP/apitest.XXXXXX")" >> "$GITHUB_OUTPUT"
     # No token here: the suites run in this step.
     - id: run
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       run: bash "$GITHUB_ACTION_PATH/scripts/action-run.sh"
       env:
+        REPORTS: ${{ steps.reports.outputs.dir }}
         CARGO: ${{ inputs.cargo }}
         FILES: ${{ inputs.files }}
         ONLY: ${{ inputs.only }}
@@ -134,12 +120,13 @@ runs:
         ENV_FILES: ${{ inputs.env-files }}
         ARGS: ${{ inputs.args }}
     # Runs after a failed run too; reads only the report file.
-    - if: ${{ !cancelled() && inputs.comment == 'true' && steps.run.outputs.markdown != '' }}
+    - if: ${{ !cancelled() && inputs.comment == 'true' && (steps.run.outcome == 'success' || steps.run.outcome == 'failure') }}
       shell: bash
       run: |
-        bash "$GITHUB_ACTION_PATH/scripts/action-comment.sh" post ||
-          echo "::warning::apitest: could not post the PR comment (does the job have pull-requests: write?)"
+        bash --noprofile --norc "$GITHUB_ACTION_PATH/scripts/action-comment.sh" post ||
+          echo "::warning::apitest: could not post the PR comment (a fork PR's token is read-only; else check pull-requests: write)"
       env:
-        MD: ${{ steps.run.outputs.markdown }}
+        BASH_ENV: ''
+        REPORTS: ${{ steps.reports.outputs.dir }}
         AUTHOR: ${{ inputs.comment-author }}
         GH_TOKEN: ${{ inputs.token }}

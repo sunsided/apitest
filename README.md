@@ -1423,7 +1423,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 
 Two composite actions in this repository, released with the same `v0.x.y` tags as the binaries (available from the first release after v0.2.1):
 
-- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner, caches it per version, checks its build provenance with `gh attestation verify` on every run (cached archives included) and puts `apitest` and `cargo-apitest` on `PATH`.
+- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner on every run (there is no cache), checks its build provenance with `gh attestation verify` (built by this repository's release workflow from that tag) and puts `apitest` and `cargo-apitest` on `PATH`.
 - [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary, optionally posts it as a PR comment, and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
 
 `version` defaults to the action's own tag, else `latest`. When you pin the action by commit SHA, set `version` as well.
@@ -1480,7 +1480,59 @@ jobs:
             ${{ steps.apitest.outputs.html }}
 ```
 
-Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line), `token` and `comment-author`. The token is passed to the install and comment steps only, never to the step that runs the suites. With `comment: true`, the action fails before any suite runs on `pull_request_target` from a fork, so a write token never acts on fork code. On `pull_request` from a fork the token is read-only, and the comment fails with a warning. Only the comment by `comment-author` (default `github-actions[bot]`) that carries the action's marker is updated. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
+Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line), `token` and `comment-author`. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
+
+The token is not in the environment of the step that runs the suites. Steps of one job still share the runner, so `comment: true` is allowed on `pull_request` events only, where the token is scoped to the PR; any other event fails before a suite runs. On a PR from a fork that token is read-only, and posting fails with a warning. Only the comment by `comment-author` (default `github-actions[bot]`) that carries the action's marker is updated.
+
+For fork PRs, keep the test workflow read-only, upload the report, and post it from a separate `workflow_run` workflow that runs no PR code:
+
+```yaml
+# In the test workflow (named "API tests"), after the apitest step:
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          mkdir apitest-comment
+          cp "$MD" apitest-comment/report.md
+          echo "$PR" > apitest-comment/pr
+        env:
+          MD: ${{ steps.apitest.outputs.markdown }}
+          PR: ${{ github.event.pull_request.number }}
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@<sha> # v7
+        with:
+          name: apitest-comment
+          path: apitest-comment
+```
+
+```yaml
+name: API test comment
+on:
+  workflow_run:
+    workflows: [API tests]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@<sha> # v8
+        with:
+          name: apitest-comment
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      # The artifact comes from PR code: use it as comment text only.
+      - run: |
+          pr="$(cat pr)"
+          case "$pr" in '' | *[!0-9]*) exit 1 ;; esac
+          gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body-file report.md --edit-last --create-if-none
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
 
 ## Open questions / next steps
 

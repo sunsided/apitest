@@ -20,38 +20,18 @@ inputs:
 outputs:
   version:
     description: The installed release tag.
-    value: ${{ steps.resolve.outputs.version }}
+    value: ${{ steps.install.outputs.version }}
   path:
     description: Directory holding the binaries (already on PATH).
-    value: ${{ steps.resolve.outputs.dir }}
+    value: ${{ steps.install.outputs.path }}
 
 runs:
   using: composite
   steps:
-    - id: resolve
+    - id: install
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/resolve.sh"
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
       env:
         APITEST_VERSION: ${{ inputs.version }}
         ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ inputs.token }}
-    # Caches the release archive, not the binaries: install.sh verifies it on every run.
-    - id: cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ steps.resolve.outputs.cache }}
-        key: apitest-${{ steps.resolve.outputs.archive }}
-    - shell: bash
-      run: bash "$GITHUB_ACTION_PATH/install.sh"
-      env:
-        VERSION: ${{ steps.resolve.outputs.version }}
-        ARCHIVE: ${{ steps.resolve.outputs.archive }}
-        CACHE: ${{ steps.resolve.outputs.cache }}
-        DIR: ${{ steps.resolve.outputs.dir }}
-        GH_TOKEN: ${{ inputs.token }}
-    # Saved only after the attestation check passed.
-    - if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ steps.resolve.outputs.cache }}
-        key: apitest-${{ steps.resolve.outputs.archive }}

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The run step of the root action.yml: run the suites, write the Markdown report to the step
 # summary, then exit with apitest's exit code. Gets no token: suite code runs here.
-# In: the action inputs as CARGO, FILES, ONLY, TAGS, VARS, ENV_FILES, ARGS.
+# In: REPORTS (report directory), the action inputs as CARGO, FILES, ONLY, TAGS, VARS,
+# ENV_FILES, ARGS.
 set -euo pipefail
 
-out="$(mktemp -d "$RUNNER_TEMP/apitest.XXXXXX")"
+out="$REPORTS"
 md="$out/report.md"
-echo "markdown=$md" >> "$GITHUB_OUTPUT"
 
 # Appends FLAG (if any) plus one argument per non-blank line of VALUES to cmd.
 add() {
@@ -38,7 +38,8 @@ cmd+=(--markdown "$md" --junit "$out/junit.xml" --json "$out/report.json" --html
 add "" "$ARGS"
 
 set +e
-"${cmd[@]}"
+# The suites cannot set outputs, env or PATH for later steps.
+env -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_OUTPUT -u GITHUB_STATE "${cmd[@]}"
 code=$?
 set -e
 
@@ -49,10 +50,5 @@ if [ ! -s "$md" ]; then
 fi
 cat "$md" >> "$GITHUB_STEP_SUMMARY"
 
-{
-  echo "exit-code=$code"
-  echo "junit=$out/junit.xml"
-  echo "json=$out/report.json"
-  echo "html=$out/report.html"
-} >> "$GITHUB_OUTPUT"
+echo "exit-code=$code" >> "$GITHUB_OUTPUT"
 exit "$code"

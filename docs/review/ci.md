@@ -33,6 +33,8 @@ summary: Keep task ci, ci.yml and hooks in sync; pinned, least-privilege workflo
   pinned by SHA, every input and `github.*` value passed to `run:` through `env:`, and no
   values of `vars` or secrets echoed. Their shell lives in `setup/*.sh` and
   `scripts/action-*.sh`, called as `bash "$GITHUB_ACTION_PATH/..."`. The step that runs the
-  suites gets no token. The cache holds the release archive, and its attestation is verified
-  on every run. The run action keeps apitest's exit code as the step's, and refuses PR
-  comments on `pull_request_target` from a fork before any suite runs. `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.
+  suites gets no token and runs apitest without `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`
+  and `GITHUB_STATE`. No cache: every run downloads the archive and verifies its attestation.
+  The run action keeps apitest's exit code as the step's, and allows PR comments on
+  `pull_request` only, refusing anything else before any suite runs.
+  `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.
