@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The run step of the root action.yml: run the suites, write the Markdown report to the step
-# summary (and optionally a PR comment), then exit with apitest's exit code.
-# In: the action inputs as CARGO, FILES, ONLY, TAGS, VARS, ENV_FILES, ARGS, COMMENT; GH_TOKEN.
+# summary, then exit with apitest's exit code. Gets no token: suite code runs here.
+# In: the action inputs as CARGO, FILES, ONLY, TAGS, VARS, ENV_FILES, ARGS.
 set -euo pipefail
 
 out="$(mktemp -d "$RUNNER_TEMP/apitest.XXXXXX")"
 md="$out/report.md"
+echo "markdown=$md" >> "$GITHUB_OUTPUT"
 
 # Appends FLAG (if any) plus one argument per non-blank line of VALUES to cmd.
 add() {
@@ -48,38 +49,8 @@ if [ ! -s "$md" ]; then
 fi
 cat "$md" >> "$GITHUB_STEP_SUMMARY"
 
-# Creates or updates the one PR comment that starts with the marker.
-comment() {
-  local pr fork marker body id
-  pr="$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")"
-  if [ -z "$pr" ]; then
-    echo "::notice::apitest: not a pull request event, so no PR comment"
-    return 0
-  fi
-  fork="$(jq -r '.pull_request.head.repo.full_name // empty' "$GITHUB_EVENT_PATH")"
-  if [ "$GITHUB_EVENT_NAME" = pull_request_target ] && [ "$fork" != "$GITHUB_REPOSITORY" ]; then
-    echo "::warning::apitest: no PR comment on pull_request_target from a fork: a write token must not act on fork code"
-    return 0
-  fi
-  marker='<!-- apitest-action -->'
-  body="$out/comment.md"
-  # GitHub caps comment bodies at 65536 characters.
-  { echo "$marker"; head -c 60000 "$md"; } > "$body"
-  id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$pr/comments" \
-    --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty" | head -n 1)" || return 1
-  if [ -n "$id" ]; then
-    jq -Rs '{body: .}' "$body" | gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --input - > /dev/null
-  else
-    jq -Rs '{body: .}' "$body" | gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --input - > /dev/null
-  fi
-}
-if [ "${COMMENT:-false}" = true ]; then
-  comment || echo "::warning::apitest: could not post the PR comment (does the job have pull-requests: write?)"
-fi
-
 {
   echo "exit-code=$code"
-  echo "markdown=$md"
   echo "junit=$out/junit.xml"
   echo "json=$out/report.json"
   echo "html=$out/report.html"

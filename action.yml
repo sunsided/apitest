@@ -49,11 +49,20 @@ inputs:
   comment:
     description: >-
       Post the report as a PR comment, updated in place on later runs. Needs
-      `pull-requests: write`; never done on `pull_request_target` from a fork.
+      `pull-requests: write`. Refused (the step fails before any suite runs) on
+      `pull_request_target` from a fork.
     required: false
     default: 'false'
+  comment-author:
+    description: >-
+      Login the PR comment is posted as; only its comment with the marker is updated. Set it when
+      `token` is not the default `GITHUB_TOKEN`.
+    required: false
+    default: github-actions[bot]
   token:
-    description: Token for the GitHub CLI (download, attestation check, PR comment).
+    description: >-
+      Token for the GitHub CLI (download, attestation check, PR comment). The step that runs the
+      suites never sees it.
     required: false
     default: ${{ github.token }}
 
@@ -88,19 +97,30 @@ runs:
         APITEST_VERSION: ${{ inputs.version }}
         ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ inputs.token }}
+    # Caches the release archive, not the binaries: install.sh verifies it on every run.
     - id: cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.resolve.outputs.dir }}
-        key: apitest-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+        path: ${{ steps.resolve.outputs.cache }}
+        key: apitest-${{ steps.resolve.outputs.archive }}
     - shell: bash
       run: bash "$GITHUB_ACTION_PATH/setup/install.sh"
       env:
         VERSION: ${{ steps.resolve.outputs.version }}
         ARCHIVE: ${{ steps.resolve.outputs.archive }}
+        CACHE: ${{ steps.resolve.outputs.cache }}
         DIR: ${{ steps.resolve.outputs.dir }}
-        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         GH_TOKEN: ${{ inputs.token }}
+    # Saved only after the attestation check passed.
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.cache }}
+        key: apitest-${{ steps.resolve.outputs.archive }}
+    - if: inputs.comment == 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scripts/action-comment.sh" check
+    # No token here: the suites run in this step.
     - id: run
       shell: bash
       working-directory: ${{ inputs.working-directory }}
@@ -113,5 +133,13 @@ runs:
         VARS: ${{ inputs.vars }}
         ENV_FILES: ${{ inputs.env-files }}
         ARGS: ${{ inputs.args }}
-        COMMENT: ${{ inputs.comment }}
+    # Runs after a failed run too; reads only the report file.
+    - if: ${{ !cancelled() && inputs.comment == 'true' && steps.run.outputs.markdown != '' }}
+      shell: bash
+      run: |
+        bash "$GITHUB_ACTION_PATH/scripts/action-comment.sh" post ||
+          echo "::warning::apitest: could not post the PR comment (does the job have pull-requests: write?)"
+      env:
+        MD: ${{ steps.run.outputs.markdown }}
+        AUTHOR: ${{ inputs.comment-author }}
         GH_TOKEN: ${{ inputs.token }}

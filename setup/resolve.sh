@@ -29,5 +29,6 @@ if [ "$RUNNER_OS" = Windows ]; then ext=zip; fi
   echo "version=$version"
   echo "target=$target"
   echo "archive=apitest-$version-$target.$ext"
-  echo "dir=$RUNNER_TOOL_CACHE/apitest/$version/$target"
+  echo "cache=$RUNNER_TOOL_CACHE/apitest/$version/$target/archive"
+  echo "dir=$RUNNER_TOOL_CACHE/apitest/$version/$target/bin"
 } >> "$GITHUB_OUTPUT"

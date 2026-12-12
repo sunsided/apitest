@@ -1423,7 +1423,7 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 
 Two composite actions in this repository, released with the same `v0.x.y` tags as the binaries (available from the first release after v0.2.1):
 
-- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner, checks its build provenance with `gh attestation verify`, caches it per version and puts `apitest` and `cargo-apitest` on `PATH`.
+- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner, caches it per version, checks its build provenance with `gh attestation verify` on every run (cached archives included) and puts `apitest` and `cargo-apitest` on `PATH`.
 - [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary, optionally posts it as a PR comment, and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
 
 `version` defaults to the action's own tag, else `latest`. When you pin the action by commit SHA, set `version` as well.
@@ -1480,7 +1480,7 @@ jobs:
             ${{ steps.apitest.outputs.html }}
 ```
 
-Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line) and `token`. The PR comment is skipped on `pull_request_target` runs from forks, so a write token never acts on fork code; on `pull_request` from a fork the token is read-only and the comment fails with a warning. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
+Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line), `token` and `comment-author`. The token is passed to the install and comment steps only, never to the step that runs the suites. With `comment: true`, the action fails before any suite runs on `pull_request_target` from a fork, so a write token never acts on fork code. On `pull_request` from a fork the token is read-only, and the comment fails with a warning. Only the comment by `comment-author` (default `github-actions[bot]`) that carries the action's marker is updated. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
 
 ## Open questions / next steps
 

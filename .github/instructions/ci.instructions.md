@@ -32,6 +32,7 @@ applyTo: ".github/workflows/**,action.yml,setup/**,.github/action-test/**,Taskfi
 - The composite actions (`action.yml`, `setup/action.yml`) follow the same rules: `uses:`
   pinned by SHA, every input and `github.*` value passed to `run:` through `env:`, and no
   values of `vars` or secrets echoed. Their shell lives in `setup/*.sh` and
-  `scripts/action-run.sh`, called as `bash "$GITHUB_ACTION_PATH/..."`. The run action keeps
-  apitest's exit code as the step's, and never posts a PR comment on `pull_request_target`
-  from a fork. `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.
+  `scripts/action-*.sh`, called as `bash "$GITHUB_ACTION_PATH/..."`. The step that runs the
+  suites gets no token. The cache holds the release archive, and its attestation is verified
+  on every run. The run action keeps apitest's exit code as the step's, and refuses PR
+  comments on `pull_request_target` from a fork before any suite runs. `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.
