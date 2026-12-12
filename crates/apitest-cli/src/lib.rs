@@ -159,8 +159,13 @@ impl RequestFlags {
     ///
     /// Fails on an invalid `--redact` pattern, a broken `.env` file or an
     /// unknown `--trace-format`.
-    fn apply(&self, cfg: &mut RunConfig, project: Option<&ProjectConfig>) -> Result<()> {
-        self.vars.apply(cfg, project)?;
+    fn apply(
+        &self,
+        cfg: &mut RunConfig,
+        project: Option<&ProjectConfig>,
+        config: Option<&Path>,
+    ) -> Result<()> {
+        self.vars.apply(cfg, project, config)?;
         if let Some(ua) = &self.user_agent {
             cfg.user_agent.clone_from(ua);
         }
@@ -225,9 +230,12 @@ enum Cmd {
     },
     /// Trust the commands of `vars:` in apitest.nova, which don't run before.
     ///
-    /// Lists them and asks once; records a hash of each command with the
-    /// project's directory in the user's config directory. A changed command
-    /// needs trust again. `APITEST_TRUST_COMMANDS=1` trusts every command (CI).
+    /// Lists them and asks once; records a hash of each command line, as
+    /// written, with the project's directory and config file in the user's
+    /// config directory. A changed command line needs trust again. Scripts
+    /// and programs the commands call are not pinned: an edited script runs
+    /// without asking again. `APITEST_TRUST_COMMANDS=1` trusts every command
+    /// (CI).
     Trust(trust::Args),
     /// Contract operations.
     Contract {
@@ -536,7 +544,9 @@ fn run_config(
         common.interactive.policy(),
         project.and_then(|p| p.interactive),
     )?;
-    common.request.apply(&mut cfg, project)?;
+    common
+        .request
+        .apply(&mut cfg, project, common.config.as_deref())?;
 
     Ok(cfg)
 }

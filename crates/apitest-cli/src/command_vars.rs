@@ -21,7 +21,7 @@ use apitest::config::{ProjectConfig, VarCommand};
 use apitest::redact::Redactor;
 use apitest::runner::{RunConfig, UNTRUSTED_COMMAND};
 
-use crate::trust::{Pin, Trusted, argv, project_root, shown};
+use crate::trust::{Trusted, argv, config_file, pin, project_root, shown};
 
 /// How long a command may run without `timeout:`.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +35,8 @@ struct Fetched {
     command: VarCommand,
     /// The project directory it ran in.
     root: PathBuf,
+    /// The config file that declares it.
+    file: PathBuf,
     /// Its output, trimmed.
     value: String,
     /// When it was fetched.
@@ -58,21 +60,28 @@ static FETCHED: Mutex<BTreeMap<String, Fetched>> = Mutex::new(BTreeMap::new());
 /// not run, and neither is one whose program is missing: its variable is
 /// required and listed in [`RunConfig::skipped_commands`] with the reason, so
 /// the variable check stops the run with a hint (run `apitest trust`, say).
+/// `config` is the `--config` given, if any (see [`config_file`]).
 ///
 /// # Errors
 ///
 /// Fails when the trust file is broken, or a command can't start, fails,
 /// times out or prints something that is not UTF-8.
-pub(crate) fn resolve(cfg: &mut RunConfig, project: &ProjectConfig) -> Result<()> {
+pub(crate) fn resolve(
+    cfg: &mut RunConfig,
+    project: &ProjectConfig,
+    config: Option<&Path>,
+) -> Result<()> {
     if project.var_commands.is_empty() {
         return Ok(());
     }
 
     let root = project_root(project);
-    resolve_with(cfg, project, &root, &Trusted::from_process(&root)?)
+    let file = config_file(project, config);
+    resolve_with(cfg, project, &root, &file, &Trusted::from_process(&root)?)
 }
 
-/// [`resolve`] for the project in `root` (canonical), under `trusted`.
+/// [`resolve`] for the project in `root` declared in `file` (both
+/// canonical), under `trusted`.
 ///
 /// # Errors
 ///
@@ -81,6 +90,7 @@ fn resolve_with(
     cfg: &mut RunConfig,
     project: &ProjectConfig,
     root: &Path,
+    file: &Path,
     trusted: &Trusted,
 ) -> Result<()> {
     for (name, command) in &project.var_commands {
@@ -92,26 +102,38 @@ fn resolve_with(
             continue;
         }
 
-        // Resolved and hashed once: what runs is what was checked.
-        let Some(pin) = checked(cfg, name, Pin::of(root, &command.command), trusted) else {
+        // Checked right before it runs: a trust revoked meanwhile counts.
+        let Some(program) = checked(cfg, name, root, file, &command.command, trusted) else {
             continue;
         };
 
-        let value = fetch(name, command, &pin, root, &cfg.redactor)?;
+        let value = fetch(name, command, &program, root, file, &cfg.redactor)?;
         cfg.command_vars.insert(name.clone(), value);
     }
 
     Ok(())
 }
 
-/// `pin` when `trusted` lets it run. Else the variable `name` loses its
-/// value and is required, with the reason: not trusted, or not runnable
-/// (its program is missing, say), so the variable check stops the run.
-fn checked(cfg: &mut RunConfig, name: &str, pin: Result<Pin>, trusted: &Trusted) -> Option<Pin> {
-    let why = match pin {
-        Ok(pin) if trusted.allows(&pin) => return Some(pin),
-        Ok(_) => UNTRUSTED_COMMAND.to_string(),
-        Err(e) => format!("command not runnable: {e:#}"),
+/// The program `command` of the project in `root`, declared in `file`,
+/// runs as, when `trusted` lets it run (see [`resolve_program`]). Else the
+/// variable `name` loses its value and is required, with the reason: not
+/// trusted, or not runnable (its program is missing, say), so the variable
+/// check stops the run.
+fn checked(
+    cfg: &mut RunConfig,
+    name: &str,
+    root: &Path,
+    file: &Path,
+    command: &[String],
+    trusted: &Trusted,
+) -> Option<PathBuf> {
+    let why = if trusted.allows(&pin(root, file, command)) {
+        match resolve_program(root, command) {
+            Ok(program) => return Some(program),
+            Err(e) => format!("command not runnable: {e:#}"),
+        }
+    } else {
+        UNTRUSTED_COMMAND.to_string()
     };
     cfg.command_vars.remove(name);
     cfg.skipped_commands.insert(name.to_string(), why);
@@ -142,7 +164,7 @@ pub(crate) fn refresh(cfg: &mut RunConfig) -> Result<()> {
 /// As [`refresh`].
 #[cfg(any(feature = "tui", test))]
 fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -> Result<()> {
-    let expired: Vec<(String, VarCommand, PathBuf)> = {
+    let expired: Vec<(String, VarCommand, PathBuf, PathBuf)> = {
         let fetched = FETCHED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -150,25 +172,29 @@ fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -
             .keys()
             .filter_map(|name| fetched.get(name).map(|f| (name, f)))
             .filter(|(_, f)| f.expired())
-            .map(|(name, f)| (name.clone(), f.command.clone(), f.root.clone()))
+            .map(|(name, f)| {
+                let (root, file) = (f.root.clone(), f.file.clone());
+                (name.clone(), f.command.clone(), root, file)
+            })
             .collect()
     };
-    for (name, command, root) in expired {
+    for (name, command, root, file) in expired {
         let trusted = trust(&root)?;
-        let Some(pin) = checked(cfg, &name, Pin::of(&root, &command.command), &trusted) else {
+        let Some(program) = checked(cfg, &name, &root, &file, &command.command, &trusted) else {
             continue;
         };
 
-        let value = fetch(&name, &command, &pin, &root, &cfg.redactor)?;
+        let value = fetch(&name, &command, &program, &root, &file, &cfg.redactor)?;
         cfg.command_vars.insert(name, value);
     }
 
     Ok(())
 }
 
-/// The value of variable `name` from `command`, run as `pin` says in `root`: the one fetched
-/// before in this process, while it is the same command and not expired, else
-/// a new one. Either way registered with `redactor`.
+/// The value of variable `name` from `command`, run as `program` in `root`
+/// and declared in `file`: the one fetched before in this process, while it
+/// is the same command and not expired, else a new one. Either way
+/// registered with `redactor`.
 ///
 /// # Errors
 ///
@@ -176,20 +202,24 @@ fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -
 fn fetch(
     name: &str,
     command: &VarCommand,
-    pin: &Pin,
+    program: &Path,
     root: &Path,
+    file: &Path,
     redactor: &Redactor,
 ) -> Result<String> {
     let mut fetched = FETCHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let value = match fetched.get(name) {
-        Some(f) if f.command == *command && f.root == root && !f.expired() => f.value.clone(),
+        Some(f) if f.command == *command && f.root == root && f.file == file && !f.expired() => {
+            f.value.clone()
+        }
         _ => {
-            let value = run(name, command, &pin.program, root, redactor)?;
+            let value = run(name, command, program, root, redactor)?;
             let entry = Fetched {
                 command: command.clone(),
                 root: root.to_path_buf(),
+                file: file.to_path_buf(),
                 value: value.clone(),
                 at: Instant::now(),
             };
@@ -202,7 +232,7 @@ fn fetch(
 }
 
 /// Runs `command` for variable `name` in `root` as `program` (its first
-/// element, already resolved by [`Pin::of`]), without a shell and without
+/// element, already resolved by [`resolve_program`]), without a shell and without
 /// input, and returns its stdout, trimmed.
 ///
 /// # Errors
@@ -279,6 +309,50 @@ fn run(
     Ok(value.trim().to_string())
 }
 
+/// The file `command` runs as: its program relative to `root` when given
+/// with a path, else the first match in the absolute directories of `PATH`.
+/// On Windows a name without an extension is tried with `.exe` first, as
+/// Windows does.
+///
+/// # Errors
+///
+/// Fails when the command is empty or no such runnable file exists.
+fn resolve_program(root: &Path, command: &[String]) -> Result<PathBuf> {
+    let program = command
+        .first()
+        .ok_or_else(|| anyhow!("the command is empty"))?;
+    let candidates: Vec<PathBuf> = if program.contains(['/', '\\']) {
+        vec![root.join(program)]
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        // A relative entry (".") would run whatever the current directory holds.
+        let dirs = std::env::split_paths(&path).filter(|d| d.is_absolute());
+        dirs.map(|d| d.join(program)).collect()
+    };
+    candidates
+        .into_iter()
+        .flat_map(|p| match p.extension() {
+            None if cfg!(windows) => vec![p.with_extension("exe"), p],
+            _ => vec![p],
+        })
+        .find(|p| runnable(p))
+        .ok_or_else(|| anyhow!("program {} not found", shown(program)))
+}
+
+/// Whether `path` is a file that can be run: a regular file, executable on Unix.
+fn runnable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
 /// Reads `pipe` to the end on a thread of its own, so neither pipe fills up
 /// while the other is read, and sends what it read with `is_stdout` to `tx`.
 fn drain(pipe: Option<impl Read + Send + 'static>, is_stdout: bool, tx: Sender<(bool, Vec<u8>)>) {
@@ -311,10 +385,15 @@ mod tests {
         Trusted::all()
     }
 
+    /// The canonical `apitest.nova` of `p`.
+    fn file(p: &ProjectConfig) -> PathBuf {
+        config_file(p, None)
+    }
+
     /// Resolves `p`'s commands into a fresh config under `trusted`.
     fn resolved(p: &ProjectConfig, trusted: &Trusted) -> Result<RunConfig> {
         let mut cfg = RunConfig::default();
-        resolve_with(&mut cfg, p, &project_root(p), trusted)?;
+        resolve_with(&mut cfg, p, &project_root(p), &file(p), trusted)?;
         Ok(cfg)
     }
 
@@ -345,7 +424,7 @@ mod tests {
         std::fs::write(dir.path().join("grant"), "hunter2-secret").unwrap();
         let mut cfg = RunConfig::default();
         cfg.redactor.secret("hunter2-secret");
-        let e = resolve_with(&mut cfg, &p, &project_root(&p), &all()).unwrap_err();
+        let e = resolve_with(&mut cfg, &p, &project_root(&p), &file(&p), &all()).unwrap_err();
         let e = format!("{e:#}");
         assert!(e.starts_with("variable CV_FAILING: `sh -c"), "{e}");
         assert!(e.contains("(exit status: 3):\nno grant for ***"), "{e}");
@@ -389,7 +468,7 @@ mod tests {
             "  PATH:\n    command: [sh, -c, \"touch ran\"]\n  CV_VAR:\n    command: [sh, -c, \"touch ran\"]\n",
         );
         let mut cfg = RunConfig::default().var("CV_VAR", "given");
-        resolve_with(&mut cfg, &p, &project_root(&p), &all()).unwrap();
+        resolve_with(&mut cfg, &p, &project_root(&p), &file(&p), &all()).unwrap();
         assert!(!dir.path().join("ran").exists());
         assert_eq!(cfg.lookup("CV_VAR").as_deref(), Some("given"));
         assert!(cfg.command_vars.is_empty());
