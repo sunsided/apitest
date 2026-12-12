@@ -282,6 +282,7 @@ fn run_until_sigint(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) 
         .current_dir(dir)
         .args(args)
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -832,6 +833,7 @@ fn load(dir: &Path, file: &str, test: &str, vars: &[&str]) -> (Option<i32>, Stri
         ])
         .args(vars.iter().flat_map(|v| ["--var", v]))
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .output()
         .unwrap();
     (

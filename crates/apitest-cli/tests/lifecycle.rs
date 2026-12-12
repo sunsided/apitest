@@ -65,6 +65,7 @@ fn apitest(dir: &Path, args: &[&str]) -> Output {
         .env_remove("KEY")
         .env_remove("CLICOLOR_FORCE")
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .output()
         .unwrap()
 }
@@ -344,6 +345,7 @@ fn a_paused_setup_under_fail_fails_the_run_and_still_tears_down() {
         .arg("run")
         .env("APITEST_INTERACTIVE", "fail")
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .output()
         .unwrap();
 
@@ -363,6 +365,7 @@ fn a_load_run_never_pauses_and_says_why_it_stops() {
         .args(["load", "ok.rhai", "-t", "passes", "--iterations", "1"])
         .env("APITEST_INTERACTIVE", "ask")
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .output()
         .unwrap();
 
@@ -372,5 +375,96 @@ fn a_load_run_never_pauses_and_says_why_it_stops() {
     assert!(!out.contains("[Enter] continue"), "{out}");
     // Nothing of the setup ran; the teardown passed over its pause.
     assert_eq!(p.log(), ["teardown"]);
+    assert!(!p.has_state());
+}
+
+/// Runs `apitest <args>` in `dir` with the trust file under `config` and
+/// `APITEST_TRUST_COMMANDS` unset unless `env` sets it.
+#[cfg(unix)]
+fn untrusting(dir: &Path, config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_apitest"))
+        .current_dir(dir)
+        .args(args)
+        .env("XDG_CONFIG_HOME", config)
+        .env_remove("APITEST_TRUST_COMMANDS")
+        .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+/// An untrusted `run:` step stops the run with exit 2 before any step or
+/// test runs; `apitest trust --yes` lets it run, a changed step needs trust
+/// again, and `APITEST_TRUST_COMMANDS=1` runs it without the trust file.
+#[cfg(unix)]
+#[test]
+fn run_steps_need_trust() {
+    let p = project("trust", STEPS);
+    let config = p.0.join("config");
+    let run = |env: &[(&str, &str)]| untrusting(&p.0, &config, &["run"], env);
+
+    let o = run(&[]);
+    let out = output(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}");
+    assert!(out.contains("is not trusted"), "{out}");
+    assert!(out.contains("apitest trust"), "{out}");
+    assert!(!out.contains("passes"), "{out}");
+    assert_eq!(p.log(), [""; 0]);
+    assert!(!p.has_state());
+
+    let o = untrusting(&p.0, &config, &["trust", "--yes"], &[]);
+    assert!(o.status.success(), "{}", output(&o));
+    let o = run(&[]);
+    assert_eq!(o.status.code(), Some(0), "{}", output(&o));
+    assert_eq!(p.log(), ["setup", "teardown"]);
+
+    let nova = std::fs::read_to_string(p.0.join("apitest.nova")).unwrap();
+    let changed = nova.replace("echo setup>>log.txt", "echo again>>log.txt");
+    std::fs::write(p.0.join("apitest.nova"), changed).unwrap();
+    let o = run(&[]);
+    assert_eq!(o.status.code(), Some(2), "{}", output(&o));
+    assert_eq!(p.log(), ["setup", "teardown"]);
+
+    let o = run(&[("APITEST_TRUST_COMMANDS", "1")]);
+    assert_eq!(o.status.code(), Some(0), "{}", output(&o));
+    assert_eq!(p.log(), ["setup", "teardown", "again", "teardown"]);
+}
+
+/// The teardown a kept run recorded runs only while it is trusted: an
+/// untrusted one runs nothing, exits 2 and keeps the state file, and
+/// `apitest trust` lists it so it can be trusted.
+#[cfg(unix)]
+#[test]
+fn a_recorded_teardown_needs_trust() {
+    let p = project("trust-recorded", STEPS);
+    let config = p.0.join("config");
+    std::fs::create_dir_all(p.0.join(".apitest")).unwrap();
+    std::fs::write(
+        p.0.join(".apitest/state.json"),
+        r#"{"version":1,"run":"gone","kept":true,"teardown":[{"run":"echo old>>log.txt"}]}"#,
+    )
+    .unwrap();
+
+    let o = untrusting(&p.0, &config, &["teardown"], &[]);
+    let out = output(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}");
+    assert!(
+        out.contains("`run: \"echo old>>log.txt\"` is not trusted"),
+        "{out}"
+    );
+    assert_eq!(p.log(), [""; 0]);
+    assert!(p.has_state());
+
+    let o = untrusting(&p.0, &config, &["trust", "--list"], &[]);
+    let out = output(&o);
+    assert!(
+        out.contains("teardown left by an earlier run: run: \"echo old>>log.txt\""),
+        "{out}"
+    );
+    let o = untrusting(&p.0, &config, &["trust", "--yes"], &[]);
+    assert!(o.status.success(), "{}", output(&o));
+    let o = untrusting(&p.0, &config, &["teardown"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", output(&o));
+    assert_eq!(p.log(), ["old"]);
     assert!(!p.has_state());
 }

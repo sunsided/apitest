@@ -68,6 +68,7 @@ fn apitest_tui(dir: &Path, args: &[&str]) -> Output {
         .env_remove("KEY")
         .env_remove("CLICOLOR_FORCE")
         .env("NO_COLOR", "1")
+        .env("APITEST_TRUST_COMMANDS", "1")
         .output()
         .unwrap()
 }
@@ -297,6 +298,7 @@ fn in_a_pty(
             .args(["-qec", &shell, "/dev/null"])
             .current_dir(dir)
             .env("VISUAL", "true")
+            .env("APITEST_TRUST_COMMANDS", "1")
             .env_remove("APITEST_AGENT")
             .env_remove("KEY")
             .stdin(Stdio::piped())

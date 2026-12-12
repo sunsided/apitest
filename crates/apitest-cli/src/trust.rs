@@ -1,10 +1,12 @@
-//! `apitest trust`: which `vars:` commands of a project may run.
+//! `apitest trust`: which `vars:` commands and `run:` steps of a project may run.
 //!
 //! A cloned repository must not run code just because someone typed
-//! `apitest run`, so a command of `vars:` runs only once the person trusted
-//! it. The trust file, outside the repository, records a hash of each trusted
-//! command's argv together with the canonical project directory: editing a URL
-//! or a suite needs no new trust, changing a command does.
+//! `apitest run`, so a command of `vars:`, or the `run:` line of a `setup:`
+//! or `teardown:` step, runs only once the person trusted it. The trust
+//! file, outside the repository, records a hash of each trusted command's
+//! argv (or a step's shell string) together with the canonical project
+//! directory: editing a URL or a suite needs no new trust, changing a
+//! command does.
 //!
 //! ```text
 //! apitest trust            # list the commands, ask once, record them
@@ -21,10 +23,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args as ClapArgs;
 
-use apitest::config::{ProjectConfig, VarCommand};
+use apitest::config::ProjectConfig;
 use apitest::digest::{Algorithm, hash};
+use apitest::lifecycle::{DIR_NAME, RunDir};
 
-/// With `1`, every `vars:` command runs without the trust file (for CI).
+/// With `1`, every `vars:` command and `run:` step runs without the trust
+/// file (for CI).
 pub(crate) const TRUST_ENV: &str = "APITEST_TRUST_COMMANDS";
 
 /// The trust file's contents: canonical project directory → hashes of its
@@ -40,7 +44,7 @@ pub(crate) struct Args {
     /// Trust without asking; needed without a terminal.
     #[arg(long, short = 'y', conflicts_with_all = ["list", "revoke"])]
     yes: bool,
-    /// Show the project's commands and whether each is trusted.
+    /// Show the project's commands and `run:` steps, and whether each is trusted.
     #[arg(long, conflicts_with = "revoke")]
     list: bool,
     /// Forget the trust of this project's commands.
@@ -48,12 +52,12 @@ pub(crate) struct Args {
     revoke: bool,
 }
 
-/// Which `vars:` commands may run.
+/// Which `vars:` commands and `run:` steps may run.
 #[derive(Debug, Default)]
 pub(crate) struct Trusted {
     /// Every command may run (`APITEST_TRUST_COMMANDS=1`).
     pub(crate) all: bool,
-    /// Hashes of the trusted commands of the project.
+    /// Hashes of the trusted commands and `run:` lines of the project.
     hashes: BTreeSet<String>,
 }
 
@@ -166,19 +170,10 @@ impl Pin {
             .split_first()
             .ok_or_else(|| anyhow!("the command is empty"))?;
         let resolved = resolve_program(root, program)?;
-        let mut files = vec![];
-        let mut digests = vec![];
         let pinned = has_separator(program).then(|| (0, program, resolved.clone()));
         let rest = rest.iter().enumerate();
         let rest = rest.filter_map(|(i, a)| pinned_arg(root, a).map(|f| (i + 1, a, f)));
-        for (i, name, file) in pinned.into_iter().chain(rest) {
-            let bytes = std::fs::read(&file).with_context(|| format!("reading {}", shown(name)))?;
-            let digest = hex(&hash(Algorithm::Sha256, &bytes));
-            files.push((name.clone(), digest.clone()));
-            // The target too: a link moved to an equal file still changes the pin.
-            let target = std::fs::canonicalize(&file).unwrap_or(file);
-            digests.push((i, key(&target), digest));
-        }
+        let (files, digests) = digests(pinned.into_iter().chain(rest))?;
 
         let encoded = serde_json::to_vec(&(key(root), command, key(&resolved), digests))?;
         Ok(Self {
@@ -187,6 +182,62 @@ impl Pin {
             hash: hex(&hash(Algorithm::Sha256, &encoded)),
         })
     }
+
+    /// Hashes the shell string `line` of a `run:` step of the project in
+    /// `root` (canonical): the exact string, and each of its words that
+    /// [`Pin::of`] would pin as an argument. The shell itself is not pinned,
+    /// and neither is anything the string runs or reads under another name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a pinned file can't be read.
+    pub(crate) fn of_shell(root: &Path, line: &str) -> Result<Self> {
+        // shortcut: words split at whitespace with quotes trimmed; a quoted
+        // name with spaces, `$VARS` and globs pin nothing. A shell lexer if it matters.
+        let words: Vec<String> = line
+            .split_whitespace()
+            .map(|w| w.trim_matches(['\'', '"']).to_string())
+            .collect();
+        // A redirect target is written by the step, so pinning it would void the trust.
+        let named = words
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| !w.contains('>') && (*i == 0 || !words[i - 1].ends_with('>')));
+        let named = named.filter_map(|(i, w)| pinned_arg(root, w).map(|f| (i, w, f)));
+        let (files, digests) = digests(named)?;
+
+        let encoded = serde_json::to_vec(&("run", key(root), line, digests))?;
+        Ok(Self {
+            program: PathBuf::from(if cfg!(windows) { "cmd" } else { "sh" }),
+            files,
+            hash: hex(&hash(Algorithm::Sha256, &encoded)),
+        })
+    }
+}
+
+/// The pinned files of a command: each named file (its position, its name
+/// as written, the file) with the SHA-256 of its bytes, and what enters the
+/// hash: position, canonical target and digest.
+///
+/// # Errors
+///
+/// Fails when a file can't be read.
+#[expect(clippy::type_complexity, reason = "two plain lists, built together")]
+fn digests<'a>(
+    named: impl Iterator<Item = (usize, &'a String, PathBuf)>,
+) -> Result<(Vec<(String, String)>, Vec<(usize, String, String)>)> {
+    let mut files = vec![];
+    let mut digests = vec![];
+    for (i, name, file) in named {
+        let bytes = std::fs::read(&file).with_context(|| format!("reading {}", shown(name)))?;
+        let digest = hex(&hash(Algorithm::Sha256, &bytes));
+        files.push((name.clone(), digest.clone()));
+        // The target too: a link moved to an equal file still changes the pin.
+        let target = std::fs::canonicalize(&file).unwrap_or(file);
+        digests.push((i, key(&target), digest));
+    }
+
+    Ok((files, digests))
 }
 
 /// Whether `program` names a path rather than a program to find in `PATH`.
@@ -351,27 +402,26 @@ fn run(
         all: false,
         hashes: store.get(&key(&root)).cloned().unwrap_or_default(),
     };
-    let commands = &project.var_commands;
-    let pins = pins(&root, commands);
-    if args.list || commands.is_empty() {
-        list(out, &root, commands, &pins, &trusted)?;
+    let entries = entries(project, &root);
+    if args.list || entries.is_empty() {
+        list(out, &root, &entries, &trusted)?;
         return Ok(true);
     }
 
-    if pins
-        .values()
-        .all(|p| p.as_ref().is_ok_and(|p| trusted.allows(p)))
+    if entries
+        .iter()
+        .all(|e| e.pin.as_ref().is_ok_and(|p| trusted.allows(p)))
     {
         writeln!(out, "every command is trusted already")?;
         return Ok(true);
     }
 
-    list(out, &root, commands, &pins, &trusted)?;
+    list(out, &root, &entries, &trusted)?;
     let mut hashes = BTreeSet::new();
-    for (name, pin) in &pins {
-        match pin {
+    for e in &entries {
+        match &e.pin {
             Ok(pin) => hashes.insert(pin.hash.clone()),
-            Err(e) => bail!("vars.{}: {e:#}; fix it, then trust again", shown(name)),
+            Err(err) => bail!("{}: {err:#}; fix it, then trust again", e.context()),
         };
     }
 
@@ -380,9 +430,9 @@ fn run(
     }
 
     // What was shown is what gets trusted: a file changed meanwhile is not.
-    let again: Option<BTreeSet<String>> = self::pins(&root, commands)
-        .into_values()
-        .map(|p| p.ok().map(|p| p.hash))
+    let again: Option<BTreeSet<String>> = self::entries(project, &root)
+        .into_iter()
+        .map(|e| e.pin.ok().map(|p| p.hash))
         .collect();
     if again.as_ref() != Some(&hashes) {
         bail!("the commands or their files changed while asking: run `apitest trust` again");
@@ -394,7 +444,7 @@ fn run(
     writeln!(
         out,
         "trusted {} command(s) of {}",
-        commands.len(),
+        entries.len(),
         root.display()
     )?;
     Ok(true)
@@ -430,10 +480,7 @@ fn ask(terminal: bool, input: &mut impl BufRead, out: &mut impl Write) -> Result
         bail!("not asking without a terminal: pass --yes to trust these commands");
     }
 
-    write!(
-        out,
-        "Run these commands when apitest needs their variables? [y/N] "
-    )?;
+    write!(out, "Run these commands when apitest needs them? [y/N] ")?;
     out.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
@@ -445,56 +492,108 @@ fn ask(terminal: bool, input: &mut impl BufRead, out: &mut impl Write) -> Result
     Ok(yes)
 }
 
-/// The [`Pin`] of each command, by variable name.
-fn pins(root: &Path, commands: &BTreeMap<String, VarCommand>) -> BTreeMap<String, Result<Pin>> {
-    commands
-        .iter()
-        .map(|(name, c)| (name.clone(), Pin::of(root, &c.command)))
-        .collect()
+/// One command trust covers: a `vars:` command, or the `run:` line of a
+/// `setup:` or `teardown:` step.
+struct Entry {
+    /// What the list calls it: the variable's name, or the step's phase.
+    label: String,
+    /// The command as shown: its argv, or `run:` and its shell string.
+    text: String,
+    /// Whether it is a step's shell string rather than an argv.
+    shell: bool,
+    /// Its pin, or why it can't be trusted.
+    pin: Result<Pin>,
+}
+
+impl Entry {
+    /// Where the command is, for an error: `vars.NAME`, or the step.
+    fn context(&self) -> String {
+        if self.shell {
+            format!("{}: {}", self.label, self.text)
+        } else {
+            format!("vars.{}", self.label)
+        }
+    }
+}
+
+/// The commands of the project in `root` (canonical) that trust covers:
+/// its `vars:` commands, the `run:` lines of its `setup:` and `teardown:`,
+/// and those of a teardown an earlier run left in `.apitest/state.json`.
+fn entries(project: &ProjectConfig, root: &Path) -> Vec<Entry> {
+    let vars = project.var_commands.iter().map(|(name, c)| Entry {
+        label: shown(name),
+        text: argv(&c.command),
+        shell: false,
+        pin: Pin::of(root, &c.command),
+    });
+    // Best effort: an unreadable state file is reported by the run that needs it.
+    let left = RunDir::new(project.root.join(DIR_NAME))
+        .read()
+        .ok()
+        .flatten()
+        .map(|s| s.teardown)
+        .unwrap_or_default();
+    let left = left.iter().filter(|s| !project.teardown.contains(s));
+    let steps = (project.setup.iter().map(|s| ("setup", s)))
+        .chain(project.teardown.iter().map(|s| ("teardown", s)))
+        .chain(left.map(|s| ("teardown left by an earlier run", s)));
+    let steps = steps.filter_map(|(phase, step)| {
+        let line = step.run.as_ref()?;
+        Some(Entry {
+            label: phase.to_string(),
+            text: format!("run: {}", shown(line)),
+            shell: true,
+            pin: Pin::of_shell(root, line),
+        })
+    });
+    vars.chain(steps).collect()
 }
 
 /// Writes the project's commands, each marked trusted or not, with the
 /// files it pins, and what trust does not cover.
-fn list(
-    out: &mut impl Write,
-    root: &Path,
-    commands: &BTreeMap<String, VarCommand>,
-    pins: &BTreeMap<String, Result<Pin>>,
-    trusted: &Trusted,
-) -> Result<()> {
-    if pins.is_empty() {
-        writeln!(out, "{} has no commands in `vars:`", root.display())?;
+fn list(out: &mut impl Write, root: &Path, entries: &[Entry], trusted: &Trusted) -> Result<()> {
+    if entries.is_empty() {
+        writeln!(
+            out,
+            "{} has no commands in `vars:` and no `run:` steps",
+            root.display()
+        )?;
         return Ok(());
     }
 
     writeln!(out, "commands of {}:", root.display())?;
-    for (name, pin) in pins {
-        let state = match pin {
+    for e in entries {
+        let state = match &e.pin {
             Ok(p) if trusted.allows(p) => "trusted  ",
             _ => "untrusted",
         };
-        let argv = argv(&commands[name].command);
-        writeln!(out, "  {state}  {}: {argv}", shown(name))?;
-        match pin {
-            Ok(p) => {
-                writeln!(
-                    out,
-                    "               runs {}",
-                    shown(&p.program.to_string_lossy())
-                )?;
-                for (file, digest) in &p.files {
-                    let short = digest.get(..12).unwrap_or(digest);
-                    writeln!(out, "               pins {} sha256:{short}", shown(file))?;
-                }
-            }
-            Err(e) => writeln!(out, "               cannot be trusted: {e:#}")?,
+        writeln!(out, "  {state}  {}: {}", e.label, e.text)?;
+        match &e.pin {
+            Ok(p) if e.shell => writeln!(
+                out,
+                "               runs through the shell ({} {})",
+                p.program.display(),
+                if cfg!(windows) { "/C" } else { "-c" }
+            )?,
+            Ok(p) => writeln!(
+                out,
+                "               runs {}",
+                shown(&p.program.to_string_lossy())
+            )?,
+            Err(err) => writeln!(out, "               cannot be trusted: {err:#}")?,
+        }
+
+        for (file, digest) in e.pin.iter().flat_map(|p| &p.files) {
+            let short = digest.get(..12).unwrap_or(digest);
+            writeln!(out, "               pins {} sha256:{short}", shown(file))?;
         }
     }
 
     writeln!(
         out,
         "Not pinned: anything else a command runs or reads, such as files its scripts \
-         open, `--opt=path` arguments, directories and `sh -c` strings."
+         open, `--opt=path` arguments, directories and `sh -c` strings. A `run:` step \
+         is a shell string: trust covers the string and only the files its words name."
     )?;
     Ok(())
 }
@@ -567,6 +666,7 @@ fn hidden(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apitest::config::VarCommand;
 
     /// Writes an executable script.
     fn write_script(path: &Path, text: &str) {
@@ -854,5 +954,72 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&b, &link).unwrap();
         assert!(!trusted());
+    }
+
+    /// Whether `trusted` lets the `run:` line `line` of the project in `root` run.
+    fn step_allowed(trusted: &Trusted, root: &Path, line: &str) -> bool {
+        Pin::of_shell(root, line).is_ok_and(|p| trusted.allows(&p))
+    }
+
+    /// The `run:` line of a setup step, naming `./mint`, `aud.txt` and a redirect target.
+    const LINE: &str = "sh ./mint aud.txt >>log.txt";
+
+    /// A setup with [`LINE`] and a pause, and a teardown that tries to spoof the prompt.
+    const STEPS: &str = "setup:\n  - run: \"sh ./mint aud.txt >>log.txt\"\n  - pause: plug in\n\
+                    teardown:\n  - run: \"echo x\\u202e\\u001b[2J\"\n";
+
+    /// The `run:` lines of setup and teardown are listed, escaped, with what
+    /// they pin; `pause:` steps are not.
+    #[test]
+    fn run_steps_are_listed_escaped() {
+        let (dir, p, path) = project(STEPS);
+        let root = project_root(&p);
+        std::fs::write(dir.path().join("log.txt"), "").unwrap();
+
+        let (_, out) = trust_with(&args(false, true, false), &p, &path, None);
+        assert!(
+            out.contains("untrusted  setup: run: \"sh ./mint aud.txt >>log.txt\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("teardown: run: \"echo x\\u{202e}\\u{1b}[2J\""),
+            "{out}"
+        );
+        assert!(out.contains("runs through the shell"), "{out}");
+        assert!(out.contains("pins ./mint sha256:"), "{out}");
+        assert!(out.contains("pins aud.txt sha256:"), "{out}");
+        assert!(!out.contains("pins log.txt"), "{out}");
+        assert!(!out.contains("plug in"), "{out}");
+        assert!(out.contains("only the files its words name"), "{out}");
+        assert!(!step_allowed(
+            &Trusted::load(&path, &root).unwrap(),
+            &root,
+            LINE
+        ));
+    }
+
+    /// Trusting covers the `run:` lines; a changed line or a changed file
+    /// one of its words names needs trust again, a redirect target does not.
+    #[test]
+    fn changed_run_step_needs_trust_again() {
+        let (dir, p, path) = project(STEPS);
+        let root = project_root(&p);
+        std::fs::write(dir.path().join("log.txt"), "").unwrap();
+        let trusted = || Trusted::load(&path, &root).unwrap();
+
+        let (yes, out) = trust_with(&args(true, false, false), &p, &path, None);
+        assert!(yes.unwrap(), "{out}");
+        assert!(out.contains("trusted 2 command(s)"), "{out}");
+        assert!(step_allowed(&trusted(), &root, LINE));
+        std::fs::write(dir.path().join("log.txt"), "ran").unwrap();
+        assert!(step_allowed(&trusted(), &root, LINE));
+
+        assert!(!step_allowed(
+            &trusted(),
+            &root,
+            "sh ./mint aud.txt >>log2.txt"
+        ));
+        std::fs::write(dir.path().join("aud.txt"), "admin").unwrap();
+        assert!(!step_allowed(&trusted(), &root, LINE));
     }
 }

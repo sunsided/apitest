@@ -12,8 +12,14 @@
 //! cancels the run. A run that does not ask never prompts: under `skip` a
 //! setup with a pause runs no step and no test ([`SetupSkipped`]), under
 //! `fail` it fails, and a teardown pause is passed over in both.
+//!
+//! A `run:` step runs only once trusted, as a `vars:` command (see
+//! [`crate::trust`]): before the first step, every `run:` line about to run
+//! is checked, and one that is not trusted stops the command before anything
+//! runs.
 
 use std::fs::File;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -24,6 +30,8 @@ use apitest::lifecycle::{DIR_NAME, RunDir, Start, State, on_start, process_run_i
 use apitest::prompt::{Prompt, PromptKind, Verdict};
 use apitest::runner::{RunConfig, run_suite};
 use apitest::script::{LoadOptions, load_suites};
+
+use crate::trust::{Pin, TRUST_ENV, Trusted, project_root, shown};
 
 /// Why a setup did not run: it has a `pause:` step, and the run's
 /// interactive policy is `skip`. The run skips its tests and still passes,
@@ -52,6 +60,8 @@ pub(crate) struct Session<'a> {
     owns: bool,
     /// Colour in the reports of suite steps.
     color: bool,
+    /// Which `run:` steps may run.
+    trusted: Trusted,
 }
 
 /// Takes the lock on the project's setup for this command. `None` when there
@@ -60,8 +70,21 @@ pub(crate) struct Session<'a> {
 ///
 /// # Errors
 ///
-/// Fails when another run holds the project.
+/// Fails when another run holds the project, or the trust file is broken.
 pub(crate) fn open(project: Option<&ProjectConfig>, color: bool) -> Result<Option<Session<'_>>> {
+    open_with(project, color, Trusted::from_process)
+}
+
+/// [`open`], with the trust of the project directory from `trust`.
+///
+/// # Errors
+///
+/// As [`open`].
+fn open_with(
+    project: Option<&ProjectConfig>,
+    color: bool,
+    trust: impl FnOnce(&Path) -> Result<Trusted>,
+) -> Result<Option<Session<'_>>> {
     let Some(project) = project else {
         return Ok(None);
     };
@@ -78,6 +101,7 @@ pub(crate) fn open(project: Option<&ProjectConfig>, color: bool) -> Result<Optio
         _lock: lock,
         owns: true,
         color,
+        trusted: trust(&project_root(project))?,
     }))
 }
 
@@ -87,13 +111,23 @@ pub(crate) fn open(project: Option<&ProjectConfig>, color: bool) -> Result<Optio
 /// # Errors
 ///
 /// Fails when another run holds the project, the state file is unreadable,
-/// `stale: fail` meets an aborted run, or that run's teardown fails.
+/// `stale: fail` meets an aborted run, a `run:` step about to run is not
+/// trusted, or the aborted run's teardown fails.
 pub(crate) async fn begin<'a>(
     project: Option<&'a ProjectConfig>,
     cfg: &RunConfig,
     color: bool,
 ) -> Result<Option<Session<'a>>> {
-    let Some(mut session) = open(project, color)? else {
+    start(open(project, color)?, cfg).await
+}
+
+/// [`begin`] with the session [`open`] gave.
+///
+/// # Errors
+///
+/// As [`begin`].
+async fn start<'a>(session: Option<Session<'a>>, cfg: &RunConfig) -> Result<Option<Session<'a>>> {
+    let Some(mut session) = session else {
         return Ok(None);
     };
     let project = session.project;
@@ -109,8 +143,13 @@ pub(crate) async fn begin<'a>(
             "an earlier run was aborted before its teardown (`stale: fail`); run `apitest teardown`"
         ),
         Start::Recover => {
-            eprintln!("an earlier run was aborted before its teardown; cleaning up after it");
             let steps = left.map(|s| s.teardown).unwrap_or_default();
+            // All of them before any: a refused run leaves the state as it was.
+            session.check_trust(
+                steps.iter().chain(&project.setup).chain(&project.teardown),
+                cfg,
+            )?;
+            eprintln!("an earlier run was aborted before its teardown; cleaning up after it");
             if !session.teardown(&steps, cfg).await {
                 bail!(
                     "cleaning up after an aborted run failed; fix the step and run `apitest teardown`, or set `stale: ignore`"
@@ -119,7 +158,9 @@ pub(crate) async fn begin<'a>(
 
             session.dir.clear()?;
         }
-        Start::Fresh => {}
+        Start::Fresh => {
+            session.check_trust(project.setup.iter().chain(&project.teardown), cfg)?;
+        }
     }
 
     // Written before the first step: a run killed during setup is cleaned up too.
@@ -211,18 +252,55 @@ impl Session<'_> {
     ///
     /// # Errors
     ///
-    /// Fails when the state file is unreadable or cannot be removed.
+    /// Fails when the state file is unreadable or cannot be removed, or a
+    /// `run:` step is not trusted; then no step runs and the state stays.
     pub(crate) async fn teardown_left(self, cfg: &RunConfig) -> Result<bool> {
         let steps = match self.dir.read()? {
             Some(state) => state.teardown,
             None => self.project.teardown.clone(),
         };
+        self.check_trust(&steps, cfg)?;
         if !self.teardown(&steps, cfg).await {
             return Ok(false);
         }
 
         self.dir.clear()?;
         Ok(true)
+    }
+
+    /// Refuses unless every `run:` line of `steps` is trusted, as it is now:
+    /// its string and the files its words name.
+    ///
+    /// Checked once, before the first step: a step may well change a file
+    /// another one names (a teardown that removes what the setup wrote).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the first untrusted step and how to trust it.
+    fn check_trust<'s>(
+        &self,
+        steps: impl IntoIterator<Item = &'s RunStep>,
+        cfg: &RunConfig,
+    ) -> Result<()> {
+        if self.trusted.all {
+            return Ok(());
+        }
+
+        let root = project_root(self.project);
+        for line in steps.into_iter().filter_map(|s| s.run.as_ref()) {
+            let why = match Pin::of_shell(&root, line) {
+                Ok(pin) if self.trusted.allows(&pin) => continue,
+                Ok(_) => "is not trusted".to_string(),
+                Err(e) => format!("can't be trusted: {e:#}"),
+            };
+            let step = cfg.redactor.redact(&format!("run: {}", shown(line)));
+            bail!(
+                "the step `{step}` {why}; nothing ran. Check the steps with `apitest trust`, which \
+                 asks to trust them (in CI set {TRUST_ENV}=1)"
+            );
+        }
+
+        Ok(())
     }
 
     /// Runs one step of `phase` (`setup` or `teardown`): a shell command in
@@ -372,7 +450,15 @@ mod tests {
     use apitest::runner::RunConfig;
     use apitest::suite::BoxFut;
 
-    use super::{SetupSkipped, begin, open};
+    use crate::trust::Trusted;
+
+    use super::{SetupSkipped, open_with, start};
+
+    /// Trust for a test: every `run:` step may run.
+    #[expect(clippy::unnecessary_wraps, reason = "the shape `open_with` takes")]
+    fn all(_: &std::path::Path) -> anyhow::Result<Trusted> {
+        Ok(Trusted::all())
+    }
 
     /// Gives scripted verdicts in order, then reports the end of input, and
     /// keeps every prompt it was shown.
@@ -476,7 +562,7 @@ mod tests {
         answers: Vec<Verdict>,
     ) -> (anyhow::Result<()>, RunConfig) {
         let (cfg, _) = cfg(InteractivePolicy::Ask, answers);
-        let session = open(Some(project), false).unwrap().unwrap();
+        let session = open_with(Some(project), false, all).unwrap().unwrap();
         (session.setup(&cfg).await, cfg)
     }
 
@@ -502,7 +588,7 @@ mod tests {
             setup: vec![pause("type s3cr3t-pin"), log("late")],
             ..project(&dir)
         };
-        let session = open(Some(&project), false).unwrap().unwrap();
+        let session = open_with(Some(&project), false, all).unwrap().unwrap();
 
         let err = format!("{:#}", session.setup(&cfg).await.unwrap_err());
 
@@ -541,7 +627,7 @@ mod tests {
         let dir = Dir::new("teardown");
         let project = project(&dir);
         let (asks, seen) = cfg(InteractivePolicy::Ask, vec![Verdict::Continue]);
-        let session = open(Some(&project), false).unwrap().unwrap();
+        let session = open_with(Some(&project), false, all).unwrap().unwrap();
         assert!(session.teardown(&project.teardown, &asks).await);
         assert_eq!(seen.lock().unwrap()[0].test, "run teardown");
 
@@ -557,7 +643,7 @@ mod tests {
             let dir = Dir::new(&format!("policy-{policy}"));
             let project = project(&dir);
             let (cfg, seen) = cfg(policy, vec![]);
-            let session = open(Some(&project), false).unwrap().unwrap();
+            let session = open_with(Some(&project), false, all).unwrap().unwrap();
 
             let err = session.setup(&cfg).await.unwrap_err();
 
@@ -591,10 +677,69 @@ mod tests {
         };
         let (cfg, seen) = cfg(InteractivePolicy::Skip, vec![]);
 
-        let session = begin(Some(&project), &cfg, false).await.unwrap().unwrap();
+        let session = start(open_with(Some(&project), false, all).unwrap(), &cfg)
+            .await
+            .unwrap()
+            .unwrap();
         session.setup(&cfg).await.unwrap();
 
         assert_eq!(dir.log(), ["stale", "setup"]);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// An untrusted `run:` step stops the start before any step runs and
+    /// before the run is recorded.
+    #[tokio::test]
+    async fn an_untrusted_step_runs_nothing() {
+        let dir = Dir::new("untrusted");
+        let project = project(&dir);
+        let (cfg, _) = cfg(InteractivePolicy::Ask, vec![]);
+        let none = |_: &std::path::Path| Ok(Trusted::default());
+
+        let err = start(open_with(Some(&project), false, none).unwrap(), &cfg)
+            .await
+            .err()
+            .unwrap();
+
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("`run: \"echo one>>log.txt\"` is not trusted"),
+            "{err}"
+        );
+        assert!(err.contains("apitest trust") && err.contains("APITEST_TRUST_COMMANDS=1"));
+        assert_eq!(dir.log(), [""; 0]);
+        assert!(!dir.0.join(".apitest/state.json").exists());
+    }
+
+    /// The teardown a kept run recorded runs only if its steps are trusted
+    /// now; else nothing runs and the state stays for a later teardown.
+    #[tokio::test]
+    async fn an_untrusted_recorded_teardown_keeps_the_state() {
+        let dir = Dir::new("recorded");
+        let state = dir.0.join(".apitest/state.json");
+        std::fs::create_dir_all(dir.0.join(".apitest")).unwrap();
+        std::fs::write(
+            &state,
+            r#"{"version":1,"run":"gone","kept":true,"teardown":[{"run":"echo old>>log.txt"}]}"#,
+        )
+        .unwrap();
+        let project = ProjectConfig {
+            root: dir.0.clone(),
+            ..ProjectConfig::default()
+        };
+        let (cfg, _) = cfg(InteractivePolicy::Ask, vec![]);
+        let none = |_: &std::path::Path| Ok(Trusted::default());
+
+        let session = open_with(Some(&project), false, none).unwrap().unwrap();
+        let err = format!("{:#}", session.teardown_left(&cfg).await.unwrap_err());
+
+        assert!(err.contains("is not trusted"), "{err}");
+        assert_eq!(dir.log(), [""; 0]);
+        assert!(state.exists());
+
+        let session = open_with(Some(&project), false, all).unwrap().unwrap();
+        assert!(session.teardown_left(&cfg).await.unwrap());
+        assert_eq!(dir.log(), ["old"]);
+        assert!(!state.exists());
     }
 }
