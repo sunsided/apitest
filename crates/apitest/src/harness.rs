@@ -89,7 +89,7 @@ use crate::contract::DriftReport;
 use crate::interactive::InteractivePolicy;
 use crate::lifecycle::Stale;
 use crate::report::{Outcome, SuiteReport, TestReport, junit_xml};
-use crate::runner::{RunConfig, RunFixtures, run_suite_in, skip_suite, update_lockfile};
+use crate::runner::{RunConfig, run_in_fixtures, skip_suite, update_lockfile};
 use crate::suite::Suite;
 
 /// What to run, plus resources (servers, temp dirs, ...) to keep alive meanwhile.
@@ -455,8 +455,10 @@ fn run_phase(rt: &Runtime, hooks: &hooks::Hooks, phase: &str) -> ! {
 }
 
 /// Runs the run setup, the run fixtures, the selected suites in order, the
-/// `finally` checks, the run fixtures' teardowns and the run teardown. Returns
-/// the suite reports and the named results of the checks and the teardowns.
+/// `finally` checks, the run fixtures' teardowns and the run teardown, through
+/// the library's run loop ([`run_in_fixtures`]). Returns the suite reports,
+/// the last one carrying the run fixtures' teardown failures, and the named
+/// results of the checks and the run teardown.
 ///
 /// `suites` is every suite of the plan and the selected ones: run fixtures
 /// come from all of them, since under nextest the selected test's suite is
@@ -482,47 +484,29 @@ fn execute(
         } else {
             hooks.begin(nextest_run).await
         };
-        let (held, mut setup_error) = match begun {
-            Ok(held) => (held, None),
-            Err(e) => (None, Some(e)),
+        let run_finally = async || {
+            let mut checks = vec![];
+            if nextest_run.is_none() && !suites.is_empty() {
+                for (name, f) in finally {
+                    checks.push((format!("apitest::[finally] {name}"), f().await));
+                }
+            }
+
+            checks
         };
-        let set_up = setup_error.is_none();
-
-        let mut run = RunFixtures::none();
-        if setup_error.is_none() && !suites.is_empty() {
-            match RunFixtures::setup(all, config).await {
-                Ok(r) => run = r,
-                Err(e) => setup_error = Some(e),
+        // A failed run fixture teardown lands on the last report, so it
+        // reaches the event stream and, under nextest, the folded trials.
+        let (held, mut reports, mut checks) = match begun {
+            Ok(held) => {
+                let (reports, _, checks) =
+                    run_in_fixtures((all, suites), config, run_finally, |_| {}, |_| {}).await;
+                (held, reports, checks)
             }
-        }
-
-        let mut reports = vec![];
-        for s in suites {
-            reports.push(match &setup_error {
-                None => run_suite_in(s, config, &run).await,
-                Some(e) => skip_suite(s, config, e),
-            });
-        }
-
-        let mut checks = vec![];
-        if nextest_run.is_none() && !suites.is_empty() && set_up {
-            for (name, f) in finally {
-                checks.push((format!("apitest::[finally] {name}"), f().await));
+            Err(e) => {
+                let reports = suites.iter().map(|s| skip_suite(s, config, &e)).collect();
+                (None, reports, vec![])
             }
-        }
-
-        let errors = run.teardown().await;
-        if !errors.is_empty() {
-            let message = config.redactor.redact(&errors.join("\n"));
-            if nextest_run.is_some() {
-                eprintln!("apitest: run fixture teardown failed: {message}");
-            }
-
-            checks.push((
-                "apitest::[teardown] run fixtures".to_string(),
-                Err(anyhow::anyhow!(message)),
-            ));
-        }
+        };
 
         if let Some(held) = held {
             checks.push(("apitest::[teardown]".to_string(), hooks.end(held).await));
@@ -923,6 +907,56 @@ mod tests {
         );
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].0, "apitest::[finally] still checked");
+    }
+
+    /// A failed run fixture teardown lands on the last suite's report, after
+    /// the `finally` checks, and not as a check of its own.
+    #[test]
+    fn a_failed_run_fixture_teardown_fails_the_last_suite() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (o1, o2) = (order.clone(), order.clone());
+        let suites = [
+            Suite::new("a")
+                .fixture_with_teardown(
+                    "db",
+                    crate::context::Scope::Run,
+                    |_| async { Ok(1) },
+                    move |_| {
+                        o1.lock().unwrap().push("teardown");
+                        async { Err(anyhow!("db gone")) }
+                    },
+                )
+                .test("t", |_| async { Ok(()) }),
+            Suite::new("b").test("t", |_| async { Ok(()) }),
+        ];
+        let finally: Vec<(String, super::Finally)> = vec![(
+            "checked".into(),
+            Box::new(move || {
+                o2.lock().unwrap().push("finally");
+                Box::pin(async { Ok(()) })
+            }),
+        )];
+        let config = crate::runner::RunConfig::default().quiet(true);
+        let (reports, checks) = super::execute(
+            &rt,
+            (&suites, &suites),
+            &config,
+            &super::hooks::Hooks::default(),
+            finally,
+            None,
+        );
+
+        assert_eq!(reports[0].teardown_errors, Vec::<String>::new());
+        let errors = reports[1].teardown_errors.join("\n");
+        assert!(errors.contains("db gone"), "{errors}");
+        let names: Vec<&str> = checks.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["apitest::[finally] checked"]);
+        assert_eq!(*order.lock().unwrap(), ["finally", "teardown"]);
+        assert!(!reports[1].passed());
     }
 
     /// A passed report of `suite` with its tests run.

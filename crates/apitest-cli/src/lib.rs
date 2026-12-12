@@ -40,8 +40,8 @@ use apitest::load::{Executor, LoadPlan, Scenario, Stage, Threshold, parse_durati
 use apitest::redact::Redactor;
 use apitest::report::{html_report, junit_xml, markdown_report};
 use apitest::runner::{
-    RunConfig, RunFixtures, check_drift, run_suite_in, selects_tests, skip_suite,
-    skip_suite_unasked, update_lockfile,
+    RunConfig, check_drift, run_suites_reporting, selects_tests, skip_suite, skip_suite_unasked,
+    update_lockfile,
 };
 use apitest::script::{LoadOptions, load_suites};
 use apitest::suite::Suite;
@@ -778,9 +778,9 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
     };
     let (owned, c) = (suites.clone(), cfg.clone());
     let started = Instant::now();
-    let (reports, setup, fixture_errors) = observe_run(&suites, &cfg, async move {
-        let out = run_and_print(&owned, &c, setup, selected, color).await;
-        let passed = out.2.is_empty() && out.0.iter().all(apitest::SuiteReport::passed);
+    let (reports, setup) = observe_run(&suites, &cfg, async move {
+        let out = run_and_print(&owned, &c, setup, color).await;
+        let passed = out.0.iter().all(apitest::SuiteReport::passed);
         (out, passed)
     })
     .await;
@@ -791,15 +791,11 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         print_summary(&reports, wall_ms, cfg.quiet, color);
     }
 
-    for e in &fixture_errors {
-        eprintln!("run fixture teardown failed: {}", cfg.redactor.redact(e));
-    }
-
     // A setup that failed half-way is never kept.
     let torn_down = match session {
         Some(s) => s.end(&cfg, args.keep && setup.is_ok()).await,
         None => true,
-    } && fixture_errors.is_empty();
+    };
 
     if let Some(w) = writer {
         w.finish()?;
@@ -865,41 +861,35 @@ fn cancel_on_ctrl_c(cancel: apitest::Cancel, before_exit: fn()) {
 }
 
 /// Runs the suites of `apitest run` after the run setup, printing each report,
-/// or skips them when `setup` failed. With a test `selected`, the run
-/// fixtures are set up before the first suite and torn down after the last.
-/// Returns the reports, the setup outcome including the run fixtures, and
-/// the errors of their teardown.
+/// or skips them when `setup` failed. The run fixtures are set up before the
+/// first suite and torn down after the last, whose report carries their
+/// teardown failures ([`run_suites_reporting`]). Returns the reports and the
+/// setup outcome including the run fixtures.
 async fn run_and_print(
     suites: &[Suite],
     cfg: &RunConfig,
     setup: Result<()>,
-    selected: bool,
     color: bool,
-) -> (Vec<apitest::SuiteReport>, Result<()>, Vec<String>) {
-    let (setup, run) = match setup {
-        Ok(()) if selected => match RunFixtures::setup(suites, cfg).await {
-            Ok(run) => (Ok(()), run),
-            Err(e) => (Err(e), RunFixtures::none()),
-        },
-        other => (other, RunFixtures::none()),
+) -> (Vec<apitest::SuiteReport>, Result<()>) {
+    // miette on the terminal; the JUnit and JSON reports stay plain.
+    let print = |r: &apitest::SuiteReport| print!("{}", r.render_terminal(color));
+    let e = match setup {
+        Ok(()) => return run_suites_reporting(suites, cfg, print).await,
+        Err(e) => e,
     };
 
-    let mut reports = vec![];
-    for s in suites {
-        let r = match &setup {
-            Ok(()) => run_suite_in(s, cfg, &run).await,
-            Err(e) if e.is::<lifecycle::SetupSkipped>() => {
+    let reports = suites
+        .iter()
+        .map(|s| {
+            if e.is::<lifecycle::SetupSkipped>() {
                 skip_suite_unasked(s, cfg, &e.to_string())
+            } else {
+                skip_suite(s, cfg, &e)
             }
-            Err(e) => skip_suite(s, cfg, e),
-        };
-        // miette on the terminal; the JUnit and JSON reports stay plain.
-        print!("{}", r.render_terminal(color));
-        reports.push(r);
-    }
-
-    let errors = run.teardown().await;
-    (reports, setup, errors)
+        })
+        .inspect(print)
+        .collect();
+    (reports, Err(e))
 }
 
 /// Writes the `JUnit`, JSON, HTML and Markdown reports of a run, to the

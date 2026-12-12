@@ -919,7 +919,7 @@ mod tests {
     async fn keys_drive_runs_and_the_screen_shows_them() {
         let mut console = Scripted::new(&[
             ("plug in the reader", key('s')),
-            ("db gone", key('e')),
+            ("run #1 · failed", key('e')),
             ("no editor here", key('j')),
             ("", key('j')),
             ("", key('j')),
@@ -953,6 +953,7 @@ mod tests {
         assert_eq!(console.edits, [PathBuf::from("s.rhai")]);
         for shown in [
             "run #1 · failed",
+            "cleanup 'fixture 'db'",
             "3 tests: 0 passed, 2 failed, 1 skipped",
             "hello from ok",
             "cleanup failed: cleanup 'drop'",

@@ -1056,3 +1056,53 @@ fn a_load_run_that_stops_early_with_events_exits_at_once() {
     };
     assert_eq!(status.code(), Some(2));
 }
+
+/// A run fixture whose teardown fails fails the run: the last suite's report
+/// carries the error in the JSON and `JUnit` reports and the event stream,
+/// and the exit code is 1.
+#[test]
+fn a_failed_run_fixture_teardown_fails_the_reports() {
+    let p = project("run-fixture-teardown");
+    std::fs::write(
+        p.0.join("a.rhai"),
+        r#"
+        let s = suite("a");
+        s.fixture("shared", "run", |cx| { "v1" }, |cx| { throw "db gone"; });
+        s.test("uses it", |cx| { assert_eq(cx.get("shared"), "v1"); });
+        s
+        "#,
+    )
+    .unwrap();
+
+    let o = apitest_run(
+        &p.0,
+        &[
+            "a.rhai", "--var", "KEY=k", "--json", "out.json", "--junit", "out.xml", "--events",
+            "ndjson",
+        ],
+    );
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.0.join("out.json")).unwrap()).unwrap();
+    let teardown = json[0]["teardown_errors"].to_string();
+    assert!(teardown.contains("db gone"), "{json}");
+
+    let xml = std::fs::read_to_string(p.0.join("out.xml")).unwrap();
+    assert!(
+        xml.contains("<error type=\"TeardownError\"") && xml.contains("db gone"),
+        "{xml}"
+    );
+    assert!(xml.contains("errors=\"1\""), "{xml}");
+
+    let ev = events(&err);
+    let finished: Vec<&serde_json::Value> = ev
+        .iter()
+        .filter(|e| e["event"] == "suite_finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{err}");
+    let teardown = finished[0]["report"]["teardown_errors"].to_string();
+    assert!(teardown.contains("db gone"), "{err}");
+    assert_eq!(ev.last().unwrap()["outcome"]["status"], "failed", "{err}");
+}
