@@ -480,9 +480,11 @@ fn run_phase(rt: &Runtime, hooks: &hooks::Hooks, phase: &str) -> ! {
 
 /// Runs the run setup, the run fixtures, the selected suites in order, the
 /// `finally` checks, the run fixtures' teardowns and the run teardown, through
-/// the library's run loop ([`run_in_fixtures`]). Returns the suite reports,
-/// the last one carrying the run fixtures' teardown failures, and the named
-/// results of the checks and the run teardown.
+/// the library's run loop ([`run_in_fixtures`]), then writes the lockfile
+/// ([`lock_after_run`]), all before the last suite is finished. Returns the
+/// suite reports, the last one carrying the run fixtures' teardown failures
+/// and a failed lockfile write, and the named results of the checks and the
+/// run teardown.
 ///
 /// `suites` is every suite of the plan and the selected ones: run fixtures
 /// come from all of them, since under nextest the selected test's suite is
@@ -518,25 +520,41 @@ fn execute(
 
             checks
         };
-        // A failed run fixture teardown lands on the last report, so it
-        // reaches the event stream and, under nextest, the folded trials.
-        let (held, mut reports, mut checks) = match begun {
-            Ok(held) => {
-                let (reports, _, checks) =
-                    run_in_fixtures((all, suites), config, run_finally, |_| {}, |_| {}).await;
-                (held, reports, checks)
+        // A failed run fixture teardown and a failed lockfile write land on
+        // the last report, so they reach the event stream and, under nextest,
+        // the folded trials. The run teardown comes first: the lockfile write
+        // needs its outcome.
+        let mut held = None;
+        let (mut reports, mut checks, ended) = match begun {
+            Ok(h) => {
+                held = h;
+                let end_and_lock =
+                    async |reports: &mut [SuiteReport], checks: &mut Vec<(String, Result<()>)>| {
+                        if let Some(h) = held.take() {
+                            checks.push(("apitest::[teardown]".to_string(), hooks.end(h).await));
+                        }
+
+                        lock_after_run((all, suites), config, reports, checks);
+                    };
+                let (reports, setup, checks) =
+                    run_in_fixtures((all, suites), config, run_finally, end_and_lock, |_| {}).await;
+                (reports, checks, setup.is_ok())
             }
             Err(e) => {
                 let reports = suites.iter().map(|s| skip_suite(s, config, &e)).collect();
-                (None, reports, vec![])
+                (reports, vec![], false)
             }
         };
 
-        if let Some(held) = held {
-            checks.push(("apitest::[teardown]".to_string(), hooks.end(held).await));
+        // A failed run setup or run fixture skipped `end_and_lock`.
+        if !ended {
+            if let Some(h) = held {
+                checks.push(("apitest::[teardown]".to_string(), hooks.end(h).await));
+            }
+
+            lock_after_run((all, suites), config, &mut reports, &checks);
         }
 
-        lock_after_run((all, suites), config, &mut reports, &checks);
         (reports, checks)
     })
 }
@@ -1000,6 +1018,59 @@ mod tests {
         assert_eq!(names, ["apitest::[finally] checked"]);
         assert_eq!(*order.lock().unwrap(), ["finally", "teardown"]);
         assert!(!reports[1].passed());
+    }
+
+    /// A failed lockfile write lands on the last suite's one `SuiteFinished`,
+    /// so `cargo apitest run` and `apitest tui --cargo` see it too.
+    #[test]
+    fn a_failed_lockfile_write_reaches_the_last_suite_finished() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // A directory where `Lockfile::save` writes its temporary file: the
+        // write fails on every platform, while the lockfile itself, which the
+        // suite setup reads, is just missing.
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("apitest-harness-lock-dir-{pid}"));
+        let path = dir.join("apitest.lock");
+        std::fs::create_dir_all(dir.join(format!("apitest.tmp{pid}"))).unwrap();
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/specs/billing-1.0.yaml");
+        let suites = [
+            Suite::new("a").test("t", |_| async { Ok(()) }),
+            Suite::new("b")
+                .contract(Contract::pinned("billing", &spec).unwrap())
+                .test("t", |_| async { Ok(()) }),
+        ];
+        let (sink, mut rx) = crate::events::EventSink::new();
+        let config = RunConfig::default()
+            .quiet(true)
+            .lockfile(&path)
+            .update_lock(true)
+            .events(sink);
+        let (reports, _) = super::execute(
+            &rt,
+            (&suites, &suites),
+            &config,
+            &super::hooks::Hooks::default(),
+            vec![],
+            None,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(!reports[1].passed());
+        let finished: Vec<SuiteReport> = std::iter::from_fn(|| rx.try_recv())
+            .filter_map(|e| match e {
+                crate::events::Event::SuiteFinished { report, .. } if report.suite == "b" => {
+                    Some(report)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 1);
+        let errors = finished[0].teardown_errors.join("\n");
+        assert!(errors.contains("updating"), "{errors}");
     }
 
     /// A passed report of `suite` with its tests run.
