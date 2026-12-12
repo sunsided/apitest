@@ -208,4 +208,5 @@ jobs:
         run: |
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
-          npm publish npm/cli --access public --provenance --tag "$tag"
+          # "./": a bare "npm/cli" is read as the GitHub repo npm/cli.
+          npm publish ./npm/cli --access public --provenance --tag "$tag"
