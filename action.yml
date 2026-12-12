@@ -1,0 +1,117 @@
+name: apitest
+description: Run apitest suites, write the report to the job summary and optionally a PR comment.
+author: Markus Mayer
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: >-
+      apitest release to use, e.g. `v0.2.1` or `latest`. Default: the action's own tag when it is
+      referenced by a version tag, else `latest`.
+    required: false
+    default: ''
+  working-directory:
+    description: 'Directory to run in: where apitest.nova (or Cargo.toml with `cargo`) lives.'
+    required: false
+    default: .
+  files:
+    description: 'Suite files or directories, one per line. Default: `suites` from apitest.nova.'
+    required: false
+    default: ''
+  only:
+    description: Only run tests whose name contains this; one filter per line.
+    required: false
+    default: ''
+  tags:
+    description: 'Cucumber tag expression for .feature files, e.g. `@smoke and not @slow`.'
+    required: false
+    default: ''
+  vars:
+    description: Variables as `KEY=VALUE`, one per line (`--var`).
+    required: false
+    default: ''
+  env-files:
+    description: .env files to read instead of the project's, one per line (`--env-file`).
+    required: false
+    default: ''
+  args:
+    description: Further arguments for `apitest run` (or `cargo apitest run`), one per line.
+    required: false
+    default: ''
+  cargo:
+    description: >-
+      Run the crate's Rust suites with `cargo apitest run` instead of `apitest run`. Needs a Rust
+      toolchain; files, only, tags, vars and env-files do not apply (use args).
+    required: false
+    default: 'false'
+  comment:
+    description: >-
+      Post the report as a PR comment, updated in place on later runs. Needs
+      `pull-requests: write`; never done on `pull_request_target` from a fork.
+    required: false
+    default: 'false'
+  token:
+    description: Token for the GitHub CLI (download, attestation check, PR comment).
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: apitest's exit code (0 passed, 1 tests failed, 2 error).
+    value: ${{ steps.run.outputs.exit-code }}
+  markdown:
+    description: Path of the Markdown report.
+    value: ${{ steps.run.outputs.markdown }}
+  junit:
+    description: Path of the JUnit XML report.
+    value: ${{ steps.run.outputs.junit }}
+  json:
+    description: Path of the JSON report.
+    value: ${{ steps.run.outputs.json }}
+  html:
+    description: Path of the HTML report.
+    value: ${{ steps.run.outputs.html }}
+  version:
+    description: The apitest release used.
+    value: ${{ steps.resolve.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    # The same steps as setup/action.yml: a composite action cannot call a sibling by path.
+    - id: resolve
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/setup/resolve.sh"
+      env:
+        APITEST_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ inputs.token }}
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.dir }}
+        key: apitest-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/setup/install.sh"
+      env:
+        VERSION: ${{ steps.resolve.outputs.version }}
+        ARCHIVE: ${{ steps.resolve.outputs.archive }}
+        DIR: ${{ steps.resolve.outputs.dir }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        GH_TOKEN: ${{ inputs.token }}
+    - id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action-run.sh"
+      env:
+        CARGO: ${{ inputs.cargo }}
+        FILES: ${{ inputs.files }}
+        ONLY: ${{ inputs.only }}
+        TAGS: ${{ inputs.tags }}
+        VARS: ${{ inputs.vars }}
+        ENV_FILES: ${{ inputs.env-files }}
+        ARGS: ${{ inputs.args }}
+        COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.token }}

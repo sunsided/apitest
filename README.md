@@ -29,6 +29,9 @@ API testing and load testing in Rust, with:
   - [Run setup and teardown](#run-setup-and-teardown)
 - [Writing tests](#writing-tests)
 - [Authentication](#authentication)
+  - [Response signatures](#response-signatures)
+  - [Response digests](#response-digests)
+  - [Second factor: TOTP codes](#second-factor-totp-codes)
   - [Variables, `.env` files and redaction](#variables-env-files-and-redaction)
 - [Tracing and headers](#tracing-and-headers)
 - [The same suite in four languages](#the-same-suite-in-four-languages)
@@ -38,19 +41,29 @@ API testing and load testing in Rust, with:
   - [Python suite](#python-suite)
   - [Assertion messages](#assertion-messages)
   - [Test data helpers](#test-data-helpers)
+  - [Contracts for several services](#contracts-for-several-services)
+  - [Waiting for something to happen](#waiting-for-something-to-happen)
   - [Per-test setup and teardown](#per-test-setup-and-teardown)
 - [Gherkin (Cucumber)](#gherkin-cucumber)
 - [Contract pinning](#contract-pinning)
 - [Using it as a library (axum example)](#using-it-as-a-library-axum-example)
   - [Native-feeling Rust tests: attribute macros](#native-feeling-rust-tests-attribute-macros)
   - [nextest](#nextest)
+  - [`cargo apitest`](#cargo-apitest)
+  - [Interactive runs](#interactive-runs)
 - [CLI](#cli)
+  - [Run summary](#run-summary)
+  - [HTML and Markdown reports](#html-and-markdown-reports)
+  - [Cancelling a run](#cancelling-a-run)
   - [Terminal diagnostics](#terminal-diagnostics)
+  - [Live progress: `--events ndjson`](#live-progress---events-ndjson)
+  - [Terminal UI: `apitest tui`](#terminal-ui-apitest-tui)
   - [One-off requests: `apitest call`](#one-off-requests-apitest-call)
 - [Load testing](#load-testing)
 - [Python bindings](#python-bindings)
 - [Tests](#tests)
 - [npm](#npm)
+- [GitHub Actions](#github-actions)
 - [Open questions / next steps](#open-questions--next-steps)
 - [License](#license)
 
@@ -1405,6 +1418,69 @@ Each scenario checks `GET /_stats` afterwards to prove that no tokens or invoice
 ## npm
 
 `npx @sunsided/apitest run suites/` or `npm i -D @sunsided/apitest`. It's the native binary, delivered the way esbuild, Biome and SWC do it: a launcher package plus per-platform packages selected through `optionalDependencies` (`os`/`cpu`/`libc`), with no postinstall script and no download at runtime. It also ships `types/index.d.ts`, so JS suites get autocompletion and type checking (`// @ts-check` + `/// <reference types="@sunsided/apitest" />`). Suites still run in QuickJS, not Node. Details, local testing and the release flow are in [`npm/README.md`](https://github.com/sunsided/apitest/blob/main/npm/README.md).
+
+## GitHub Actions
+
+Two composite actions in this repository, released with the same `v0.x.y` tags as the binaries (available from the first release after v0.2.1):
+
+- [`sunsided/apitest/setup`](https://github.com/sunsided/apitest/blob/main/setup/action.yml) downloads the release archive for the runner, checks its build provenance with `gh attestation verify`, caches it per version and puts `apitest` and `cargo-apitest` on `PATH`.
+- [`sunsided/apitest`](https://github.com/sunsided/apitest/blob/main/action.yml) does the same, then runs `apitest run` (or `cargo apitest run` with `cargo: true`). It appends the Markdown report to the job summary, optionally posts it as a PR comment, and fails the step with apitest's exit code (1: tests failed, 2: error). The report paths (`markdown`, `junit`, `json`, `html`) and `exit-code` are outputs.
+
+`version` defaults to the action's own tag, else `latest`. When you pin the action by commit SHA, set `version` as well.
+
+```yaml
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<sha> # v6
+        with:
+          persist-credentials: false
+      # ... start the service under test ...
+      - uses: sunsided/apitest@<sha> # v0.x.y
+        with:
+          version: v0.x.y
+          working-directory: api-tests # holds apitest.nova
+          vars: |
+            API_USER=ci
+            API_PASS=${{ secrets.API_PASS }}
+```
+
+With a PR comment, which is created once and updated on later runs, and the reports kept as an artifact:
+
+```yaml
+on: pull_request
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@<sha> # v6
+        with:
+          persist-credentials: false
+      - id: apitest
+        uses: sunsided/apitest@<sha> # v0.x.y
+        with:
+          version: v0.x.y
+          comment: true
+          only: |
+            invoices
+          tags: '@smoke'
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@<sha> # v7
+        with:
+          name: apitest-reports
+          path: |
+            ${{ steps.apitest.outputs.junit }}
+            ${{ steps.apitest.outputs.html }}
+```
+
+Other inputs: `files` (suite files, one per line), `env-files`, `args` (further arguments, one per line) and `token`. The PR comment is skipped on `pull_request_target` runs from forks, so a write token never acts on fork code; on `pull_request` from a fork the token is read-only and the comment fails with a warning. Failed tests are not emitted as `::error` annotations; use the JUnit report with a test-report action for that.
 
 ## Open questions / next steps
 

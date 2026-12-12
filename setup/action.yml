@@ -1,0 +1,50 @@
+name: Set up apitest
+description: Install the apitest and cargo-apitest release binaries, with verified build provenance.
+author: Markus Mayer
+branding:
+  icon: download
+  color: blue
+
+inputs:
+  version:
+    description: >-
+      Release to install, e.g. `v0.2.1` or `latest`. Default: the action's own tag when it is
+      referenced by a version tag, else `latest`.
+    required: false
+    default: ''
+  token:
+    description: Token for the GitHub CLI (release download and attestation check).
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: The installed release tag.
+    value: ${{ steps.resolve.outputs.version }}
+  path:
+    description: Directory holding the binaries (already on PATH).
+    value: ${{ steps.resolve.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/resolve.sh"
+      env:
+        APITEST_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        GH_TOKEN: ${{ inputs.token }}
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.dir }}
+        key: apitest-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.target }}
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
+      env:
+        VERSION: ${{ steps.resolve.outputs.version }}
+        ARCHIVE: ${{ steps.resolve.outputs.archive }}
+        DIR: ${{ steps.resolve.outputs.dir }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        GH_TOKEN: ${{ inputs.token }}

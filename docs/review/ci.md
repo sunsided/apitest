@@ -1,6 +1,6 @@
 ---
 title: CI, Taskfile and hooks
-applyTo: ".github/workflows/**,Taskfile.dist.yaml,**/Taskfile.dist.yaml,.pre-commit-config.yaml,scripts/**"
+applyTo: ".github/workflows/**,action.yml,setup/**,.github/action-test/**,Taskfile.dist.yaml,**/Taskfile.dist.yaml,.pre-commit-config.yaml,scripts/**"
 summary: Keep task ci, ci.yml and hooks in sync; pinned, least-privilege workflows.
 ---
 
@@ -29,3 +29,9 @@ summary: Keep task ci, ci.yml and hooks in sync; pinned, least-privilege workflo
   the Taskfile, the hook and the CI `branch` job.
 - New jobs that should gate merges must also be added to branch protection. Mention that in
   the PR.
+- The composite actions (`action.yml`, `setup/action.yml`) follow the same rules: `uses:`
+  pinned by SHA, every input and `github.*` value passed to `run:` through `env:`, and no
+  values of `vars` or secrets echoed. Their shell lives in `setup/*.sh` and
+  `scripts/action-run.sh`, called as `bash "$GITHUB_ACTION_PATH/..."`. The run action keeps
+  apitest's exit code as the step's, and never posts a PR comment on `pull_request_target`
+  from a fork. `.github/workflows/action-test.yml` covers them on Linux, macOS and Windows.
