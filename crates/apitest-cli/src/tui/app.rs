@@ -552,13 +552,6 @@ impl App {
         // A panic's message arrived with `RunFinished { crashed }`.
         if let Ok(mut done) = result {
             cargo = done.cargo.take();
-            if !done.errors.is_empty() {
-                self.notice = Some(format!(
-                    "run fixture teardown failed: {}",
-                    done.errors.join("; ")
-                ));
-            }
-
             if let Some(lock) = done.lock {
                 self.notice = Some(match self.notice.take() {
                     Some(n) => format!("{n}; {lock}"),

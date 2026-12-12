@@ -1350,39 +1350,95 @@ pub(crate) fn unique_names(suites: &[Suite]) -> Result<()> {
 }
 
 /// [`run_suites`] inside its observed run. The last suite's `SuiteFinished`
-/// waits for the run fixtures' teardown, whose failures its report carries.
+/// waits for the run fixtures' teardown and the lockfile write, whose
+/// failures its report carries.
 async fn run_all_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
+    let lock = |reports: &mut [SuiteReport]| update_lockfile_into(cfg, suites, reports);
+    run_in_fixtures((suites, suites), cfg, async || (), lock, |_| {})
+        .await
+        .0
+}
+
+/// Runs `suites` as one run, as [`run_suites`] does, but without its observed
+/// run (wrap the call in [`observe_run`] for that) and without writing the
+/// lockfile (call [`update_lockfile`] after it). Calls `on_report` with each
+/// suite's report as it is finished, masked, in the order of `suites`.
+///
+/// The run fixtures are set up before the first suite and torn down after the
+/// last one, whose report carries the teardown failures, so they fail the
+/// run's reports and its exit code. A run that selects no test sets up none.
+///
+/// Returns the reports and the outcome of the run fixtures' setup; when it
+/// failed, every suite is skipped with its error.
+pub async fn run_suites_reporting(
+    suites: &[Suite],
+    cfg: &RunConfig,
+    on_report: impl FnMut(&SuiteReport),
+) -> (Vec<SuiteReport>, Result<()>) {
+    let (reports, setup, ()) =
+        run_in_fixtures((suites, suites), cfg, async || (), |_| {}, on_report).await;
+    (reports, setup)
+}
+
+/// The one loop of a run: sets up the run fixtures declared in `all`, runs
+/// `suites`, then `before_teardown` (the harness's `finally` checks), tears
+/// the run fixtures down into the last suite's teardown errors, hands the
+/// reports to `after_teardown` (the lockfile write) and finishes the last
+/// suite. `on_report` sees every report once it is finished.
+///
+/// A failed setup skips every suite and is returned; `before_teardown` still
+/// runs then, `after_teardown` does not. The fixtures are set up only if the
+/// run selects a test of `suites`.
+pub(crate) async fn run_in_fixtures<T>(
+    (all, suites): (&[Suite], &[Suite]),
+    cfg: &RunConfig,
+    before_teardown: impl AsyncFnOnce() -> T,
+    after_teardown: impl FnOnce(&mut [SuiteReport]),
+    mut on_report: impl FnMut(&SuiteReport),
+) -> (Vec<SuiteReport>, Result<()>, T) {
     let run = if suites.iter().any(|s| selects_tests(s, cfg)) {
-        RunFixtures::setup(suites, cfg).await
+        RunFixtures::setup(all, cfg).await
     } else {
         Ok(RunFixtures::none())
     };
     let run = match run {
         Ok(run) => run,
-        Err(e) => return suites.iter().map(|s| skip_suite(s, cfg, &e)).collect(),
+        Err(e) => {
+            let reports = suites
+                .iter()
+                .map(|s| skip_suite(s, cfg, &e))
+                .inspect(|r| on_report(r))
+                .collect();
+            return (reports, Err(e), before_teardown().await);
+        }
     };
 
     let mut out = vec![];
     for (i, s) in suites.iter().enumerate() {
         let report = run_suite_unmasked(s, cfg, &run).await;
         out.push(if i + 1 < suites.len() {
-            finish_suite(report, cfg)
+            let report = finish_suite(report, cfg);
+            on_report(&report);
+            report
         } else {
             report
         });
     }
 
+    let then = before_teardown().await;
     let errors = run.teardown().await;
     if let Some(last) = out.last_mut() {
         last.teardown_errors.extend(errors);
     }
 
-    update_lockfile_into(cfg, suites, &mut out);
+    after_teardown(&mut out);
     if let Some(last) = out.pop() {
-        out.push(finish_suite(last, cfg));
+        let last = finish_suite(last, cfg);
+        on_report(&last);
+        out.push(last);
     }
 
-    out
+    (out, Ok(()), then)
 }
 
 #[cfg(test)]

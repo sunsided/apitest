@@ -1,0 +1,6 @@
+# Fixture for .github/workflows/action-test.yml: a static file server stands in for the API.
+@schema apitest-config@0.2.1
+
+base_url: http://127.0.0.1:8765
+suites:
+  - pass.rhai
