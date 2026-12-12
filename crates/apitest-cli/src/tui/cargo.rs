@@ -94,6 +94,39 @@ const SCOPE: [(&str, bool); 4] = [
     ("--manifest-path", true),
 ];
 
+/// The most bytes of test ids one invocation passes, well below the
+/// 32 767 characters Windows allows a command line or a variable.
+const SELECT_BYTES: usize = 16 * 1024;
+
+/// One cargo invocation of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Invocation {
+    /// cargo's arguments.
+    pub args: Vec<String>,
+    /// `APITEST_SELECT` for the test processes: the test ids to run, one
+    /// per line. Without it, the variable is removed.
+    pub select: Option<String>,
+}
+
+/// `ids` in chunks of at most [`SELECT_BYTES`], one per line, each with at
+/// least one id.
+fn chunks(ids: Vec<String>) -> Vec<Vec<String>> {
+    let (mut out, mut len): (Vec<Vec<String>>, usize) = (vec![], 0);
+    for id in ids {
+        match out.last_mut() {
+            Some(last) if len + id.len() < SELECT_BYTES => {
+                len += id.len() + 1;
+                last.push(id);
+            }
+            _ => {
+                len = id.len() + 1;
+                out.push(vec![id]);
+            }
+        }
+    }
+    out
+}
+
 /// What `apitest tui --cargo` runs: the cargo command, without the
 /// selection a rerun adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,11 +190,14 @@ impl Cargo {
         }
     }
 
-    /// The arguments of each cargo invocation that runs `select`, one
-    /// after the other: one for every test, or one per test id with
-    /// `--exact <id>`, since a test binary takes a single filter. A
-    /// rerun leaves out [`Cargo::test_args`].
-    pub(crate) fn invocations(&self, select: &Selection) -> Vec<Vec<String>> {
+    /// Each cargo invocation that runs `select`, one after the other: one
+    /// for every test, one per name of a `Matching`, and for test ids
+    /// one per [`SELECT_BYTES`] of ids. nextest takes them all after
+    /// `--exact`; a test binary under `cargo test` takes a single filter,
+    /// so the ids go in `APITEST_SELECT` and the filter is the first id,
+    /// which keeps test binaries without apitest from running their
+    /// tests. A rerun leaves out [`Cargo::test_args`].
+    pub(crate) fn invocations(&self, select: &Selection) -> Vec<Invocation> {
         let base: Vec<String> = self
             .subcommand
             .iter()
@@ -173,23 +209,30 @@ impl Cargo {
             )
             .chain(self.args.iter().cloned())
             .collect();
-        let with = |tail: Vec<String>| {
+        let with = |tail: Vec<String>, select: Option<String>| {
             let mut args = base.clone();
             if !tail.is_empty() {
                 args.push("--".into());
                 args.extend(tail);
             }
-            args
+            Invocation { args, select }
         };
         match select {
-            Selection::Exact(ids) if !real(ids).is_empty() => real(ids)
+            Selection::Exact(ids) if !real(ids).is_empty() => chunks(real(ids))
                 .into_iter()
-                .map(|id| with(vec!["--exact".into(), id]))
+                .map(|ids| {
+                    let exact = "--exact".to_string();
+                    if self.nextest() {
+                        with([exact].into_iter().chain(ids).collect(), None)
+                    } else {
+                        with(vec![exact, ids[0].clone()], Some(ids.join("\n")))
+                    }
+                })
                 .collect(),
             Selection::Matching(names) if !names.is_empty() => {
-                names.iter().map(|n| with(vec![n.clone()])).collect()
+                names.iter().map(|n| with(vec![n.clone()], None)).collect()
             }
-            _ => vec![with(self.test_args.clone())],
+            _ => vec![with(self.test_args.clone(), None)],
         }
     }
 
@@ -528,7 +571,7 @@ type Msg = (usize, Option<Event>);
 /// output. A list step that fails ends the run as a failed build.
 async fn follow(
     cargo: &Cargo,
-    invocations: Vec<Vec<String>>,
+    invocations: Vec<Invocation>,
     listing: bool,
     cancel: &Cancel,
     tx: &mpsc::UnboundedSender<Event>,
@@ -556,14 +599,14 @@ async fn follow(
         });
     }
     if let Some(listener) = listener.as_ref().filter(|_| !failed) {
-        for args in invocations {
+        for invocation in invocations {
             run.cancelled |= cancel.is_cancelled();
             if run.cancelled {
                 break;
             }
 
             match run
-                .invocation(listener, program, &args, &output, cancel)
+                .invocation(listener, program, &invocation, &output, cancel)
                 .await
             {
                 Ok(status) => failed |= !status.success(),
@@ -779,11 +822,11 @@ impl<'a> Following<'a> {
         &mut self,
         listener: &Listener,
         program: &OsString,
-        args: &[String],
+        invocation: &Invocation,
         output: &Output,
         cancel: &Cancel,
     ) -> std::io::Result<ExitStatus> {
-        let mut child = spawn(program, args, listener, output)?;
+        let mut child = spawn(program, invocation, listener, output)?;
         // Taken now: once cargo is reaped, `id()` is `None`.
         let group = child.id().and_then(|id| i32::try_from(id).ok());
         #[cfg(unix)]
@@ -881,19 +924,24 @@ async fn read(conn: usize, stream: listen::Stream, token: String, tx: mpsc::Unbo
     let _ = tx.send((conn, None));
 }
 
-/// Spawns `program` with `args`, `APITEST_EVENTS` pointing to `listener`,
+/// Spawns `program` with `invocation`'s arguments and `APITEST_SELECT`,
+/// `APITEST_EVENTS` pointing to `listener`,
 /// no colours and no terminal input; its output lines go to `output`. On
 /// Unix it gets a process group of its own, so a cancel interrupts it and
 /// its test processes together.
 fn spawn(
     program: &OsString,
-    args: &[String],
+    invocation: &Invocation,
     listener: &Listener,
     output: &Output,
 ) -> std::io::Result<Child> {
     let value = listener.value().map_err(std::io::Error::other)?;
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    match &invocation.select {
+        Some(ids) => cmd.env("APITEST_SELECT", ids),
+        None => cmd.env_remove("APITEST_SELECT"),
+    };
+    cmd.args(&invocation.args)
         .env("APITEST_EVENTS", value)
         .env("CARGO_TERM_COLOR", "never")
         .stdin(Stdio::null())
@@ -1307,52 +1355,93 @@ pub(crate) mod tests {
         Cargo::new(false, vec!["api".into()], vec![], vec![])
     }
 
-    /// A full run is one invocation; a rerun one per id with `--exact`,
-    /// without the test binaries' own arguments and without the test that
-    /// shows a failed build.
+    /// The arguments of each invocation.
+    fn args(invocations: Vec<Invocation>) -> Vec<Vec<String>> {
+        invocations.into_iter().map(|i| i.args).collect()
+    }
+
+    /// An invocation of `args` with `APITEST_SELECT` `select`.
+    fn inv(args: &[&str], select: Option<&str>) -> Invocation {
+        Invocation {
+            args: args.iter().map(|a| (*a).to_string()).collect(),
+            select: select.map(String::from),
+        }
+    }
+
+    /// A full run is one invocation; a rerun of three ids too, without the
+    /// test binaries' own arguments and without the test that shows a
+    /// failed build: the ids go in `APITEST_SELECT` under `cargo test`,
+    /// after `--exact` under nextest.
     #[test]
-    fn reruns_pass_exact_ids() {
+    fn a_rerun_is_one_invocation() {
         let mut c = api();
         c.test_args = vec!["--include-ignored".into()];
+        let full = ["test", "--test", "api", "--no-fail-fast"];
         assert_eq!(
             c.invocations(&Selection::All),
-            [[
-                "test",
-                "--test",
-                "api",
-                "--no-fail-fast",
-                "--",
-                "--include-ignored"
-            ]]
+            [inv(
+                &[&full[..], &["--", "--include-ignored"]].concat(),
+                None
+            )]
         );
 
-        let ids = ["s::a".to_string(), "s::b".into(), "[cargo]::build".into()];
+        let ids = ["s::a", "s::b", "s::c d", "[cargo]::build"].map(String::from);
         let exact = Selection::Exact(ids.into());
         assert_eq!(
             c.invocations(&exact),
-            [
-                [
-                    "test",
-                    "--test",
-                    "api",
+            [inv(
+                &[&full[..], &["--", "--exact", "s::a"]].concat(),
+                Some("s::a\ns::b\ns::c d")
+            )]
+        );
+        let nextest = Cargo::new(true, vec![], vec![], vec![]);
+        assert_eq!(
+            nextest.invocations(&exact),
+            [inv(
+                &[
+                    "nextest",
+                    "run",
                     "--no-fail-fast",
                     "--",
                     "--exact",
-                    "s::a"
+                    "s::a",
+                    "s::b",
+                    "s::c d"
                 ],
-                [
-                    "test",
-                    "--test",
-                    "api",
-                    "--no-fail-fast",
-                    "--",
-                    "--exact",
-                    "s::b"
-                ],
-            ]
+                None
+            )]
         );
         let build = Selection::Exact(["[cargo]::build".to_string()].into());
         assert_eq!(c.invocations(&build).len(), 1);
+    }
+
+    /// A huge rerun is split so no invocation passes more than
+    /// [`SELECT_BYTES`] of ids.
+    #[test]
+    fn a_huge_rerun_is_split() {
+        let ids: BTreeSet<String> = (0..1000)
+            .map(|i| format!("suite::test_{i:04}_{}", "x".repeat(40)))
+            .collect();
+        for nextest in [false, true] {
+            let c = Cargo::new(nextest, vec![], vec![], vec![]);
+            let runs = c.invocations(&Selection::Exact(ids.clone()));
+            assert!(runs.len() > 1);
+            let mut seen = vec![];
+            for run in runs {
+                let passed: Vec<String> = match run.select {
+                    Some(s) => s.lines().map(String::from).collect(),
+                    None => run
+                        .args
+                        .into_iter()
+                        .skip_while(|a| a != "--exact")
+                        .skip(1)
+                        .collect(),
+                };
+                assert!(passed.iter().map(|id| id.len() + 1).sum::<usize>() <= SELECT_BYTES);
+                seen.extend(passed);
+            }
+            assert_eq!(seen, ids.iter().cloned().collect::<Vec<_>>());
+        }
     }
 
     /// A fail-fast flag of the person's replaces `--no-fail-fast`.
@@ -1360,7 +1449,7 @@ pub(crate) mod tests {
     fn a_fail_fast_flag_is_kept() {
         let c = Cargo::new(true, vec![], vec!["--max-fail=3".into()], vec![]);
         assert_eq!(
-            c.invocations(&Selection::All),
+            args(c.invocations(&Selection::All)),
             [["nextest", "run", "--max-fail=3"]]
         );
     }
