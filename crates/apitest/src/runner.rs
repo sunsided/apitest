@@ -1364,7 +1364,9 @@ pub(crate) fn unique_names(suites: &[Suite]) -> Result<()> {
 /// waits for the run fixtures' teardown and the lockfile write, whose
 /// failures its report carries.
 async fn run_all_suites(suites: &[Suite], cfg: &RunConfig) -> Vec<SuiteReport> {
-    let lock = |reports: &mut [SuiteReport]| update_lockfile_into(cfg, suites, reports);
+    let lock = async |reports: &mut [SuiteReport], (): &mut ()| {
+        update_lockfile_into(cfg, suites, reports);
+    };
     run_in_fixtures((suites, suites), cfg, async || (), lock, |_| {})
         .await
         .0
@@ -1386,16 +1388,24 @@ pub async fn run_suites_reporting(
     cfg: &RunConfig,
     on_report: impl FnMut(&SuiteReport),
 ) -> (Vec<SuiteReport>, Result<()>) {
-    let (reports, setup, ()) =
-        run_in_fixtures((suites, suites), cfg, async || (), |_| {}, on_report).await;
+    let (reports, setup, ()) = run_in_fixtures(
+        (suites, suites),
+        cfg,
+        async || (),
+        async |_, ()| {},
+        on_report,
+    )
+    .await;
     (reports, setup)
 }
 
 /// The one loop of a run: sets up the run fixtures declared in `all`, runs
 /// `suites`, then `before_teardown` (the harness's `finally` checks), tears
 /// the run fixtures down into the last suite's teardown errors, hands the
-/// reports to `after_teardown` (the lockfile write) and finishes the last
-/// suite. `on_report` sees every report once it is finished.
+/// reports and what `before_teardown` returned to `after_teardown` (the run
+/// teardown and the lockfile write) and finishes the last suite, so its
+/// `SuiteFinished` carries what those added. `on_report` sees every report
+/// once it is finished.
 ///
 /// A failed setup skips every suite and is returned; `before_teardown` still
 /// runs then, `after_teardown` does not. The fixtures are set up only if the
@@ -1404,7 +1414,7 @@ pub(crate) async fn run_in_fixtures<T>(
     (all, suites): (&[Suite], &[Suite]),
     cfg: &RunConfig,
     before_teardown: impl AsyncFnOnce() -> T,
-    after_teardown: impl FnOnce(&mut [SuiteReport]),
+    after_teardown: impl AsyncFnOnce(&mut [SuiteReport], &mut T),
     mut on_report: impl FnMut(&SuiteReport),
 ) -> (Vec<SuiteReport>, Result<()>, T) {
     let run = if suites.iter().any(|s| selects_tests(s, cfg)) {
@@ -1436,13 +1446,13 @@ pub(crate) async fn run_in_fixtures<T>(
         });
     }
 
-    let then = before_teardown().await;
+    let mut then = before_teardown().await;
     let errors = run.teardown().await;
     if let Some(last) = out.last_mut() {
         last.teardown_errors.extend(errors);
     }
 
-    after_teardown(&mut out);
+    after_teardown(&mut out, &mut then).await;
     if let Some(last) = out.pop() {
         let last = finish_suite(last, cfg);
         on_report(&last);
