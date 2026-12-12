@@ -124,7 +124,8 @@ fn call_is_not_stopped_by_an_untrusted_command() {
 fn older_trust_file_asks_for_trust_again() {
     let (p, config) = project();
     let root = std::fs::canonicalize(p.path()).unwrap();
-    let old = format!("{{\"{}\": [\"{}\"]}}", root.display(), "ab".repeat(32));
+    // Through serde_json: a Windows path's backslashes need escaping.
+    let old = serde_json::json!({ root.to_string_lossy(): ["ab".repeat(32)] }).to_string();
     std::fs::create_dir_all(config.path().join("apitest")).unwrap();
     std::fs::write(config.path().join("apitest/trust.json"), old).unwrap();
     let o = apitest(p.path(), config.path(), &["run"], &[]);
