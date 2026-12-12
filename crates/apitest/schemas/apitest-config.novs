@@ -1,6 +1,6 @@
 # Schema of the apitest project configuration (`apitest.nova`).
 # Every field is optional; command-line flags override the file.
-@schema apitest-config@0.2.11
+@schema apitest-config@0.2.12
 @root Config
 
 record Config:
@@ -16,8 +16,9 @@ record Config:
   # Timeout of each fixture setup, hook and cleanup.
   hook_timeout?: duration
   # Defaults for env("…") / cx.env("…") / ${NAME}. Precedence, highest first:
-  # --var, the process environment, .env files, then these.
-  vars?: map<string, string>
+  # --var, the process environment, .env files, then these. A value may come
+  # from a command instead: { command: [...] }, run only after `apitest trust`.
+  vars?: map<string, string | VarCommand>
   # .env files to read, relative to this file; later files win. Without this,
   # .env and .env.local are read if they exist. Listed files must exist.
   env_files?: list<string @len(1..)>
@@ -63,6 +64,19 @@ record Config:
   interactive?: Interactive
   # Settings of `apitest tui`.
   tui?: Tui
+
+# A variable set from a command's output (a minted token, say). The command
+# runs without a shell, in the directory of this file, and only once
+# `apitest trust` recorded it (or with APITEST_TRUST_COMMANDS=1). Its stdout,
+# trimmed, is the value; it is masked like any secret.
+record VarCommand:
+  # Program and arguments, e.g. ["./scripts/mint-token", "--audience", "api"].
+  command: list<string @len(1..)>
+  # How long a value stays fresh; `apitest tui` fetches it again before the
+  # next run once it is older. Default: once per process.
+  ttl?: duration
+  # How long the command may take. Default: 30s.
+  timeout?: duration
 
 record Requires:
   # Variable names; a variable set but empty counts as missing.

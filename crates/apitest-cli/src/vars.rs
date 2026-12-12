@@ -38,12 +38,13 @@ pub(crate) struct Flags {
 
 impl Flags {
     /// Layers the flags over `cfg`: adds the `--redact` patterns and `--var`
-    /// variables, and reads the `.env` files.
+    /// variables, reads the `.env` files, then runs the trusted `vars:`
+    /// commands whose variables are still unset (see [`crate::command_vars`]).
     ///
     /// # Errors
     ///
-    /// Fails on an invalid `--redact` pattern, or a `.env` file that is missing
-    /// (when required), unreadable or malformed.
+    /// Fails on an invalid `--redact` pattern, a `.env` file that is missing
+    /// (when required), unreadable or malformed, or a failing `vars:` command.
     pub(crate) fn apply(&self, cfg: &mut RunConfig, project: Option<&ProjectConfig>) -> Result<()> {
         for re in &self.redact {
             cfg.redactor
@@ -54,6 +55,10 @@ impl Flags {
         cfg.vars.extend(self.vars.iter().cloned());
         for file in self.env_files(project) {
             cfg.load_env_file(&file)?;
+        }
+
+        if let Some(p) = project {
+            crate::command_vars::resolve(cfg, p)?;
         }
 
         Ok(())

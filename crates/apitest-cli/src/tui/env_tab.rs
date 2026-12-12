@@ -13,6 +13,8 @@ pub(crate) enum State {
     Empty,
     /// Not set by any source.
     Missing,
+    /// Its `vars:` command was not run: the person has not trusted it.
+    Untrusted,
     /// The environment has it, but not as valid UTF-8.
     Unreadable,
 }
@@ -73,10 +75,11 @@ fn var(cfg: &RunConfig, name: String, secret: bool) -> Var {
             let v = if masked { MASK.to_string() } else { v };
             (v, State::Set)
         }
+        Ok(None) if cfg.untrusted_commands.contains(&name) => (String::new(), State::Untrusted),
         Ok(None) => (String::new(), State::Missing),
         Err(_) => (String::new(), State::Unreadable),
     };
-    if state == State::Missing {
+    if matches!(state, State::Missing | State::Untrusted) {
         sources.clear();
     }
 

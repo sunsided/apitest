@@ -341,12 +341,13 @@ fn shell(line: &str) -> Command {
 }
 
 /// The variables of the run for a command's environment, in the precedence of
-/// [`RunConfig::lookup`]: `vars:` and `.env` values unless the process
+/// [`RunConfig::lookup`]: `vars:` (commands too) and `.env` values unless the process
 /// environment has the name, then `--var`; plus the base URL.
 fn variables(cfg: &RunConfig) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = cfg
         .var_defaults
         .iter()
+        .chain(&cfg.command_vars)
         .chain(&cfg.env_file_vars)
         .filter(|(k, _)| std::env::var_os(k).is_none())
         .chain(&cfg.vars)

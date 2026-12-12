@@ -3,8 +3,8 @@
 //!
 //! A name is looked up in this order, highest first: [`RunConfig::vars`]
 //! (`--var`), the process environment, [`RunConfig::env_file_vars`] (`.env`
-//! files), [`RunConfig::var_defaults`] (`vars:` in `apitest.nova`). The process
-//! environment is only read, never written.
+//! files), [`RunConfig::var_defaults`] and [`RunConfig::command_vars`] (`vars:`
+//! in `apitest.nova`). The process environment is only read, never written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -81,7 +81,7 @@ impl RunConfig {
 
     /// The value of a variable, highest source first: [`RunConfig::vars`]
     /// (`--var`), the process environment, [`RunConfig::env_file_vars`] (`.env`
-    /// files), [`RunConfig::var_defaults`] (`vars:`).
+    /// files), [`RunConfig::var_defaults`] and [`RunConfig::command_vars`] (`vars:`).
     ///
     /// A variable that is set but empty counts as set in every source: an empty
     /// `FOO` in the environment hides `FOO` in `.env`. An environment value that
@@ -121,10 +121,14 @@ impl RunConfig {
             return Ok(Some((v.clone(), VarSource::EnvFile(file.cloned()))));
         }
 
+        if let Some(v) = self.var_defaults.get(key) {
+            return Ok(Some((v.clone(), VarSource::Default)));
+        }
+
         Ok(self
-            .var_defaults
+            .command_vars
             .get(key)
-            .map(|v| (v.clone(), VarSource::Default)))
+            .map(|v| (v.clone(), VarSource::Command)))
     }
 
     /// Every source that has `key`, highest first: the first gives the value
@@ -160,6 +164,10 @@ impl RunConfig {
             out.push(VarSource::Default);
         }
 
+        if self.command_vars.contains_key(key) {
+            out.push(VarSource::Command);
+        }
+
         out
     }
 
@@ -177,6 +185,11 @@ impl RunConfig {
             .chain(self.var_defaults.keys())
             .map(|k| (k.clone(), false))
             .collect();
+        // A command's output is a secret, run or not.
+        for name in self.command_vars.keys().chain(&self.untrusted_commands) {
+            out.insert(name.clone(), true);
+        }
+
         for (_, field) in self.template_fields() {
             for name in references(field.template).unwrap_or_default() {
                 *out.entry(name).or_default() |= field.secret;
@@ -248,6 +261,9 @@ impl RunConfig {
                     }
                 }
                 Err(_) => missing.push(format!("{name} (not valid UTF-8)")),
+                Ok(_) if self.untrusted_commands.contains(name) => {
+                    missing.push(format!("{name} (untrusted command: run `apitest trust`)"));
+                }
                 Ok(_) => missing.push(name.clone()),
             }
         }
@@ -406,6 +422,8 @@ pub enum VarSource {
     EnvFile(Option<PathBuf>),
     /// `vars:` in `apitest.nova` ([`RunConfig::var_defaults`]).
     Default,
+    /// A command of `vars:` in `apitest.nova` ([`RunConfig::command_vars`]).
+    Command,
 }
 
 impl fmt::Display for VarSource {
@@ -416,6 +434,7 @@ impl fmt::Display for VarSource {
             VarSource::EnvFile(Some(path)) => write!(f, "{}", path.display()),
             VarSource::EnvFile(None) => f.write_str(".env"),
             VarSource::Default => f.write_str("vars:"),
+            VarSource::Command => f.write_str("vars: command"),
         }
     }
 }

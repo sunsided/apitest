@@ -1,0 +1,397 @@
+//! Variables from commands: `vars: { NAME: { command: [...] } }` in
+//! `apitest.nova`, run only once trusted (see [`crate::trust`]).
+//!
+//! A command runs only when no higher source (`--var`, the environment,
+//! `.env` files) has its variable, without a shell, in the project directory,
+//! with a timeout. Its stdout, trimmed, is the value, registered with the
+//! run's redactor. A value is fetched once per process, or again once older
+//! than its `ttl` (before the next run in `apitest tui`).
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+
+use apitest::config::{ProjectConfig, VarCommand};
+use apitest::redact::Redactor;
+use apitest::runner::RunConfig;
+
+use crate::trust::{Trusted, argv, project_root};
+
+/// How long a command may run without `timeout:`.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much of a failed command's stderr an error shows, in characters.
+const STDERR_SHOWN: usize = 2000;
+
+/// A value fetched in this process.
+struct Fetched {
+    /// The command that printed it.
+    command: VarCommand,
+    /// The project directory it ran in.
+    root: PathBuf,
+    /// Its output, trimmed.
+    value: String,
+    /// When it was fetched.
+    at: Instant,
+}
+
+impl Fetched {
+    /// Whether it is older than the command's `ttl`.
+    fn expired(&self) -> bool {
+        self.command
+            .ttl
+            .is_some_and(|ttl| self.at.elapsed() >= ttl.0)
+    }
+}
+
+/// The values fetched in this process, by variable name.
+static FETCHED: Mutex<BTreeMap<String, Fetched>> = Mutex::new(BTreeMap::new());
+
+/// Runs the trusted commands of `project`'s `vars:` whose variables no higher
+/// source of `cfg` has, into [`RunConfig::command_vars`]. An untrusted one is
+/// not run: its variable is required and marked in
+/// [`RunConfig::untrusted_commands`], so the variable check stops the run
+/// with a hint to run `apitest trust`.
+///
+/// # Errors
+///
+/// Fails when the trust file is broken, or a command can't start, fails,
+/// times out or prints something that is not UTF-8.
+pub(crate) fn resolve(cfg: &mut RunConfig, project: &ProjectConfig) -> Result<()> {
+    if project.var_commands.is_empty() {
+        return Ok(());
+    }
+
+    let root = project_root(project);
+    resolve_with(cfg, project, &root, &Trusted::from_process(&root)?)
+}
+
+/// [`resolve`] for the project in `root` (canonical), under `trusted`.
+///
+/// # Errors
+///
+/// As [`resolve`].
+fn resolve_with(
+    cfg: &mut RunConfig,
+    project: &ProjectConfig,
+    root: &Path,
+    trusted: &Trusted,
+) -> Result<()> {
+    for (name, command) in &project.var_commands {
+        cfg.command_vars.remove(name);
+        cfg.untrusted_commands.remove(name);
+        // A higher source wins, and then the command never runs. A non-UTF-8
+        // environment value counts as set; the variable check reports it.
+        if !matches!(cfg.try_lookup(name), Ok(None)) {
+            continue;
+        }
+
+        if !trusted.allows(root, command) {
+            cfg.untrusted_commands.insert(name.clone());
+            if !cfg.requires.vars.contains(name) {
+                cfg.requires.vars.push(name.clone());
+            }
+
+            continue;
+        }
+
+        let value = fetch(name, command, root, &cfg.redactor)?;
+        cfg.command_vars.insert(name.clone(), value);
+    }
+
+    Ok(())
+}
+
+/// Fetches again the values of `cfg` whose `ttl` has passed, if their
+/// commands are still trusted; for `apitest tui` before each run. A command
+/// no longer trusted drops its value.
+///
+/// # Errors
+///
+/// Fails as [`resolve`] does; the old value then stays.
+#[cfg(feature = "tui")]
+pub(crate) fn refresh(cfg: &mut RunConfig) -> Result<()> {
+    refresh_with(cfg, Trusted::from_process)
+}
+
+/// [`refresh`], with the trust of a project directory from `trust`.
+///
+/// # Errors
+///
+/// As [`refresh`].
+#[cfg(any(feature = "tui", test))]
+fn refresh_with(cfg: &mut RunConfig, trust: impl Fn(&Path) -> Result<Trusted>) -> Result<()> {
+    let expired: Vec<(String, VarCommand, PathBuf)> = {
+        let fetched = FETCHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cfg.command_vars
+            .keys()
+            .filter_map(|name| fetched.get(name).map(|f| (name, f)))
+            .filter(|(_, f)| f.expired())
+            .map(|(name, f)| (name.clone(), f.command.clone(), f.root.clone()))
+            .collect()
+    };
+    for (name, command, root) in expired {
+        if !trust(&root)?.allows(&root, &command) {
+            cfg.command_vars.remove(&name);
+            cfg.untrusted_commands.insert(name.clone());
+            continue;
+        }
+
+        let value = fetch(&name, &command, &root, &cfg.redactor)?;
+        cfg.command_vars.insert(name, value);
+    }
+
+    Ok(())
+}
+
+/// The value of variable `name` from `command` run in `root`: the one fetched
+/// before in this process, while it is the same command and not expired, else
+/// a new one. Either way registered with `redactor`.
+///
+/// # Errors
+///
+/// As [`run`].
+fn fetch(name: &str, command: &VarCommand, root: &Path, redactor: &Redactor) -> Result<String> {
+    let mut fetched = FETCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let value = match fetched.get(name) {
+        Some(f) if f.command == *command && f.root == root && !f.expired() => f.value.clone(),
+        _ => {
+            let value = run(name, command, root, redactor)?;
+            let entry = Fetched {
+                command: command.clone(),
+                root: root.to_path_buf(),
+                value: value.clone(),
+                at: Instant::now(),
+            };
+            fetched.insert(name.to_string(), entry);
+            value
+        }
+    };
+    redactor.secret(&value);
+    Ok(value)
+}
+
+/// Runs `command` for variable `name` in `root`, without a shell and without
+/// input, and returns its stdout, trimmed. A program given with a path is
+/// relative to `root`; a bare name is looked up in `PATH`.
+///
+/// # Errors
+///
+/// Fails, naming the variable, when the command can't start, exits non-zero
+/// (with its stderr, masked by `redactor` and cut short), runs longer than
+/// its timeout, or prints something that is not UTF-8.
+fn run(name: &str, command: &VarCommand, root: &Path, redactor: &Redactor) -> Result<String> {
+    let shown = argv(&command.command);
+    let (program, args) = command
+        .command
+        .split_first()
+        .ok_or_else(|| anyhow!("variable {name}: the command is empty"))?;
+    // Relative to the project, not to wherever apitest was started.
+    let program = if program.contains(['/', '\\']) {
+        root.join(program)
+    } else {
+        PathBuf::from(program)
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("variable {name}: starting `{shown}`"))?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
+    let timeout = command.timeout.map_or(DEFAULT_TIMEOUT, |t| t.0);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Not joining the readers: a grandchild may hold the pipes open.
+            bail!("variable {name}: `{shown}` timed out after {timeout:?}");
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // shortcut: a grandchild left running after a normal exit keeps the pipes
+    // open and this waits for it; give the reads a deadline if that bites.
+    let stderr = stderr.join().unwrap_or_default();
+    let stdout = stdout.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let mut stderr = redactor.redact(stderr.trim());
+        if let Some((cut, _)) = stderr.char_indices().nth(STDERR_SHOWN) {
+            stderr.truncate(cut);
+            stderr.push_str(" …");
+        }
+
+        bail!("variable {name}: `{shown}` failed ({status}):\n{stderr}");
+    }
+
+    let value = String::from_utf8(stdout)
+        .map_err(|_| anyhow!("variable {name}: `{shown}` printed something that is not UTF-8"))?;
+    Ok(value.trim().to_string())
+}
+
+/// Reads `pipe` to the end on a thread of its own, so neither pipe fills up
+/// while the other is read.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = vec![];
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut out);
+        }
+
+        out
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use apitest::config::NovaDuration;
+
+    use super::*;
+
+    /// A project in a temporary directory whose `vars:` are `vars`.
+    fn project(vars: &str) -> (tempfile::TempDir, ProjectConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("apitest.nova");
+        std::fs::write(&file, format!("vars:\n{vars}")).unwrap();
+        (dir, ProjectConfig::load(&file).unwrap())
+    }
+
+    /// Every command trusted.
+    fn all() -> Trusted {
+        Trusted::all()
+    }
+
+    /// Resolves `p`'s commands into a fresh config under `trusted`.
+    fn resolved(p: &ProjectConfig, trusted: &Trusted) -> Result<RunConfig> {
+        let mut cfg = RunConfig::default();
+        resolve_with(&mut cfg, p, &project_root(p), trusted)?;
+        Ok(cfg)
+    }
+
+    /// The output, trimmed, is the value; it is masked, and runs in the
+    /// project directory.
+    #[test]
+    fn command_value_is_used_and_redacted() {
+        let (dir, p) = project(
+            "  CV_USED_TOKEN:\n    command: [sh, -c, \"printf ' tok-%s-secret \\\\n' $(basename $PWD)\"]\n",
+        );
+        let cfg = resolved(&p, &all()).unwrap();
+        let base = dir.path().file_name().unwrap().to_string_lossy();
+        let value = format!("tok-{base}-secret");
+        assert_eq!(cfg.lookup("CV_USED_TOKEN").as_deref(), Some(value.as_str()));
+        assert_eq!(
+            cfg.redactor.redact(&format!("Bearer {value}")),
+            "Bearer ***"
+        );
+        assert!(cfg.check_variables().is_ok());
+    }
+
+    /// A non-zero exit names the variable and shows stderr, masked.
+    #[test]
+    fn failing_command_is_a_clear_error() {
+        let (dir, p) = project(
+            "  CV_FAILING:\n    command: [sh, -c, \"echo no grant for $(cat grant) >&2; exit 3\"]\n",
+        );
+        std::fs::write(dir.path().join("grant"), "hunter2-secret").unwrap();
+        let mut cfg = RunConfig::default();
+        cfg.redactor.secret("hunter2-secret");
+        let e = resolve_with(&mut cfg, &p, &project_root(&p), &all()).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.starts_with("variable CV_FAILING: `sh -c"), "{e}");
+        assert!(e.contains("(exit status: 3):\nno grant for ***"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+    }
+
+    /// A command past its timeout is stopped, and says so.
+    #[test]
+    fn timeout_is_a_clear_error() {
+        let (_dir, mut p) = project("  CV_SLOW:\n    command: [sh, -c, \"sleep 30\"]\n");
+        let slow = p.var_commands.get_mut("CV_SLOW").unwrap();
+        slow.timeout = Some(NovaDuration(Duration::from_millis(200)));
+        let started = Instant::now();
+        let e = format!("{:#}", resolved(&p, &all()).unwrap_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            e.contains("variable CV_SLOW: `sh -c \"sleep 30\"` timed out"),
+            "{e}"
+        );
+    }
+
+    /// An untrusted command is not run; its variable is required and missing,
+    /// with the hint to trust it.
+    #[test]
+    fn untrusted_command_is_not_run() {
+        let (dir, p) = project("  CV_UNTRUSTED:\n    command: [sh, -c, \"touch ran\"]\n");
+        let cfg = resolved(&p, &Trusted::default()).unwrap();
+        assert!(!dir.path().join("ran").exists());
+        assert!(cfg.untrusted_commands.contains("CV_UNTRUSTED"));
+        let e = format!("{:#}", cfg.check_variables().unwrap_err());
+        assert!(
+            e.contains("CV_UNTRUSTED (untrusted command: run `apitest trust`)"),
+            "{e}"
+        );
+    }
+
+    /// A variable a higher source has never runs its command.
+    #[test]
+    fn exported_variable_overrides_the_command() {
+        let (dir, p) = project(
+            "  PATH:\n    command: [sh, -c, \"touch ran\"]\n  CV_VAR:\n    command: [sh, -c, \"touch ran\"]\n",
+        );
+        let mut cfg = RunConfig::default().var("CV_VAR", "given");
+        resolve_with(&mut cfg, &p, &project_root(&p), &all()).unwrap();
+        assert!(!dir.path().join("ran").exists());
+        assert_eq!(cfg.lookup("CV_VAR").as_deref(), Some("given"));
+        assert!(cfg.command_vars.is_empty());
+        assert!(cfg.untrusted_commands.is_empty());
+    }
+
+    /// A value is fetched once, and again once its ttl has passed.
+    #[test]
+    fn ttl_fetches_again() {
+        let (dir, mut p) =
+            project("  CV_TTL:\n    command: [sh, -c, \"echo x >> runs; wc -l < runs\"]\n");
+        let runs = || {
+            std::fs::read_to_string(dir.path().join("runs"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let mut cfg = resolved(&p, &all()).unwrap();
+        resolved(&p, &all()).unwrap();
+        refresh_with(&mut cfg, |_| Ok(all())).unwrap();
+        assert_eq!(runs(), 1);
+
+        p.var_commands.get_mut("CV_TTL").unwrap().ttl = Some(NovaDuration(Duration::ZERO));
+        let mut cfg = resolved(&p, &all()).unwrap();
+        assert_eq!(runs(), 2);
+        refresh_with(&mut cfg, |_| Ok(all())).unwrap();
+        assert_eq!(runs(), 3);
+
+        // A command no longer trusted is not run again, and its value goes.
+        refresh_with(&mut cfg, |_| Ok(Trusted::default())).unwrap();
+        assert_eq!(runs(), 3);
+        assert!(cfg.lookup("CV_TTL").is_none());
+        assert!(cfg.untrusted_commands.contains("CV_TTL"));
+    }
+}

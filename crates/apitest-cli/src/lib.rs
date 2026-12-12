@@ -8,14 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+mod atomic;
 mod call;
 #[cfg(feature = "tui")]
 mod cargo_apitest;
 mod check;
+mod command_vars;
 mod drift;
 mod events;
 mod lifecycle;
 mod targets;
+mod trust;
 #[cfg(feature = "tui")]
 mod tui;
 mod vars;
@@ -220,6 +223,12 @@ enum Cmd {
         #[command(flatten)]
         common: Box<Common>,
     },
+    /// Trust the commands of `vars:` in apitest.nova, which don't run before.
+    ///
+    /// Lists them and asks once; records a hash of each command with the
+    /// project's directory in the user's config directory. A changed command
+    /// needs trust again. `APITEST_TRUST_COMMANDS=1` trusts every command (CI).
+    Trust(trust::Args),
     /// Contract operations.
     Contract {
         /// The contract operation to run.
@@ -694,6 +703,7 @@ async fn run(cli: Cli, redactor: &Redactor) -> Result<bool> {
         Cmd::Setup { common } => run_setup(&common, redactor, cli.color).await,
         Cmd::Teardown { common } => run_teardown(&common, redactor, cli.color).await,
         Cmd::Call(args) => call::call(args, redactor).await,
+        Cmd::Trust(args) => trust::trust(&args),
         Cmd::Check { files, mut common } => {
             let files = targets::sort(&mut common.config, files)?;
             let project = project_or_below(&mut common, &files)?;

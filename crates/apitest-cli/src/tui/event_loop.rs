@@ -445,6 +445,13 @@ fn act(
     active: &mut Option<ActiveRun>,
     load: &mut Option<ActiveLoad>,
 ) {
+    if matches!(
+        action,
+        Action::Run(_) | Action::UpdateLock(_) | Action::Load { .. }
+    ) {
+        refresh_commands(app, runner);
+    }
+
     match action {
         Action::None => {}
         Action::Run(select) => *active = start(app, runner, Action::Run(select)),
@@ -510,6 +517,15 @@ fn on_load_news(
     let end = result.map_err(|e| redactor.redact(&format!("the load run crashed: {e}")));
     app.load_done(end, Instant::now());
     true
+}
+
+/// Fetches again the `vars:` command values past their `ttl` before a run
+/// (see [`crate::command_vars::refresh`]); a failure is a notice, and the
+/// run goes on with the old value.
+fn refresh_commands(app: &mut App, runner: &mut Runner) {
+    if let Err(e) = crate::command_vars::refresh(&mut runner.cfg) {
+        app.notice = Some(runner.cfg.redactor.redact(&format!("{e:#}")));
+    }
 }
 
 /// Starts the run `action` asks for, if it is one, and shows it in `app`.
