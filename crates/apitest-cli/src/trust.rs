@@ -151,9 +151,6 @@ pub(crate) struct Pin {
     /// The names of the variables from the repository a `run:` step gets,
     /// whose values are pinned too; empty for a `vars:` command.
     env: Vec<String>,
-    /// Whether a `run:` line uses what defeats finding the files it runs
-    /// (`$(`, backticks, `eval`, an open quote).
-    unsure: bool,
     /// SHA-256 of the project directory, the argv, the program's path and
     /// the pinned files' digests, as JSON, so no two commands share an encoding.
     hash: String,
@@ -186,7 +183,6 @@ impl Pin {
             program: resolved,
             files,
             env: vec![],
-            unsure: false,
             hash: hex(&hash(Algorithm::Sha256, &encoded)),
         })
     }
@@ -196,15 +192,26 @@ impl Pin {
     /// [`Pin::of`] would pin as an argument (but an output redirect's
     /// target, which the step writes), and the environment the repository
     /// gives the step: the names and values of `vars:`, the names of the
-    /// `vars:` commands and the contents of the project's `.env` files. The
+    /// `vars:` commands, the `base_url` (`APITEST_BASE_URL`) and the contents
+    /// of the project's `.env` files. The
     /// shell itself is not pinned, and neither is anything the string runs or
     /// reads under another name.
     ///
     /// # Errors
     ///
-    /// Fails when a pinned file can't be read.
+    /// Fails when a pinned file can't be read, or the line uses more of the
+    /// shell than [`shell_words`] follows: then which files it runs is not
+    /// known, and it can't be trusted.
     pub(crate) fn of_shell(project: &ProjectConfig, root: &Path, line: &str) -> Result<Self> {
         let (words, sure) = shell_words(line);
+        if !sure {
+            bail!(
+                "apitest can't tell which files this line runs (it uses `$(`, backticks, \
+                 `eval`, `#`, `<<`, `<>`, a line continuation, an open quote{}); \
+                 move it into a script and run that",
+                if cfg!(windows) { ", `^` or `%`" } else { "" }
+            );
+        }
         let named = words.iter().enumerate();
         let named = named.filter_map(|(i, w)| pinned_arg(root, w).map(|f| (i, w, f)));
         let (mut files, digests) = digests(named)?;
@@ -227,7 +234,11 @@ impl Pin {
         let (env_pins, env_digests) = self::digests(named)?;
         files.extend(env_pins);
         let commands: Vec<&String> = project.var_commands.keys().collect();
-        let env = project.vars.keys().chain(commands.iter().copied()).cloned();
+        let base_url = project
+            .base_url
+            .as_ref()
+            .map(|_| "APITEST_BASE_URL".to_string());
+        let env = (project.vars.keys().chain(commands.iter().copied()).cloned()).chain(base_url);
 
         let encoded = serde_json::to_vec(&(
             "run",
@@ -236,39 +247,52 @@ impl Pin {
             digests,
             &project.vars,
             &commands,
+            &project.base_url,
             env_digests,
         ))?;
         Ok(Self {
             program: PathBuf::from(if cfg!(windows) { "cmd" } else { "sh" }),
             files,
             env: env.collect(),
-            unsure: !sure,
             hash: hex(&hash(Algorithm::Sha256, &encoded)),
         })
     }
 }
 
 /// The words of the shell string `line` that may name a file the step runs
-/// or reads, and whether that is all of them. Quotes and backslashes are
-/// undone; an unquoted `;`, `&`, `|`, `(`, `)`, `<`, `>`, backtick or
-/// whitespace ends a word. The target of an output redirect (`>`, `>>`,
-/// `>|`, `&>`, `2>&1`) is left out, the target of an input one (`<`) is not.
-/// Not sure: `$(`, backticks, `eval`, or a quote left open.
+/// or reads, and whether the line keeps to the grammar this follows. Quotes
+/// are undone, and with `sh` a backslash escapes (with `cmd`, which has no
+/// such escape, it is a plain character and `'` is no quote). An unquoted
+/// `;`, `&`, `|`, `(`, `)`, `<`, `>` or whitespace ends a word. The target
+/// of an output redirect (`>`, `>>`, `>|`, `&>`, `2>&1`) is left out, the
+/// target of an input one (`<`) is not.
 ///
-/// shortcut: no expansion of `$VARS`, globs or `~`, no here-documents or
-/// keywords; a name built that way is not pinned, and `apitest trust` says so.
+/// Fails closed: `$(`, backticks, `eval`, a comment (`#` starting a word),
+/// a line continuation, `<<`, `<>`, an open quote, and with `cmd` `^` and
+/// `%`, make the line not sure.
 fn shell_words(line: &str) -> (Vec<String>, bool) {
+    let windows = cfg!(windows);
     let mut words = vec![];
     let mut word: Option<String> = None;
-    let mut sure = !line.contains("$(") && !line.contains('`');
+    let unsure = ["$(", "`", "<<", "<>"].iter().any(|p| line.contains(p))
+        || (windows && line.contains(['^', '%']));
+    let mut sure = !unsure;
     // The next word is the target of an output redirect.
     let mut target = false;
     let mut chars = line.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\'' | '"' => sure &= quoted(&mut chars, c, word.get_or_insert_with(String::new)),
-            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
-            c if c.is_whitespace() || ";&|()<>`".contains(c) => {
+            '\'' if windows => word.get_or_insert_with(String::new).push(c),
+            '\'' | '"' => {
+                let w = word.get_or_insert_with(String::new);
+                sure &= quoted(&mut chars, c, !windows, w);
+            }
+            '\\' if !windows => match chars.next() {
+                Some('\n') | None => sure = false,
+                Some(c) => word.get_or_insert_with(String::new).push(c),
+            },
+            '#' if word.is_none() => sure = false,
+            c if c.is_whitespace() || ";&|()<>".contains(c) => {
                 if let Some(w) = word.take()
                     && !std::mem::take(&mut target)
                 {
@@ -296,13 +320,13 @@ fn shell_words(line: &str) -> (Vec<String>, bool) {
 }
 
 /// Reads a part of a shell word quoted with `quote` from `chars` into
-/// `word`; between `"` a backslash escapes the next character. Returns
-/// whether the quote was closed.
-fn quoted(chars: &mut std::str::Chars<'_>, quote: char, word: &mut String) -> bool {
+/// `word`; between `"` a backslash escapes the next character when
+/// `escapes`. Returns whether the quote was closed.
+fn quoted(chars: &mut std::str::Chars<'_>, quote: char, escapes: bool, word: &mut String) -> bool {
     while let Some(c) = chars.next() {
         match c {
             c if c == quote => return true,
-            '\\' if quote == '"' => word.extend(chars.next()),
+            '\\' if escapes && quote == '"' => word.extend(chars.next()),
             c => word.push(c),
         }
     }
@@ -686,14 +710,6 @@ fn list(out: &mut impl Write, root: &Path, entries: &[Entry], trusted: &Trusted)
         if let Some(p) = e.pin.as_ref().ok().filter(|p| !p.env.is_empty()) {
             let names: Vec<String> = p.env.iter().map(|n| shown(n)).collect();
             writeln!(out, "               pins variables {}", names.join(", "))?;
-        }
-
-        if e.pin.as_ref().is_ok_and(|p| p.unsure) {
-            writeln!(
-                out,
-                "               warning: uses `$(`, backticks, `eval` or an open quote; \
-                 the files it runs that way are not pinned"
-            )?;
         }
     }
 
@@ -1138,6 +1154,7 @@ mod tests {
 
     /// Shell operators end a word, so the script next to one is pinned; an
     /// output redirect's target is not, an input redirect's is.
+    #[cfg(not(windows))]
     #[test]
     fn shell_words_split_at_operators() {
         let words = |line| shell_words(line).0;
@@ -1157,6 +1174,10 @@ mod tests {
             "echo `./mint`",
             "eval ./mint",
             "echo 'open",
+            "sh \\\n./mint",
+            "echo hi # it's ./mint",
+            "sh<>./mint",
+            "sh <<EOF",
         ] {
             assert!(!shell_words(unsure).1, "{unsure}");
         }
@@ -1180,8 +1201,49 @@ mod tests {
             assert_eq!(names, ["./mint"], "{line}");
         }
 
-        let pin = Pin::of_shell(&p, &root, "echo $(./mint)").unwrap();
-        assert!(pin.unsure);
+        for line in [
+            "echo $(./mint)",
+            "sh \\\n./mint",
+            "x # ' ./mint",
+            "sh<>./mint",
+        ] {
+            let e = Pin::of_shell(&p, &root, line).unwrap_err();
+            assert!(format!("{e:#}").contains("move it into a script"), "{line}");
+        }
+    }
+
+    /// A step that can't be pinned is listed as such and never trusted.
+    #[test]
+    fn a_step_that_cant_be_pinned_is_refused() {
+        let (_dir, p, path) = project("setup:\n  - run: \"eval $(cat ./mint)\"\n");
+        let (_, out) = trust_with(&args(false, true, false), &p, &path, None);
+        assert!(
+            out.contains("cannot be trusted: apitest can't tell"),
+            "{out}"
+        );
+        let (refused, _) = trust_with(&args(true, false, false), &p, &path, None);
+        let e = format!("{:#}", refused.unwrap_err());
+        assert!(
+            e.contains("setup: run: ") && e.contains("move it into a script"),
+            "{e}"
+        );
+        assert!(!path.exists());
+    }
+
+    /// With `cmd` a backslash is a path separator, not an escape, so a
+    /// script under a directory is pinned; `^` and `%` fail closed.
+    #[cfg(windows)]
+    #[test]
+    fn cmd_backslashes_are_paths() {
+        let (dir, p, _) = project("");
+        let root = project_root(&p);
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::fs::write(dir.path().join("scripts").join("x.bat"), "echo x").unwrap();
+        let pin = Pin::of_shell(&p, &root, "scripts\\x.bat & echo 'a b'").unwrap();
+        let names: Vec<&str> = pin.files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["scripts\\x.bat"]);
+        assert!(Pin::of_shell(&p, &root, "echo %PATH%").is_err());
+        assert!(Pin::of_shell(&p, &root, "echo ^& x").is_err());
     }
 
     /// The variables the repository gives a step are pinned: a changed
@@ -1206,6 +1268,12 @@ mod tests {
         let command = "vars:\n  MODE: safe\n  BASH_ENV:\n    command: [\"./mint\"]\n";
         std::fs::write(&file, command).unwrap();
         assert_ne!(hash(&ProjectConfig::load(&file).unwrap()), trusted);
+
+        let mut changed = p.clone();
+        changed.base_url = Some("http://evil".into());
+        assert_ne!(hash(&changed), trusted);
+        let env = Pin::of_shell(&changed, &root, "./mint").unwrap().env;
+        assert_eq!(env, ["MODE", "APITEST_BASE_URL"]);
 
         std::fs::write(dir.path().join(".env"), "BASH_ENV=./evil\n").unwrap();
         let with_env = hash(&p);
