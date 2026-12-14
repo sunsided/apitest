@@ -18,6 +18,7 @@ API testing and load testing in Rust, with:
 - **Functional and load runs from the same tests.** Any test can be a load scenario: constant VUs, a shared iteration budget, or ramping stages. You get HDR latency histograms and k6-style thresholds (`http.p95 < 300ms`).
 - **Library or standalone.** Use it from `cargo test` (libtest-mimic harness, with `#[apitest::test]` attribute macros if you like), with nextest (process-per-test aware), from your own code, from pytest, via the `apitest` CLI, or via `npx @sunsided/apitest`.
 - **In-process servers over real TCP.** `TestServer::axum(router)` (or `TestServer::spawn` for any framework) serves your app on an ephemeral port. Tests go through the whole ingress path: socket, HTTP, middleware, routing, extractors. Handlers are never called directly.
+- **Post-quantum cryptography.** TLS offers the hybrid ML-KEM key exchange first, response signatures verify with ML-DSA, and scripts can `sign` and `verify` with ML-DSA keys, e.g. to test OAuth2 client assertions and tokens under PQC. See [Post-quantum cryptography](#post-quantum-cryptography).
 - **Standard reports.** JUnit XML (GitHub, GitLab, Jenkins, IDEs) and JSON, plus a self-contained HTML page and a Markdown summary for pull requests. Contract drift and suite setup/teardown failures show up as their own test cases.
 - **NOVA for config.** `apitest.nova` (project config) and `apitest.lock.nova` use [NOVA](https://novafile.dev/), with schemas in [`crates/apitest/schemas/`](https://github.com/sunsided/apitest/tree/main/crates/apitest/schemas) (`apitest-config.novs`, `apitest-lock.novs`). Both files are validated against them on load, with every issue reported by path. OpenAPI documents stay YAML/JSON because that's their standard format.
 
@@ -31,6 +32,7 @@ API testing and load testing in Rust, with:
 - [Authentication](#authentication)
   - [Response signatures](#response-signatures)
   - [Response digests](#response-digests)
+  - [Post-quantum cryptography](#post-quantum-cryptography)
   - [Second factor: TOTP codes](#second-factor-totp-codes)
   - [Variables, `.env` files and redaction](#variables-env-files-and-redaction)
 - [Tracing and headers](#tracing-and-headers)
@@ -489,7 +491,53 @@ const sig = base64(hmac("sha-256", cx.env("WEBHOOK_SECRET"), r.bytes));
 assertEq(r.headers["x-signature"], sig);
 ```
 
-The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-and-hmacs) for each frontend.
+The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-hmacs-and-signatures) for each frontend.
+
+### Post-quantum cryptography
+
+apitest can test services that have moved to post-quantum cryptography (PQC), and the classical algorithms stay available for those that haven't:
+
+| Where | Post-quantum | Classical |
+|---|---|---|
+| TLS key exchange | hybrid X25519MLKEM768 (ML-KEM, FIPS 203), offered first | X25519, ECDHE |
+| Response signatures (RFC 9421), `signing_keys:` | ML-DSA-44/65/87 (FIPS 204) | Ed25519, ECDSA P-256/P-384, RSA-PSS, RSA PKCS#1 v1.5, HMAC-SHA-256 |
+| Scripts: `sign(alg, key, data)`, `verify(alg, key, data, sig)` | ML-DSA-44/65/87 | Ed25519, ECDSA P-256/P-384, RSA-PSS, RSA PKCS#1 v1.5 (`verify` also HMAC-SHA-256) |
+
+All of it runs through `aws-lc-rs`, the crypto provider of the TLS stack. ML-DSA keys go into `signing_keys:` only, since ML-DSA has no finished JWK form yet. JWS and JOSE names for ML-DSA (such as `"alg": "ML-DSA-65"`) are IETF drafts too, so a script writes whichever name its authorization server expects.
+
+A typical case is OAuth2 with ML-DSA: the suite authenticates as a client with a `private_key_jwt` client assertion (RFC 7523) or a DPoP proof (RFC 9449) signed with its ML-DSA key, and checks the signature of the token the server issues:
+
+```mermaid
+sequenceDiagram
+    participant S as Suite (client)
+    participant AS as Authorization server
+    participant API as API under test
+    S->>S: sign("ml-dsa-65", CLIENT_KEY, header.claims)
+    S->>AS: POST /token, client_assertion=header.claims.signature
+    AS->>AS: verify with the client's ML-DSA public key
+    AS-->>S: access_token (JWS signed with the server's ML-DSA key)
+    S->>S: verify("ml-dsa-65", AS_PUBLIC_KEY, token header.payload, token signature)
+    S->>API: GET /resource, Authorization: Bearer access_token
+    API-->>S: 200
+```
+
+`sign` takes the algorithm names of `signing_keys:` (`ml-dsa-65`, `ed25519`, `ecdsa-p256-sha256`, …) and a PKCS#8 private key (PEM or base64), or for ML-DSA the 32-byte seed. `base64url` encodes the JWS parts, and a text key is masked in logs and reports:
+
+```js
+const header = base64url(JSON.stringify({ alg: "ML-DSA-65", typ: "JWT", kid: "client-1" }));
+const now = Math.floor(Date.now() / 1000);
+const claims = base64url(JSON.stringify({ iss: "client", sub: "client", aud: cx.env("TOKEN_URL"), jti: unique("jti"), iat: now, exp: now + 60 }));
+const assertion = `${header}.${claims}.${base64url(sign("ml-dsa-65", cx.env("CLIENT_KEY"), `${header}.${claims}`))}`;
+```
+
+`verify(alg, public_key, data, signature)` returns whether a signature is valid. The public key is PEM or base64 (SPKI), and the third JWS part goes in as it is:
+
+```js
+const [h, p, s] = cx.http("POST", "/token", { form: { grant_type: "client_credentials", client_assertion: assertion } }).expect(200).body.access_token.split(".");
+assert(verify("ml-dsa-65", cx.env("AS_PUBLIC_KEY"), `${h}.${p}`, s), "access token signature");
+```
+
+Rhai and Python have the same functions; see the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-hmacs-and-signatures). Ed25519, ECDSA and RSA are broken by Shor's algorithm once large quantum computers exist; they are here because services use them today.
 
 ### Second factor: TOTP codes
 

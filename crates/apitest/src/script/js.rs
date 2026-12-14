@@ -184,6 +184,12 @@ globalThis.hash = (alg, data) => __hash(String(alg), ...__bytes(data, "hash: dat
 globalThis.hmac = (alg, key, data) => __hmac(String(alg), ...__bytes(key, "hmac: key"), ...__bytes(data, "hmac: data"));
 globalThis.hex = (b) => __hex(...__bytes(b, "hex"));
 globalThis.base64 = (b) => __base64(...__bytes(b, "base64"));
+globalThis.base64url = (b) => __base64url(...__bytes(b, "base64url"));
+globalThis.verify = (alg, key, data, sig) => {
+  const [k, kb] = __bytes(key, "verify: key"), [d, db] = __bytes(data, "verify: data"), [s, sb] = __bytes(sig, "verify: signature");
+  return __verify(String(alg), k, d, s, (kb ? 1 : 0) | (db ? 2 : 0) | (sb ? 4 : 0));
+};
+globalThis.sign = (alg, key, data) => __sign(String(alg), ...__bytes(key, "sign: key"), ...__bytes(data, "sign: data"));
 globalThis.eventually = (f, opts) => {
   if (typeof f !== "function") throw new TypeError("eventually: expected a function");
   const timeout = opts?.timeoutMs ?? 10000, fixed = opts?.intervalMs;
@@ -597,8 +603,8 @@ fn arg_bytes(s: &str, is_bytes: bool) -> Vec<u8> {
     }
 }
 
-/// Installs the natives behind the prelude's `hash`, `hmac`, `hex` and
-/// `base64`.
+/// Installs the natives behind the prelude's `hash`, `hmac`, `hex`, `base64`
+/// and `base64url`, then those of [`install_sign_global`].
 fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
     g.set(
@@ -645,6 +651,62 @@ fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |b: String, is_bytes: bool| {
             crate::digest::base64(&arg_bytes(&b, is_bytes))
         })?,
+    )?;
+    g.set(
+        "__base64url",
+        Function::new(ctx.clone(), |b: String, is_bytes: bool| {
+            crate::digest::base64url(&arg_bytes(&b, is_bytes))
+        })?,
+    )?;
+    install_sign_global(ctx)
+}
+
+/// Installs the natives behind the prelude's `sign` and `verify`.
+fn install_sign_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    ctx.globals().set(
+        "__verify",
+        Function::new(
+            ctx.clone(),
+            // Which arguments are bytes, as bits (key 1, data 2, signature 4):
+            // natives take at most seven arguments.
+            |ctx: Ctx<'js>,
+             alg: String,
+             key: String,
+             data: String,
+             sig: String,
+             bytes: u8|
+             -> rquickjs::Result<bool> {
+                let (key_bytes, data_bytes, sig_bytes) =
+                    (bytes & 1 != 0, bytes & 2 != 0, bytes & 4 != 0);
+                super::verify(
+                    &alg,
+                    &arg_bytes(&key, key_bytes),
+                    !key_bytes,
+                    &arg_bytes(&data, data_bytes),
+                    &arg_bytes(&sig, sig_bytes),
+                    !sig_bytes,
+                )
+                .map_err(|e| throw(&ctx, &e.context("verify")))
+            },
+        )?,
+    )?;
+    ctx.globals().set(
+        "__sign",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             alg: String,
+             key: String,
+             key_bytes: bool,
+             data: String,
+             data_bytes: bool|
+             -> rquickjs::Result<TypedArray<'js, u8>> {
+                let key = arg_bytes(&key, key_bytes);
+                let sig = super::sign(&alg, &key, !key_bytes, &arg_bytes(&data, data_bytes))
+                    .map_err(|e| throw(&ctx, &e.context("sign")))?;
+                TypedArray::<u8>::new(ctx, sig)
+            },
+        )?,
     )
 }
 

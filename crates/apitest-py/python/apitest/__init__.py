@@ -36,7 +36,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from ._native import Ctx, Response, sleep, unique, unique_email
 # Not in __all__: a star import would shadow the builtins hash and hex.
-from ._native import base64, hash, hex, hmac  # noqa: A004
+from ._native import base64, base64url, hash, hex, hmac, sign, verify  # noqa: A004
 from ._native import Suite as _NativeSuite
 
 __all__ = ["Suite", "Ctx", "Response", "SuiteFailed", "eventually", "sleep", "unique", "unique_email"]

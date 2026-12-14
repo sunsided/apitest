@@ -401,8 +401,8 @@ fn bytes_arg(what: &str, d: Dynamic) -> RResult<Vec<u8>> {
         .map_err(|t| format!("{what} must be a string or a blob, not {t}").into())
 }
 
-/// Registers `hash`, `hmac`, `hex`, `base64`, `response.verify_digest()` and
-/// `response.verify_signature()`.
+/// Registers `hash`, `hmac`, `sign`, `verify`, `hex`, `base64`, `base64url`,
+/// `response.verify_digest()` and `response.verify_signature()`.
 fn register_digest_api(engine: &mut Engine) {
     engine
         .register_fn("hash", |alg: &str, data: Dynamic| -> RResult<Blob> {
@@ -416,8 +416,32 @@ fn register_digest_api(engine: &mut Engine) {
                 super::hmac(alg, &key, &data).map_err(|e| format!("hmac: {e:#}").into())
             },
         )
+        .register_fn(
+            "sign",
+            |alg: &str, key: Dynamic, data: Dynamic| -> RResult<Blob> {
+                let key_is_text = !key.is_blob();
+                let (key, data) = (bytes_arg("sign: key", key)?, bytes_arg("sign: data", data)?);
+                super::sign(alg, &key, key_is_text, &data)
+                    .map_err(|e| format!("sign: {e:#}").into())
+            },
+        )
+        .register_fn(
+            "verify",
+            |alg: &str, key: Dynamic, data: Dynamic, sig: Dynamic| -> RResult<bool> {
+                let (key_is_text, sig_is_text) = (!key.is_blob(), !sig.is_blob());
+                let key = bytes_arg("verify: key", key)?;
+                let data = bytes_arg("verify: data", data)?;
+                let sig = bytes_arg("verify: signature", sig)?;
+                super::verify(alg, &key, key_is_text, &data, &sig, sig_is_text)
+                    .map_err(|e| format!("verify: {e:#}").into())
+            },
+        )
         .register_fn("hex", |b: Blob| crate::digest::hex(&b))
         .register_fn("base64", |b: Blob| crate::digest::base64(&b))
+        .register_fn("base64url", |b: Blob| crate::digest::base64url(&b))
+        .register_fn("base64url", |s: &str| {
+            crate::digest::base64url(s.as_bytes())
+        })
         .register_fn("verify_digest", |r: &mut Map| -> RResult<()> {
             let headers = r
                 .get("headers")

@@ -49,6 +49,9 @@ use sfv::{BareItem, Dictionary, FieldType as _, InnerList, Item, ListEntry, Pars
 use crate::http::Response;
 
 pub(crate) mod jwks;
+mod sign;
+
+pub use sign::sign;
 
 /// How far a signature's `created` time may lie in the future, for clocks
 /// that are not quite in step.
@@ -542,28 +545,48 @@ fn check_times(signed: &Signed, now: i64) -> Result<()> {
 /// HMAC-SHA-256 is compared in constant time by `aws_lc_rs::hmac::verify`.
 /// The post-quantum assessment is in the module documentation.
 fn verify_bytes(key: &SigningKey, message: &[u8], signature: &[u8]) -> Result<bool> {
-    let bytes = key_bytes(key)?;
-    if let Some(algorithm) = key.alg.verifier() {
-        return Ok(UnparsedPublicKey::new(algorithm, &bytes)
+    Ok(verify(key.alg, &key_bytes(key)?, message, signature))
+}
+
+/// Whether `signature` is a valid signature of `message` under `alg` with
+/// `key`: a public key (SPKI DER, or the raw form `aws-lc-rs` accepts for
+/// the algorithm) or, for `hmac-sha256`, the shared secret.
+///
+/// # Cryptography note
+///
+/// As [`verify_bytes`]: `aws-lc-rs` verifiers, HMAC compared in constant
+/// time.
+#[must_use]
+pub fn verify(alg: KeyAlgorithm, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if let Some(algorithm) = alg.verifier() {
+        return UnparsedPublicKey::new(algorithm, key)
             .verify(message, signature)
-            .is_ok());
+            .is_ok();
     }
 
-    let secret = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &bytes);
-    Ok(aws_lc_rs::hmac::verify(&secret, message, signature).is_ok())
+    let secret = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+    aws_lc_rs::hmac::verify(&secret, message, signature).is_ok()
 }
 
 /// The bytes of a configured key: PEM or base64 (standard or URL-safe, with
 /// or without padding). Errors never contain the key.
 fn key_bytes(key: &SigningKey) -> Result<Vec<u8>> {
-    let text: String = if key.key.contains("-----BEGIN") {
-        key.key
-            .lines()
-            .filter(|l| !l.starts_with("-----"))
-            .collect()
+    decode_key(key.alg, &key.key)
+}
+
+/// The bytes of a key given as text, as [`key_bytes`] reads it.
+pub(crate) fn decode_key(alg: KeyAlgorithm, key: &str) -> Result<Vec<u8>> {
+    let text: String = if key.contains("-----BEGIN") {
+        key.lines().filter(|l| !l.starts_with("-----")).collect()
     } else {
-        key.key.clone()
+        key.to_string()
     };
+    decode_base64(&text).ok_or_else(|| anyhow!("the {} key is neither PEM nor base64", alg.name()))
+}
+
+/// The bytes of base64 text, standard or URL-safe, with or without padding;
+/// whitespace is ignored.
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     [
         data_encoding::BASE64,
@@ -573,7 +596,6 @@ fn key_bytes(key: &SigningKey) -> Result<Vec<u8>> {
     ]
     .iter()
     .find_map(|encoding| encoding.decode(text.as_bytes()).ok())
-    .ok_or_else(|| anyhow!("the {} key is neither PEM nor base64", key.alg.name()))
 }
 
 #[cfg(test)]

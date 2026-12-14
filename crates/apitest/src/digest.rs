@@ -103,6 +103,12 @@ pub fn base64(bytes: &[u8]) -> String {
     data_encoding::BASE64.encode(bytes)
 }
 
+/// `bytes` as base64url without padding, the form JWS and JWT parts use.
+#[must_use]
+pub fn base64url(bytes: &[u8]) -> String {
+    data_encoding::BASE64URL_NOPAD.encode(bytes)
+}
+
 impl Response {
     /// Recomputes the digests the response announces over its body bytes and
     /// compares them: `Content-Digest` and `Repr-Digest` (RFC 9530), the older

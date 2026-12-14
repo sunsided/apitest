@@ -180,6 +180,91 @@ pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(crate::digest::hmac(algorithm, key, data))
 }
 
+/// `sign(alg, key, data)` of the script frontends: [`crate::signature::sign`]
+/// with the algorithm named as `signing_keys:` names it (`ml-dsa-65`,
+/// `ed25519`, `ecdsa-p256-sha256`, …).
+///
+/// `key` is text (`key_is_text`): a PEM or base64 PKCS#8 private key, or for
+/// ML-DSA the base64 32-byte seed, registered with the run's redactor first
+/// when called from a script callback. Otherwise it is the raw bytes: PKCS#8
+/// DER, or the ML-DSA seed.
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name, `hmac-sha256`, and a key that is not
+/// one for the algorithm.
+///
+/// # Cryptography note
+///
+/// Signs as the suite's own client, e.g. an `OAuth2` `private_key_jwt` client
+/// assertion or a `DPoP` proof; the key is a test credential, masked when it
+/// is text. ML-DSA (FIPS 204) is post-quantum; Ed25519, ECDSA and RSA are
+/// broken by Shor's algorithm and serve services that still use them.
+pub fn sign(algorithm: &str, key: &[u8], key_is_text: bool, data: &[u8]) -> Result<Vec<u8>> {
+    let algorithm: crate::signature::KeyAlgorithm = algorithm.parse()?;
+    if !key_is_text {
+        return crate::signature::sign(algorithm, key, data);
+    }
+
+    let text = String::from_utf8_lossy(key);
+    if let Some(sync) = callback_cx() {
+        sync.cx.config().redactor.secret(&text);
+    }
+    let der = crate::signature::decode_key(algorithm, &text)?;
+    crate::signature::sign(algorithm, &der, data)
+}
+
+/// `verify(alg, key, data, signature)` of the script frontends:
+/// [`crate::signature::verify`] with the algorithm named as `signing_keys:`
+/// names it.
+///
+/// A text `key` is a PEM or base64 public key; for `hmac-sha256` it is the
+/// secret as UTF-8, as `hmac()` takes it, and is registered with the run's
+/// redactor. Otherwise it is DER or the raw secret. A text `signature` is
+/// base64 or base64url, as in a JWS; otherwise it is the raw bytes.
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name and on a key or signature text that is
+/// not base64. A signature that does not verify is `Ok(false)`.
+///
+/// # Cryptography note
+///
+/// Checks what a service under test signed, e.g. an access token or ID token
+/// from an `OAuth2` authorization server; see [`crate::signature`].
+pub fn verify(
+    algorithm: &str,
+    key: &[u8],
+    key_is_text: bool,
+    data: &[u8],
+    signature: &[u8],
+    signature_is_text: bool,
+) -> Result<bool> {
+    let algorithm: crate::signature::KeyAlgorithm = algorithm.parse()?;
+    let hmac = algorithm == crate::signature::KeyAlgorithm::HmacSha256;
+    if hmac
+        && key_is_text
+        && let Some(sync) = callback_cx()
+    {
+        sync.cx
+            .config()
+            .redactor
+            .secret(&String::from_utf8_lossy(key));
+    }
+    let key = if key_is_text && !hmac {
+        crate::signature::decode_key(algorithm, &String::from_utf8_lossy(key))?
+    } else {
+        key.to_vec()
+    };
+    let signature = if signature_is_text {
+        crate::signature::decode_base64(&String::from_utf8_lossy(signature))
+            .ok_or_else(|| anyhow::anyhow!("the signature is not base64 or base64url"))?
+    } else {
+        signature.to_vec()
+    };
+    Ok(crate::signature::verify(algorithm, &key, data, &signature))
+}
+
 /// `r.verify_digest()` of the script frontends: [`crate::digest::verify`]
 /// over the `headers` object of a response value and its body `bytes`.
 ///

@@ -1898,3 +1898,101 @@ fn rhai_requires_takes_non_empty_names() {
         assert!(e.contains(why), "{e}");
     }
 }
+
+/// RFC 8032 7.1 test 1 as a PKCS#8 private key, base64.
+const ED25519_PKCS8: &str = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
+/// RFC 8032 7.1 test 1: the public key as SPKI, base64.
+const ED25519_SPKI: &str = "MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+/// RFC 8032 7.1 test 1: the signature over the empty message.
+const ED25519_SIG: &str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+/// The JavaScript half of [`scripts_sign_with_private_keys`].
+const SIGN_JS: &str = r#"
+        const s = suite("js");
+        s.test("sign", () => {
+            assertEq(hex(sign("ed25519", "ED25519_PKCS8", "")), "ED25519_SIG");
+            const header = base64url(JSON.stringify({ alg: "ML-DSA-65", typ: "JWT" }));
+            const payload = base64url(JSON.stringify({ iss: "client", aud: "https://as.test/token" }));
+            const sig = sign("ml-dsa-65", "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", header + "." + payload);
+            assertEq(sig.length, 3309);
+            const jwt = header + "." + payload + "." + base64url(sig);
+            assert(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(jwt));
+            assertEq(base64url(new Uint8Array([251, 255])), "-_8");
+            assert(verify("ml-dsa-65", "MLDSA65_PUB", header + "." + payload, jwt.split(".")[2]));
+            assert(!verify("ml-dsa-65", "MLDSA65_PUB", header + ".x", jwt.split(".")[2]));
+            assert(verify("ed25519", "ED25519_SPKI", "", sign("ed25519", "ED25519_PKCS8", "")));
+            assert(verify("hmac-sha256", "Jefe", "what do ya want for nothing?", base64(hmac("sha-256", "Jefe", "what do ya want for nothing?"))));
+        });
+        s.test("hmac", () => { sign("hmac-sha256", "c2VjcmV0", "x"); });
+        s.test("leak", () => { sign("ed25519", "ED25519_PKCS8", "x"); throw new Error("key was ED25519_PKCS8"); });
+    "#;
+
+/// The Rhai half of [`scripts_sign_with_private_keys`].
+const SIGN_RHAI: &str = r#"
+        let s = suite("rhai");
+        s.test("sign", |cx| {
+            assert_eq(hex(sign("ed25519", "ED25519_PKCS8", "")), "ED25519_SIG");
+            let header = base64url(`{"alg":"ML-DSA-65","typ":"JWT"}`);
+            let payload = base64url(`{"iss":"client"}`);
+            let sig = sign("ml-dsa-65", "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", header + "." + payload);
+            assert_eq(sig.len(), 3309);
+            assert_eq(base64url(sig).len(), 4412);
+            let seed = blob(32, 7);
+            assert_eq(sign("ml-dsa-44", seed, "x").len(), 2420);
+            let token = header + "." + payload + "." + base64url(sig);
+            let parts = token.split(".");
+            assert(verify("ml-dsa-65", "MLDSA65_PUB", parts[0] + "." + parts[1], parts[2]));
+            assert(!verify("ml-dsa-65", "MLDSA65_PUB", parts[0] + ".x", parts[2]));
+            assert(verify("ed25519", "ED25519_SPKI", "", sign("ed25519", "ED25519_PKCS8", "")));
+        });
+        s.test("hmac", |cx| { sign("hmac-sha256", "c2VjcmV0", "x"); });
+        s.test("leak", |cx| { sign("ed25519", "ED25519_PKCS8", "x"); throw "key was ED25519_PKCS8"; });
+        s
+    "#;
+
+/// Scripts sign with ML-DSA and the classical algorithms, from a text key
+/// or raw bytes, build a JWS from the parts and verify it; HMAC is refused
+/// for signing with a pointer to `hmac`, and a text key is masked once used.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_sign_with_private_keys() {
+    use aws_lc_rs::signature::KeyPair as _;
+    let pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        &[7; 32],
+    )
+    .unwrap();
+    let mldsa65_pub = apitest::digest::base64(pair.public_key().as_ref());
+    let fill = |s: &str| {
+        s.replace("ED25519_PKCS8", ED25519_PKCS8)
+            .replace("ED25519_SIG", ED25519_SIG)
+            .replace("ED25519_SPKI", ED25519_SPKI)
+            .replace("MLDSA65_PUB", &mldsa65_pub)
+    };
+    let here = std::path::Path::new(".");
+    let mut suites = apitest::script::js::load_str(&fill(SIGN_JS), here, 1).unwrap();
+    suites.extend(apitest::script::rhai::load_str(&fill(SIGN_RHAI), here).unwrap());
+
+    let c = RunConfig::new("http://127.0.0.1:9").quiet(true);
+    for s in &suites {
+        let report = run_suite(s, &c).await;
+        let failure = |i: usize| match &report.tests[i].outcome {
+            Outcome::Failed { message, .. } => message.clone(),
+            o => panic!("{}: test {i} did not fail: {o:?}", s.name),
+        };
+        assert_eq!(
+            report.tests[0].outcome,
+            Outcome::Passed,
+            "{}",
+            report.render()
+        );
+        assert!(
+            failure(1).contains("use hmac"),
+            "{}: {}",
+            s.name,
+            failure(1)
+        );
+        let leak = failure(2);
+        assert!(leak.contains("key was ***"), "{}: {leak}", s.name);
+        assert!(!leak.contains(ED25519_PKCS8), "{}: {leak}", s.name);
+    }
+}
