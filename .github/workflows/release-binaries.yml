@@ -203,10 +203,17 @@ jobs:
         run: |
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
-          for pkg in npm/dist/*/; do npm publish "$pkg" --access public --provenance --tag "$tag"; done
+          for pkg in npm/dist/*/; do
+            spec="$(node -p "const p = require('./$pkg/package.json'); p.name + '@' + p.version")"
+            # A rerun after a partial publish skips what is already on npm.
+            if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then echo "$spec already published"; continue; fi
+            npm publish "$pkg" --access public --provenance --tag "$tag"
+          done
       - name: Publish @sunsided/apitest
         run: |
           tag=latest
           case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          spec="$(node -p "const p = require('./npm/cli/package.json'); p.name + '@' + p.version")"
+          if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then echo "$spec already published"; exit 0; fi
           # "./": a bare "npm/cli" is read as the GitHub repo npm/cli.
           npm publish ./npm/cli --access public --provenance --tag "$tag"
