@@ -10,9 +10,13 @@ use super::{Outcome, RunSummary, SuiteReport, duration};
 /// within GitHub's 65,536 characters per comment.
 const MAX_FAILURES: usize = 50;
 
+/// How many lines after the first of a failure's message the Markdown
+/// summary lists, for the same reason.
+const MAX_DETAIL_LINES: usize = 5;
+
 /// Renders suites as a Markdown summary: the run's figures as a table, the
-/// slowest tests as a table, and each failure with the first line of its
-/// message.
+/// slowest tests as a table, and each failure with its message's first line
+/// and up to [`MAX_DETAIL_LINES`] more as a sub-list.
 ///
 /// `wall_ms` is the run's wall time, as for [`RunSummary::render`]. Names
 /// and messages are escaped so they cannot break a table or a list; the
@@ -73,7 +77,7 @@ fn slowest_table(m: &mut String, s: &RunSummary) {
 }
 
 /// Appends a list of what failed: suite setup and teardown, tests and
-/// their cleanups, each with the first line of its message.
+/// their cleanups, each with its message's first line and details.
 fn failure_list(m: &mut String, suites: &[SuiteReport]) {
     let mut items = vec![];
     for s in suites {
@@ -102,8 +106,21 @@ fn failure_list(m: &mut String, suites: &[SuiteReport]) {
 
     m.push_str("### Failures\n\n");
     for (suite, name, message) in items.iter().take(MAX_FAILURES) {
-        let first = message.lines().next().unwrap_or_default();
+        let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or_default();
         let _ = writeln!(m, "- **{}::{}**: {}", md(suite), md(name), md(first));
+
+        // The detail lines, such as a contract violation's findings, as a
+        // sub-list; the first line alone often ends in a bare colon.
+        let rest: Vec<_> = lines.collect();
+        for line in rest.iter().take(MAX_DETAIL_LINES) {
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            let _ = writeln!(m, "  - {}", md(line));
+        }
+
+        if rest.len() > MAX_DETAIL_LINES {
+            let _ = writeln!(m, "  - and {} more", rest.len() - MAX_DETAIL_LINES);
+        }
     }
 
     if items.len() > MAX_FAILURES {
@@ -152,7 +169,7 @@ mod tests {
     }
 
     /// A small run: summary table, slowest tests and the failure with its
-    /// first line only.
+    /// first line and the next as a sub-list.
     #[test]
     fn small_run() {
         let suites = [
@@ -176,8 +193,36 @@ mod tests {
              | 2 | a::fast | 50 ms |\n\
              | 3 | b::boom | 10 ms |\n\n\
              ### Failures\n\n\
-             - **b::boom**: bad\n\n"
+             - **b::boom**: bad\n\
+             \x20 - second line\n\n"
         );
+    }
+
+    /// A contract violation lists its findings under the first line, without
+    /// doubling their dashes, and stops after `MAX_DETAIL_LINES`.
+    #[test]
+    fn lists_contract_findings() {
+        let findings: Vec<_> = (0..MAX_DETAIL_LINES + 2)
+            .map(|i| format!("  - /items/{i}/x: \"x\" is a required property"))
+            .collect();
+        let message = format!(
+            "contract violation: response 200 of get_items does not match pinned 'api' v1.0.0:\n{}",
+            findings.join("\n")
+        );
+        let m = markdown_report(
+            &[suite("a", vec![test("t", failed(&message), 1.0, 0.0)])],
+            1.0,
+        );
+        assert!(
+            m.contains(
+                "- **a::t**: contract violation: response 200 of get\\_items does not match pinned 'api' v1.0.0:\n\
+                 \x20 - /items/0/x: \"x\" is a required property\n"
+            ),
+            "{m}"
+        );
+        assert_eq!(m.matches("  - /items/").count(), MAX_DETAIL_LINES, "{m}");
+        assert!(m.contains("  - and 2 more\n"), "{m}");
+        assert!(!m.contains("- - "), "{m}");
     }
 
     /// Names with `|`, backticks, `<` and newlines stay in their table cell
@@ -188,7 +233,7 @@ mod tests {
         let mut dirty = ok("clean", 1.0);
         dirty.teardown_errors.push("gone | `x`".into());
         let mut s = suite("s|<b>", vec![test(name, failed("<b>|`"), 5.0, 0.0), dirty]);
-        s.setup_error = Some("setup *x*\nmore".into());
+        s.setup_error = Some("setup *x*\n`*more*`".into());
         s.teardown_errors.push("down $x$".into());
         let m = markdown_report(&[s], 5.0);
 
@@ -198,7 +243,7 @@ mod tests {
             "{m}"
         );
         assert!(
-            m.contains("- **s\\|\\<b\\>::\\[setup\\]**: setup \\*x\\*\n"),
+            m.contains("- **s\\|\\<b\\>::\\[setup\\]**: setup \\*x\\*\n  - \\`\\*more\\*\\`\n"),
             "{m}"
         );
         assert!(
