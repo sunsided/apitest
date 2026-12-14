@@ -888,7 +888,7 @@ fn hmac<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Boun
 ///
 /// # Cryptography note
 ///
-/// See [`apitest::script::sign`]: signs as the suite's own client (an OAuth2
+/// See [`apitest::script::sign`]: signs as the suite's own client (an `OAuth2`
 /// client assertion, a `DPoP` proof); ML-DSA is post-quantum.
 #[pyfunction]
 fn sign<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Bound<'py, PyBytes>> {
