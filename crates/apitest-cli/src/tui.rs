@@ -318,8 +318,9 @@ pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> 
     }
 }
 
-/// Loads and checks the suites as `apitest run` does, sets up the project's
-/// `setup:` steps once, runs the UI, and tears them down after it. Reruns in
+/// Loads and checks the suites as `apitest run` does, runs the UI, sets up
+/// the project's `setup:` steps once inside it (the screen is up while they
+/// work, and runs wait for them), and tears them down after it. Reruns in
 /// the UI reuse that setup, as runs after `apitest setup` do, also after watch
 /// mode reloaded the configuration. With unresolved variables, the steps
 /// don't run and the UI opens on its Env tab; if the project has steps, a
@@ -347,6 +348,8 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
     let restart = !resolved && steps;
     let reload = reloader(args.clone(), redactor.clone(), restart);
 
+    // Before any step: a UI that can't start must not set anything up.
+    event_loop::preflight()?;
     let color = use_color(color, &std::io::stdout());
     // Two reasons to skip the project's steps: unresolved variables (the UI
     // opens on its Env tab), or a selection without tests (nothing to run).
@@ -356,16 +359,15 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
     } else {
         None
     };
-    let setup = match &session {
-        Some(s) => s.setup(&cfg).await,
-        None => Ok(()),
-    };
-    if let Err(e) = setup {
-        if let Some(s) = session {
-            s.end(&cfg, false).await;
-        }
-        return Err(e);
-    }
+    // The steps run inside the UI, so its screen is up while they work.
+    let setup = session.as_ref().map(|s| -> event_loop::SetupFn<'_> {
+        Box::new(move |cfg, tx| {
+            Box::pin(async move {
+                let say = move |text: &str| drop(tx.send(text.to_string()));
+                s.setup_to(&cfg, &lifecycle::Out::To(&say)).await
+            })
+        })
+    });
 
     let ui = event_loop::run(event_loop::Options {
         suites,
@@ -386,6 +388,7 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
         load: load_profile,
         mouse: !args.no_mouse,
         cargo: None,
+        setup,
     })
     .await;
     let torn_down = match session {
@@ -489,6 +492,7 @@ pub(crate) async fn run_cargo(cargo: Cargo, ui: CargoUi) -> Result<bool> {
         load: LoadProfile::default(),
         mouse: ui.mouse,
         cargo: Some(cargo),
+        setup: None,
     })
     .await?;
     Ok(true)
