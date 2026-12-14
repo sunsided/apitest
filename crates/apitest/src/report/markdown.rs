@@ -233,7 +233,7 @@ mod tests {
         let mut dirty = ok("clean", 1.0);
         dirty.teardown_errors.push("gone | `x`".into());
         let mut s = suite("s|<b>", vec![test(name, failed("<b>|`"), 5.0, 0.0), dirty]);
-        s.setup_error = Some("setup *x*\nmore".into());
+        s.setup_error = Some("setup *x*\n`*more*`".into());
         s.teardown_errors.push("down $x$".into());
         let m = markdown_report(&[s], 5.0);
 
@@ -243,7 +243,7 @@ mod tests {
             "{m}"
         );
         assert!(
-            m.contains("- **s\\|\\<b\\>::\\[setup\\]**: setup \\*x\\*\n"),
+            m.contains("- **s\\|\\<b\\>::\\[setup\\]**: setup \\*x\\*\n  - \\`\\*more\\*\\`\n"),
             "{m}"
         );
         assert!(
