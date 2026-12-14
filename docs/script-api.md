@@ -240,12 +240,14 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Base64 with padding, as digest headers use it | `base64(bytes)` | `base64(bytes)` | `apitest.base64(data)` |
 | Base64url without padding, as JWS and JWT parts use it | `base64url(data)` | `base64url(data)` | `apitest.base64url(data)` |
 | Signature of the data under a private key | `sign("ml-dsa-65", key, data)` | `sign("ml-dsa-65", key, data)` | `apitest.sign("ml-dsa-65", key, data)` |
+| Whether a signature is valid (`true`/`false`) | `verify("ml-dsa-65", key, data, sig)` | `verify("ml-dsa-65", key, data, sig)` | `apitest.verify("ml-dsa-65", key, data, sig)` |
 
 - The algorithm is always named: `md5`, `sha-1`, `sha-256` or `sha-512`, in any case and with or without the dash. There is no default, since it has to match what the service does. An unknown name is an error.
 - `data` and `key` are a string (used as UTF-8) or bytes: a `Blob` in Rhai, a `Uint8Array` in JavaScript, `bytes` or `bytearray` in Python. Rhai `hex` and `base64` take a `Blob` (`"text".to_blob()` for a string); the JavaScript and Python ones take text too.
 - An HMAC key that is text of at least 4 characters is registered with the run's redactor, so it is masked in logs, errors and reports. That happens inside fixtures, hooks, tests and cleanups; a key used at the top level of a script file is not registered.
 - `sign` takes the algorithm names of `signing_keys:`: `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` (FIPS 204, post-quantum), `ed25519`, `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `rsa-pss-sha512` and `rsa-v1_5-sha256`. `hmac-sha256` is refused; use `hmac`. A text key is a PKCS#8 private key as PEM or base64, or for ML-DSA the 32-byte seed as base64; it is masked like an HMAC key. A bytes key is the PKCS#8 DER or the raw 32-byte seed. ECDSA signatures are fixed-length `r || s`, as JWS wants them. ML-DSA and ECDSA signatures differ on every call; Ed25519 and RSA PKCS#1 v1.5 ones do not.
-- In Python, `hash`, `hex`, `hmac`, `sign`, `base64` and `base64url` are not in `apitest.__all__`, so `from apitest import *` does not shadow the builtins `hash` and `hex`. Call them as `apitest.hash(..)`.
+- `verify` takes the same names and also `hmac-sha256`. A text key is a public key as PEM or base64 (SPKI); for `hmac-sha256` it is the secret as UTF-8, as `hmac` takes it, and is masked. A text signature is base64 or base64url, so the third part of a JWS goes in as it is; bytes are the raw signature. A signature that does not verify returns `false`; an unknown algorithm or a key or signature that is not base64 is an error.
+- In Python, `hash`, `hex`, `hmac`, `sign`, `verify`, `base64` and `base64url` are not in `apitest.__all__`, so `from apitest import *` does not shadow the builtins `hash` and `hex`. Call them as `apitest.hash(..)`.
 
 ## Assertions and data helpers
 

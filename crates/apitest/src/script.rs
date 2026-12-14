@@ -214,6 +214,57 @@ pub fn sign(algorithm: &str, key: &[u8], key_is_text: bool, data: &[u8]) -> Resu
     crate::signature::sign(algorithm, &der, data)
 }
 
+/// `verify(alg, key, data, signature)` of the script frontends:
+/// [`crate::signature::verify`] with the algorithm named as `signing_keys:`
+/// names it.
+///
+/// A text `key` is a PEM or base64 public key; for `hmac-sha256` it is the
+/// secret as UTF-8, as `hmac()` takes it, and is registered with the run's
+/// redactor. Otherwise it is DER or the raw secret. A text `signature` is base64 or base64url, as in a JWS;
+/// otherwise it is the raw bytes.
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name and on a key or signature text that is
+/// not base64. A signature that does not verify is `Ok(false)`.
+///
+/// # Cryptography note
+///
+/// Checks what a service under test signed, e.g. an access token or ID token
+/// from an `OAuth2` authorization server; see [`crate::signature`].
+pub fn verify(
+    algorithm: &str,
+    key: &[u8],
+    key_is_text: bool,
+    data: &[u8],
+    signature: &[u8],
+    signature_is_text: bool,
+) -> Result<bool> {
+    let algorithm: crate::signature::KeyAlgorithm = algorithm.parse()?;
+    let hmac = algorithm == crate::signature::KeyAlgorithm::HmacSha256;
+    if hmac
+        && key_is_text
+        && let Some(sync) = callback_cx()
+    {
+        sync.cx
+            .config()
+            .redactor
+            .secret(&String::from_utf8_lossy(key));
+    }
+    let key = if key_is_text && !hmac {
+        crate::signature::decode_key(algorithm, &String::from_utf8_lossy(key))?
+    } else {
+        key.to_vec()
+    };
+    let signature = if signature_is_text {
+        crate::signature::decode_base64(&String::from_utf8_lossy(signature))
+            .ok_or_else(|| anyhow::anyhow!("the signature is not base64 or base64url"))?
+    } else {
+        signature.to_vec()
+    };
+    Ok(crate::signature::verify(algorithm, &key, data, &signature))
+}
+
 /// `r.verify_digest()` of the script frontends: [`crate::digest::verify`]
 /// over the `headers` object of a response value and its body `bytes`.
 ///

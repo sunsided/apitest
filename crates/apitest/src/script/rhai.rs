@@ -401,7 +401,7 @@ fn bytes_arg(what: &str, d: Dynamic) -> RResult<Vec<u8>> {
         .map_err(|t| format!("{what} must be a string or a blob, not {t}").into())
 }
 
-/// Registers `hash`, `hmac`, `sign`, `hex`, `base64`, `base64url`,
+/// Registers `hash`, `hmac`, `sign`, `verify`, `hex`, `base64`, `base64url`,
 /// `response.verify_digest()` and `response.verify_signature()`.
 fn register_digest_api(engine: &mut Engine) {
     engine
@@ -423,6 +423,17 @@ fn register_digest_api(engine: &mut Engine) {
                 let (key, data) = (bytes_arg("sign: key", key)?, bytes_arg("sign: data", data)?);
                 super::sign(alg, &key, key_is_text, &data)
                     .map_err(|e| format!("sign: {e:#}").into())
+            },
+        )
+        .register_fn(
+            "verify",
+            |alg: &str, key: Dynamic, data: Dynamic, sig: Dynamic| -> RResult<bool> {
+                let (key_is_text, sig_is_text) = (!key.is_blob(), !sig.is_blob());
+                let key = bytes_arg("verify: key", key)?;
+                let data = bytes_arg("verify: data", data)?;
+                let sig = bytes_arg("verify: signature", sig)?;
+                super::verify(alg, &key, key_is_text, &data, &sig, sig_is_text)
+                    .map_err(|e| format!("verify: {e:#}").into())
             },
         )
         .register_fn("hex", |b: Blob| crate::digest::hex(&b))

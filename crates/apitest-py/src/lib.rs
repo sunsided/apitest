@@ -898,6 +898,30 @@ fn sign<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Boun
     Ok(PyBytes::new(py, &sig))
 }
 
+/// `apitest.verify(alg, key, data, signature)`: whether `signature` is valid
+/// for `data`. A `str` key is a PEM or base64 public key, or for
+/// `hmac-sha256` the secret as UTF-8 (then masked); a `str` signature is
+/// base64 or base64url, as in a JWS. `bytes` are taken as they are.
+///
+/// # Cryptography note
+///
+/// See [`apitest::script::verify`]: checks what the service under test
+/// signed, through the same verifiers as response signatures.
+#[pyfunction]
+fn verify(alg: &str, key: Data, data: Data, signature: Data) -> PyResult<bool> {
+    let key_is_text = matches!(key, Data::Text(_));
+    let sig_is_text = matches!(signature, Data::Text(_));
+    apitest::script::verify(
+        alg,
+        &key.into_bytes(),
+        key_is_text,
+        &data.into_bytes(),
+        &signature.into_bytes(),
+        sig_is_text,
+    )
+    .map_err(|e| rt_err(&e))
+}
+
 /// `apitest.base64url(data)`: base64url without padding, as in JWS and JWT.
 #[pyfunction]
 fn base64url(data: Data) -> String {
@@ -942,6 +966,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(base64, m)?)?;
     m.add_function(wrap_pyfunction!(base64url, m)?)?;
     m.add_function(wrap_pyfunction!(sign, m)?)?;
+    m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(sleep, m)?)?;
     Ok(())
 }

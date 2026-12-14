@@ -133,6 +133,7 @@ def test_hash_hmac_hex_and_base64_take_text_or_bytes():
 
 # RFC 8032 7.1 test 1 as a PKCS#8 private key, and its signature over the empty message.
 ED25519_PKCS8 = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g"
+ED25519_SPKI = "MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 ED25519_SIG = (
     "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bac"
     "c61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
@@ -146,6 +147,13 @@ def test_sign_with_text_or_byte_keys_and_build_a_jws():
     assert apitest.base64url(b"\xfb\xff") == "-_8"
     with pytest.raises(RuntimeError, match="use hmac"):
         apitest.sign("hmac-sha256", "c2VjcmV0", "x")
+    sig = apitest.base64url(apitest.sign("ed25519", ED25519_PKCS8, "m"))
+    assert apitest.verify("ed25519", ED25519_SPKI, "m", sig)
+    assert not apitest.verify("ed25519", ED25519_SPKI, "n", sig)
+    mac = apitest.hmac("sha-256", "Jefe", "x")
+    assert apitest.verify("hmac-sha256", "Jefe", "x", mac)
+    with pytest.raises(RuntimeError, match="not base64"):
+        apitest.verify("ed25519", ED25519_SPKI, "m", "not base64!")
 
 
 def test_responses_carry_their_bytes_and_verify_their_digest():

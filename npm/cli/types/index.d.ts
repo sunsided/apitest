@@ -248,6 +248,12 @@ type SignatureAlgorithm = "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87" | "ed25519" | 
  * `Uint8Array` key is PKCS#8 DER or the raw seed. ECDSA signatures are fixed-length `r || s`.
  */
 declare function sign(alg: SignatureAlgorithm, key: string | Uint8Array, data: string | Uint8Array): Uint8Array;
+/**
+ * Whether `signature` is valid for `data` (a string as UTF-8). A string key is a PEM or base64
+ * public key, or for `hmac-sha256` the secret as UTF-8 (then masked); a string signature is base64
+ * or base64url, as in a JWS. `Uint8Array`s are taken as they are.
+ */
+declare function verify(alg: SignatureAlgorithm | "hmac-sha256", key: string | Uint8Array, data: string | Uint8Array, signature: string | Uint8Array): boolean;
 /** Deep equality of the JSON values: object members in any order, array elements in order. */
 declare function assertEq(actual: unknown, expected: unknown, message?: string): void;
 

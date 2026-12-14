@@ -185,6 +185,10 @@ globalThis.hmac = (alg, key, data) => __hmac(String(alg), ...__bytes(key, "hmac:
 globalThis.hex = (b) => __hex(...__bytes(b, "hex"));
 globalThis.base64 = (b) => __base64(...__bytes(b, "base64"));
 globalThis.base64url = (b) => __base64url(...__bytes(b, "base64url"));
+globalThis.verify = (alg, key, data, sig) => {
+  const [k, kb] = __bytes(key, "verify: key"), [d, db] = __bytes(data, "verify: data"), [s, sb] = __bytes(sig, "verify: signature");
+  return __verify(String(alg), k, d, s, (kb ? 1 : 0) | (db ? 2 : 0) | (sb ? 4 : 0));
+};
 globalThis.sign = (alg, key, data) => __sign(String(alg), ...__bytes(key, "sign: key"), ...__bytes(data, "sign: data"));
 globalThis.eventually = (f, opts) => {
   if (typeof f !== "function") throw new TypeError("eventually: expected a function");
@@ -657,8 +661,35 @@ fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     install_sign_global(ctx)
 }
 
-/// Installs the native behind the prelude's `sign`.
+/// Installs the natives behind the prelude's `sign` and `verify`.
 fn install_sign_global<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    ctx.globals().set(
+        "__verify",
+        Function::new(
+            ctx.clone(),
+            // Which arguments are bytes, as bits (key 1, data 2, signature 4):
+            // natives take at most seven arguments.
+            |ctx: Ctx<'js>,
+             alg: String,
+             key: String,
+             data: String,
+             sig: String,
+             bytes: u8|
+             -> rquickjs::Result<bool> {
+                let (key_bytes, data_bytes, sig_bytes) =
+                    (bytes & 1 != 0, bytes & 2 != 0, bytes & 4 != 0);
+                super::verify(
+                    &alg,
+                    &arg_bytes(&key, key_bytes),
+                    !key_bytes,
+                    &arg_bytes(&data, data_bytes),
+                    &arg_bytes(&sig, sig_bytes),
+                    !sig_bytes,
+                )
+                .map_err(|e| throw(&ctx, &e.context("verify")))
+            },
+        )?,
+    )?;
     ctx.globals().set(
         "__sign",
         Function::new(

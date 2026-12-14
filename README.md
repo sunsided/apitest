@@ -500,7 +500,12 @@ const claims = base64url(JSON.stringify({ iss: "client", sub: "client", aud: cx.
 const assertion = `${header}.${claims}.${base64url(sign("ml-dsa-65", cx.env("CLIENT_KEY"), `${header}.${claims}`))}`;
 ```
 
-The key is a PKCS#8 private key (PEM or base64), or for ML-DSA the 32-byte seed; a text key is masked in logs and reports.
+The key is a PKCS#8 private key (PEM or base64), or for ML-DSA the 32-byte seed; a text key is masked in logs and reports. The other way round, `verify(alg, public_key, data, signature)` checks a token the service signed, with the third JWS part passed as it is:
+
+```js
+const [h, p, s] = cx.http("POST", "/token", { form: { grant_type: "client_credentials", client_assertion: assertion } }).expect(200).body.access_token.split(".");
+assert(verify("ml-dsa-65", cx.env("AS_PUBLIC_KEY"), `${h}.${p}`, s), "access token signature");
+```
 
 ### Second factor: TOTP codes
 
