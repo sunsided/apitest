@@ -516,7 +516,7 @@ sequenceDiagram
     S->>AS: POST /token, client_assertion=header.claims.signature
     AS->>AS: verify with the client's ML-DSA public key
     AS-->>S: access_token (JWS signed with the server's ML-DSA key)
-    S->>S: verify("ml-dsa-65", AS_PUBLIC_KEY, header.payload, signature)
+    S->>S: verify("ml-dsa-65", AS_PUBLIC_KEY, token header.payload, token signature)
     S->>API: GET /resource, Authorization: Bearer access_token
     API-->>S: 200
 ```
