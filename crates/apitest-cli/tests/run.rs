@@ -611,7 +611,7 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
         md.contains("- **leak::\\<script\\> \\| \\`x\\`**: "),
         "{md}"
     );
-    assert!(!md.contains("second line"), "{md}");
+    assert!(md.contains("\n  - second line"), "{md}");
     assert!(
         md.contains("### Slowest tests\n\n| # | Test | Time |"),
         "{md}"
