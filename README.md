@@ -930,7 +930,7 @@ suite billing-rust
   - create and fetch invoice [0 ms] (skipped: contract drift)
 ```
 
-How the pieces fit together: the pinned spec and the lockfile live in the repository, the live spec or named comparison specs come from outside, and the drift check between them decides whether the suite runs at all.
+How the pieces fit together: the pinned spec and the lockfile live in the repository, the live spec or named comparison specs come from outside, and the drift check between them decides whether the suite runs at all. Without a live spec or a drift target to compare against, or with `--no-drift-check` and a live spec that cannot be fetched, the check is skipped and the tests run.
 
 ```mermaid
 flowchart LR
@@ -939,6 +939,7 @@ flowchart LR
     live["live spec or<br/>drift targets"] --> drift
     drift{"drift check"} -->|compatible| tests["tests run,<br/>calls validated<br/>against the pin"]
     drift -->|breaking| skip["suite setup fails,<br/>tests skipped"]
+    drift -->|skipped| tests
     tests -->|"all passed and --update-lock"| lock
 ```
 
