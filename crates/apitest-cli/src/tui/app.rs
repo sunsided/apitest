@@ -150,7 +150,7 @@ pub(crate) struct App {
     /// The project's setup steps.
     pub(crate) setup: Setup,
     /// What the setup steps printed, line by line, for the terminal once
-    /// the UI closed.
+    /// the UI closed (where the UI's error then says why they failed).
     pub(crate) setup_log: Vec<String>,
     /// Set once the user quit.
     quit: bool,
@@ -241,8 +241,7 @@ impl App {
         }
 
         if ctrl_c {
-            self.request_quit();
-            return Action::None;
+            return self.request_quit();
         }
 
         let run_tab = self.screen == Tab::Run;
@@ -275,7 +274,7 @@ impl App {
             Request::Edit(suite) => return self.edit(&suite),
             Request::Notice(n) => self.notice = Some(n.into()),
             Request::Unhandled => match key.code {
-                KeyCode::Char('q') => self.request_quit(),
+                KeyCode::Char('q') => return self.request_quit(),
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Char('a') => return self.rerun(self.base.clone()),
                 KeyCode::Char('x') => return self.stop_run(),
@@ -504,7 +503,6 @@ impl App {
                 !self.quit
             }
             Err(e) => {
-                self.setup_log.push(format!("setup failed: {e}"));
                 self.notice = Some(format!("setup failed, nothing runs: {e}"));
                 self.setup = Setup::Failed(e);
                 false
@@ -512,9 +510,10 @@ impl App {
         }
     }
 
-    /// `q`: quits, or during a run quits once the run finished. A load run
-    /// is stopped first.
-    fn request_quit(&mut self) {
+    /// `q`: quits. A run or a load run is stopped first, as `x` stops it
+    /// (its cleanups still run), and the UI quits once it ended; setup
+    /// steps are waited for.
+    fn request_quit(&mut self) -> Action {
         if self.load.running() {
             self.load.stopping();
             self.quitting = true;
@@ -523,11 +522,15 @@ impl App {
             self.quitting = true;
             self.notice = Some("quitting once setup finished".into());
         } else if self.run.running() {
+            self.withdraw_prompt();
             self.quitting = true;
-            self.notice = Some("quitting once the run finished".into());
+            self.notice = Some("stopping the run to quit; its cleanups still run".into());
+            return Action::Stop;
         } else {
             self.quit = true;
         }
+
+        Action::None
     }
 
     /// A run of `select`, unless the variables don't resolve or a run is
@@ -906,11 +909,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn q_during_a_run_waits_for_it() {
+    fn q_during_a_run_stops_it_and_quits_once_it_ended() {
         let mut app = App::new(Selection::All, HashMap::new());
         let now = Instant::now();
         app.run_started(now);
-        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c), Action::Stop);
         assert!(app.quitting && !app.done());
 
         app.on_event(&finished(RunOutcome::Failed), now);

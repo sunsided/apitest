@@ -178,6 +178,12 @@ impl Session<'_> {
         self.setup_to(cfg, &Out::Console).await
     }
 
+    /// Whether [`Session::setup`] has steps to run: this run owns the
+    /// session and the project has any.
+    pub(crate) fn sets_up(&self) -> bool {
+        self.owns && !self.project.setup.is_empty()
+    }
+
     /// [`Session::setup`] with its output going to `out`.
     ///
     /// # Errors

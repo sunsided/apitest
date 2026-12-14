@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(app.screen, Tab::Run);
 
         let screen = draw(&app, 100, 24);
-        // The sample run is still going: `q` waits for it, as the key does.
+        // The sample run is still going: `q` stops it and waits, as the key does.
         app.on_mouse(click(find(&screen, "q quit")));
         assert!(app.quitting);
     }

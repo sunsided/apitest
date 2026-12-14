@@ -1390,7 +1390,7 @@ The Run tab shows the suites as a live tree (queued, waiting, running with its e
 | `Esc` | Back from an opened run to the live one |
 | `1` `2` `3` `4` `5` | Switch to the Run tab, the Call tab, the Contracts tab, the Load tab or the Env tab |
 | `?` | Help |
-| `q` | Quit; during a run it waits for the run to finish, and a load run is stopped first |
+| `q` | Quit; a run or load run is stopped first, as `x` stops it (cleanups still run), and the UI closes once it ended |
 
 **Mouse.** A click on a tab switches to it, a click on a row of the tree, the runs pane, the Call tab's form, response or history, the Contracts matrix or the Load list selects it (and gives that pane the keys), and a click on the row already selected in the pane with the keys does what `Enter` does. A click on a key hint in the key bar presses that key, so `u` still asks first. The wheel scrolls the pane under the pointer as its `↑` `↓` do (the Contracts findings: `PgUp` `PgDn`), and gives it the keys. A click never answers a prompt or the lockfile question; a click outside the help screen closes it. With the mouse captured, most terminals still select text with Shift-drag (Option-drag in some macOS terminals); `--no-mouse` leaves the mouse to the terminal altogether.
 

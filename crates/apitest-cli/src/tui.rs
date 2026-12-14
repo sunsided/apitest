@@ -360,14 +360,7 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
         None
     };
     // The steps run inside the UI, so its screen is up while they work.
-    let setup = session.as_ref().map(|s| -> event_loop::SetupFn<'_> {
-        Box::new(move |cfg, tx| {
-            Box::pin(async move {
-                let say = move |text: &str| drop(tx.send(text.to_string()));
-                s.setup_to(&cfg, &lifecycle::Out::To(&say)).await
-            })
-        })
-    });
+    let setup = session.as_ref().and_then(setup_job);
 
     let ui = event_loop::run(event_loop::Options {
         suites,
@@ -397,6 +390,21 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
     };
 
     ui.map(|()| torn_down)
+}
+
+/// The setup steps of `session` as the UI's first job, their output going
+/// to the UI; `None` without steps to run.
+fn setup_job<'s>(session: &'s lifecycle::Session<'_>) -> Option<event_loop::SetupFn<'s>> {
+    if !session.sets_up() {
+        return None;
+    }
+
+    Some(Box::new(move |cfg, tx| {
+        Box::pin(async move {
+            let say = move |text: &str| drop(tx.send(text.to_string()));
+            session.setup_to(&cfg, &lifecycle::Out::To(&say)).await
+        })
+    }))
 }
 
 /// How the UI of a `--cargo` run is set up besides the cargo command.

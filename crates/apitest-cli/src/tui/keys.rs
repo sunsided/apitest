@@ -94,7 +94,7 @@ pub(crate) const RUN_TAB: &[Binding] = &[
     Binding {
         keys: "q",
         bar: Some("quit"),
-        help: "Quit. During a run it waits for the run to finish",
+        help: "Quit. A run is stopped first; its cleanups still run",
     },
 ];
 
@@ -145,7 +145,7 @@ pub(crate) const CALL_TAB: &[Binding] = &[
     Binding {
         keys: "q",
         bar: Some("quit"),
-        help: "Quit. During a run it waits for the run to finish",
+        help: "Quit. A run is stopped first; its cleanups still run",
     },
 ];
 
@@ -189,7 +189,7 @@ pub(crate) const CONTRACTS_TAB: &[Binding] = &[
     Binding {
         keys: "q",
         bar: Some("quit"),
-        help: "Quit. During a run it waits for the run to finish",
+        help: "Quit. A run is stopped first; its cleanups still run",
     },
 ];
 
@@ -223,7 +223,7 @@ pub(crate) const ENV_TAB: &[Binding] = &[
     Binding {
         keys: "q",
         bar: Some("quit"),
-        help: "Quit. During a run it waits for the run to finish",
+        help: "Quit. A run is stopped first; its cleanups still run",
     },
 ];
 
@@ -257,7 +257,7 @@ pub(crate) const LOAD_TAB: &[Binding] = &[
     Binding {
         keys: "q",
         bar: Some("quit"),
-        help: "Quit. During a load run it stops it first; during a run it waits for the run to finish",
+        help: "Quit. A run or load run is stopped first; its cleanups still run",
     },
 ];
 

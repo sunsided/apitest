@@ -393,6 +393,8 @@ async fn event_loop(
     watch: &mut Watching,
     mut setting: Option<Setting<'_>>,
 ) -> Result<()> {
+    // Why the setup steps failed: the UI's result once it closed.
+    let mut failed = None;
     let mut active = if setting.is_some() {
         app.setting_up();
         None
@@ -417,7 +419,7 @@ async fn event_loop(
                 act(screen, app, runner, watch, action, &mut active, &mut load);
             }
             news = setup_news(setting.as_mut()) => {
-                if on_setup_news(app, &mut setting, news, &runner.cfg.redactor) {
+                if on_setup_news(app, &mut setting, news, &runner.cfg.redactor, &mut failed) {
                     let first = app.rerun(app.base.clone());
                     active = start(app, runner, first);
                 }
@@ -451,7 +453,7 @@ async fn event_loop(
         }
     }
 
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// Sends `req` from the Call tab on a task of its own, under the current
@@ -476,13 +478,14 @@ async fn setup_news(setting: Option<&mut Setting<'_>>) -> SetupNews {
     }
 }
 
-/// Shows `news` of the setup steps. Returns whether they passed, so the
-/// first run may start.
+/// Shows `news` of the setup steps, and keeps why they failed in `failed`.
+/// Returns whether they passed, so the first run may start.
 fn on_setup_news(
     app: &mut App,
     setting: &mut Option<Setting<'_>>,
     news: SetupNews,
     redactor: &apitest::redact::Redactor,
+    failed: &mut Option<anyhow::Error>,
 ) -> bool {
     let done = match news {
         SetupNews::Output(text) => {
@@ -498,7 +501,14 @@ fn on_setup_news(
         }
     }
 
-    app.setup_done(done.map_err(|e| redactor.redact(&format!("{e:#}"))))
+    match done {
+        Ok(()) => app.setup_done(Ok(())),
+        Err(e) => {
+            app.setup_done(Err(redactor.redact(&format!("{e:#}"))));
+            *failed = Some(e);
+            false
+        }
+    }
 }
 
 /// The end of the call in flight; never resolves without one.
@@ -951,7 +961,8 @@ mod tests {
         assert_eq!(app.setup_log, ["setup: seed"]);
     }
 
-    /// A failed setup shows why and starts no run, also when asked for one.
+    /// A failed setup shows why and starts no run, also when asked for one;
+    /// its error is the UI's result.
     #[tokio::test]
     async fn a_failed_setup_starts_no_run() {
         let (tx, output) = unbounded_channel();
@@ -967,16 +978,73 @@ mod tests {
             ("setup failed, nothing runs", key('q')),
         ]);
         let (app, result) = drive_with(&mut console, options(suites()), Some(setting)).await;
+
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "`./seed.sh` ended with exit status: 1");
+        assert!(!console.showed("run #1"));
+        assert_eq!(app.setup_log, ["setup: ./seed.sh"]);
+    }
+
+    /// A project's real setup steps in the UI: a `pause:` between two
+    /// commands asks in the modal, and `Enter` lets the setup go on to the
+    /// first run.
+    #[tokio::test]
+    async fn a_setup_pause_asks_in_the_modal() {
+        use apitest::config::{ProjectConfig, RunStep};
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |line: &str| RunStep {
+            run: Some(line.into()),
+            ..RunStep::default()
+        };
+        let pause = RunStep {
+            pause: Some("connect the card".into()),
+            ..RunStep::default()
+        };
+        let project = ProjectConfig {
+            setup: vec![run("echo one>>log.txt"), pause, run("echo two>>log.txt")],
+            root: dir.path().to_path_buf(),
+            ..ProjectConfig::default()
+        };
+        let session = crate::lifecycle::open(Some(&project), false)
+            .unwrap()
+            .unwrap();
+        let opts = options(vec![Suite::new("p").test("t", |_cx| async { Ok(()) })]);
+        let (mut app, mut runner, mut watching) = prepare(opts).unwrap();
+        let (tx, output) = unbounded_channel();
+        let cfg = runner.cfg.clone();
+        let session = &session;
+        let setting = Setting {
+            task: Box::pin(async move {
+                let say = move |text: &str| drop(tx.send(text.to_string()));
+                session
+                    .setup_to(&cfg, &crate::lifecycle::Out::To(&say))
+                    .await
+            }),
+            output,
+        };
+        let mut console = Scripted::new(&[
+            ("connect the card", code(KeyCode::Enter)),
+            ("run #1 · passed", key('q')),
+        ]);
+
+        let ended = tokio::time::timeout(
+            Duration::from_secs(20),
+            event_loop(
+                &mut console,
+                &mut app,
+                &mut runner,
+                &mut watching,
+                Some(setting),
+            ),
+        )
+        .await;
+        let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
         result.unwrap();
 
-        assert!(!console.showed("run #1"));
-        assert_eq!(
-            app.setup_log,
-            [
-                "setup: ./seed.sh",
-                "setup failed: `./seed.sh` ended with exit status: 1"
-            ]
-        );
+        let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+        assert_eq!(log.split_whitespace().collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(app.setup, app::Setup::Done);
     }
 
     /// `q` during setup waits for it to finish, then quits without a run.
@@ -1414,11 +1482,12 @@ mod tests {
         assert_eq!(app.screen, app::Tab::Contracts);
     }
 
-    /// `q` while a test still runs waits for the run, then quits.
+    /// `q` while a test still runs stops the run, as `x` does, then quits
+    /// once it ended, without waiting for the test.
     #[tokio::test]
-    async fn q_during_a_run_quits_once_it_finished() {
+    async fn q_during_a_run_stops_it_then_quits() {
         let slow = Suite::new("slow").test("waits", |_cx| async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
             Ok(())
         });
         // The second cue never shows: the loop must end without that key.
@@ -1427,8 +1496,8 @@ mod tests {
         result.unwrap();
 
         assert!(app.done());
-        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
-        assert!(console.showed("quitting once the run finished"));
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Cancelled))));
+        assert!(console.showed("stopping the run to quit"));
     }
 
     /// Options for a load of suite `l` under `executor`, its tests not
@@ -1714,7 +1783,7 @@ mod tests {
     /// an unreadable one with its reason; `b` pins the selected run and the
     /// header compares with it, `Enter` opens a run until `Esc`, and a
     /// second `b` unpins. Starting a run closes an opened one, so `q`
-    /// during it still waits for it.
+    /// during it stops that run, which is kept as cancelled.
     #[tokio::test]
     async fn the_runs_pane_pins_and_opens_runs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1750,7 +1819,7 @@ mod tests {
         result.unwrap();
 
         assert!(app.done());
-        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Cancelled))));
         assert_eq!(app.run.number, 4);
         assert_eq!(history::run_files(&dir).unwrap().len(), 4);
         assert_eq!(history::pinned(&dir), None);
@@ -1764,7 +1833,7 @@ mod tests {
             "● #2",
             "▸ #2",
             "run #2 · passed · 1/1",
-            "quitting once the run finished",
+            "stopping the run to quit",
         ] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }

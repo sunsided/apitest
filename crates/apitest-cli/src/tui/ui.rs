@@ -304,7 +304,7 @@ pub(crate) mod tests {
         let shown = screen(&app, later + Duration::from_secs(9), 100, 20);
         assert!(shown.contains("run #1 · passed · 0/0 · 1.2 s"), "{shown}");
         assert!(
-            shown.contains("│q          Quit. During a run it waits for the run to finish"),
+            shown.contains("│q          Quit. A run is stopped first; its cleanups still run"),
             "{shown}"
         );
     }
