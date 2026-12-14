@@ -131,6 +131,23 @@ def test_hash_hmac_hex_and_base64_take_text_or_bytes():
         apitest.hash("md6", "x")
 
 
+# RFC 8032 7.1 test 1 as a PKCS#8 private key, and its signature over the empty message.
+ED25519_PKCS8 = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g"
+ED25519_SIG = (
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bac"
+    "c61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+)
+
+
+def test_sign_with_text_or_byte_keys_and_build_a_jws():
+    assert apitest.hex(apitest.sign("ed25519", ED25519_PKCS8, "")) == ED25519_SIG
+    signing_input = apitest.base64url('{"alg":"ML-DSA-65"}') + "." + apitest.base64url('{"iss":"c"}')
+    assert len(apitest.sign("ml-dsa-65", bytes([7] * 32), signing_input)) == 3309
+    assert apitest.base64url(b"\xfb\xff") == "-_8"
+    with pytest.raises(RuntimeError, match="use hmac"):
+        apitest.sign("hmac-sha256", "c2VjcmV0", "x")
+
+
 def test_responses_carry_their_bytes_and_verify_their_digest():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Digests)
     threading.Thread(target=server.serve_forever, daemon=True).start()

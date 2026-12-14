@@ -881,6 +881,29 @@ fn hmac<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Boun
     Ok(PyBytes::new(py, &mac))
 }
 
+/// `apitest.sign(alg, key, data)`: the signature of `data` under a private
+/// key, as bytes. `alg` is a `signing_keys:` name (`ml-dsa-65`, `ed25519`,
+/// …); a `str` key is PEM or base64 PKCS#8 (or the base64 ML-DSA seed) and
+/// is registered with the run's redactor, `bytes` are DER or the raw seed.
+///
+/// # Cryptography note
+///
+/// See [`apitest::script::sign`]: signs as the suite's own client (an OAuth2
+/// client assertion, a `DPoP` proof); ML-DSA is post-quantum.
+#[pyfunction]
+fn sign<'py>(py: Python<'py>, alg: &str, key: Data, data: Data) -> PyResult<Bound<'py, PyBytes>> {
+    let key_is_text = matches!(key, Data::Text(_));
+    let sig = apitest::script::sign(alg, &key.into_bytes(), key_is_text, &data.into_bytes())
+        .map_err(|e| rt_err(&e))?;
+    Ok(PyBytes::new(py, &sig))
+}
+
+/// `apitest.base64url(data)`: base64url without padding, as in JWS and JWT.
+#[pyfunction]
+fn base64url(data: Data) -> String {
+    apitest::digest::base64url(&data.into_bytes())
+}
+
 /// `apitest.hex(data)`: lowercase hex.
 #[pyfunction]
 fn hex(data: Data) -> String {
@@ -917,6 +940,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hmac, m)?)?;
     m.add_function(wrap_pyfunction!(hex, m)?)?;
     m.add_function(wrap_pyfunction!(base64, m)?)?;
+    m.add_function(wrap_pyfunction!(base64url, m)?)?;
+    m.add_function(wrap_pyfunction!(sign, m)?)?;
     m.add_function(wrap_pyfunction!(sleep, m)?)?;
     Ok(())
 }

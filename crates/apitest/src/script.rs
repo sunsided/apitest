@@ -180,6 +180,40 @@ pub fn hmac(algorithm: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(crate::digest::hmac(algorithm, key, data))
 }
 
+/// `sign(alg, key, data)` of the script frontends: [`crate::signature::sign`]
+/// with the algorithm named as `signing_keys:` names it (`ml-dsa-65`,
+/// `ed25519`, `ecdsa-p256-sha256`, …).
+///
+/// `key` is text (`key_is_text`): a PEM or base64 PKCS#8 private key, or for
+/// ML-DSA the base64 32-byte seed, registered with the run's redactor first
+/// when called from a script callback. Otherwise it is the raw bytes: PKCS#8
+/// DER, or the ML-DSA seed.
+///
+/// # Errors
+///
+/// Fails on an unknown algorithm name, `hmac-sha256`, and a key that is not
+/// one for the algorithm.
+///
+/// # Cryptography note
+///
+/// Signs as the suite's own client, e.g. an `OAuth2` `private_key_jwt` client
+/// assertion or a `DPoP` proof; the key is a test credential, masked when it
+/// is text. ML-DSA (FIPS 204) is post-quantum; Ed25519, ECDSA and RSA are
+/// broken by Shor's algorithm and serve services that still use them.
+pub fn sign(algorithm: &str, key: &[u8], key_is_text: bool, data: &[u8]) -> Result<Vec<u8>> {
+    let algorithm: crate::signature::KeyAlgorithm = algorithm.parse()?;
+    if !key_is_text {
+        return crate::signature::sign(algorithm, key, data);
+    }
+
+    let text = std::str::from_utf8(key).map_err(|_| anyhow::anyhow!("key is not text"))?;
+    if let Some(sync) = callback_cx() {
+        sync.cx.config().redactor.secret(text);
+    }
+    let der = crate::signature::decode_key(algorithm, text)?;
+    crate::signature::sign(algorithm, &der, data)
+}
+
 /// `r.verify_digest()` of the script frontends: [`crate::digest::verify`]
 /// over the `headers` object of a response value and its body `bytes`.
 ///

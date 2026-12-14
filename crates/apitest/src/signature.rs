@@ -49,6 +49,9 @@ use sfv::{BareItem, Dictionary, FieldType as _, InnerList, Item, ListEntry, Pars
 use crate::http::Response;
 
 pub(crate) mod jwks;
+mod sign;
+
+pub use sign::sign;
 
 /// How far a signature's `created` time may lie in the future, for clocks
 /// that are not quite in step.
@@ -556,13 +559,15 @@ fn verify_bytes(key: &SigningKey, message: &[u8], signature: &[u8]) -> Result<bo
 /// The bytes of a configured key: PEM or base64 (standard or URL-safe, with
 /// or without padding). Errors never contain the key.
 fn key_bytes(key: &SigningKey) -> Result<Vec<u8>> {
-    let text: String = if key.key.contains("-----BEGIN") {
-        key.key
-            .lines()
-            .filter(|l| !l.starts_with("-----"))
-            .collect()
+    decode_key(key.alg, &key.key)
+}
+
+/// The bytes of a key given as text, as [`key_bytes`] reads it.
+pub(crate) fn decode_key(alg: KeyAlgorithm, key: &str) -> Result<Vec<u8>> {
+    let text: String = if key.contains("-----BEGIN") {
+        key.lines().filter(|l| !l.starts_with("-----")).collect()
     } else {
-        key.key.clone()
+        key.to_string()
     };
     let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     [
@@ -573,7 +578,7 @@ fn key_bytes(key: &SigningKey) -> Result<Vec<u8>> {
     ]
     .iter()
     .find_map(|encoding| encoding.decode(text.as_bytes()).ok())
-    .ok_or_else(|| anyhow!("the {} key is neither PEM nor base64", key.alg.name()))
+    .ok_or_else(|| anyhow!("the {} key is neither PEM nor base64", alg.name()))
 }
 
 #[cfg(test)]

@@ -489,7 +489,18 @@ const sig = base64(hmac("sha-256", cx.env("WEBHOOK_SECRET"), r.bytes));
 assertEq(r.headers["x-signature"], sig);
 ```
 
-The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-and-hmacs) for each frontend.
+The algorithm is always named (`md5`, `sha-1`, `sha-256`, `sha-512`); `data` and `key` are text (as UTF-8) or bytes. A text HMAC key is masked in logs and reports. See the [script API reference](https://github.com/sunsided/apitest/blob/main/docs/script-api.md#hashes-hmacs-and-signatures) for each frontend.
+
+To sign as the client, for example an OAuth2 `private_key_jwt` client assertion or a DPoP proof with a post-quantum key, `sign(alg, key, data)` takes the algorithm names of `signing_keys:` (`ml-dsa-65`, `ed25519`, `ecdsa-p256-sha256`, …), and `base64url` encodes the JWS parts:
+
+```js
+const header = base64url(JSON.stringify({ alg: "ML-DSA-65", typ: "JWT", kid: "client-1" }));
+const now = Math.floor(Date.now() / 1000);
+const claims = base64url(JSON.stringify({ iss: "client", sub: "client", aud: cx.env("TOKEN_URL"), jti: unique("jti"), iat: now, exp: now + 60 }));
+const assertion = `${header}.${claims}.${base64url(sign("ml-dsa-65", cx.env("CLIENT_KEY"), `${header}.${claims}`))}`;
+```
+
+The key is a PKCS#8 private key (PEM or base64), or for ML-DSA the 32-byte seed; a text key is masked in logs and reports.
 
 ### Second factor: TOTP codes
 
