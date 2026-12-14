@@ -35,6 +35,7 @@ const ML_DSA_SEED_LEN: usize = 32;
 ///
 /// Fails for `hmac-sha256`, on a key that does not parse as one for `alg`,
 /// and if signing itself fails.
+// shortcut: parses the key on every call; cache key pairs if load runs sign per request.
 pub fn sign(alg: KeyAlgorithm, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let refused = |e: aws_lc_rs::error::KeyRejected| {
         anyhow!("the {} private key was refused: {e}", alg.name())

@@ -206,11 +206,11 @@ pub fn sign(algorithm: &str, key: &[u8], key_is_text: bool, data: &[u8]) -> Resu
         return crate::signature::sign(algorithm, key, data);
     }
 
-    let text = std::str::from_utf8(key).map_err(|_| anyhow::anyhow!("key is not text"))?;
+    let text = String::from_utf8_lossy(key);
     if let Some(sync) = callback_cx() {
-        sync.cx.config().redactor.secret(text);
+        sync.cx.config().redactor.secret(&text);
     }
-    let der = crate::signature::decode_key(algorithm, text)?;
+    let der = crate::signature::decode_key(algorithm, &text)?;
     crate::signature::sign(algorithm, &der, data)
 }
 
@@ -220,8 +220,8 @@ pub fn sign(algorithm: &str, key: &[u8], key_is_text: bool, data: &[u8]) -> Resu
 ///
 /// A text `key` is a PEM or base64 public key; for `hmac-sha256` it is the
 /// secret as UTF-8, as `hmac()` takes it, and is registered with the run's
-/// redactor. Otherwise it is DER or the raw secret. A text `signature` is base64 or base64url, as in a JWS;
-/// otherwise it is the raw bytes.
+/// redactor. Otherwise it is DER or the raw secret. A text `signature` is
+/// base64 or base64url, as in a JWS; otherwise it is the raw bytes.
 ///
 /// # Errors
 ///

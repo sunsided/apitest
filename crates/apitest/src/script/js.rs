@@ -603,8 +603,8 @@ fn arg_bytes(s: &str, is_bytes: bool) -> Vec<u8> {
     }
 }
 
-/// Installs the natives behind the prelude's `hash`, `hmac`, `sign`, `hex`,
-/// `base64` and `base64url`.
+/// Installs the natives behind the prelude's `hash`, `hmac`, `hex`, `base64`
+/// and `base64url`, then those of [`install_sign_global`].
 fn install_digest_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
     g.set(
