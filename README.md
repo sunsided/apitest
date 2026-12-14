@@ -167,6 +167,28 @@ stale: teardown                        # teardown (default) | ignore | fail
 
 **Aborted runs.** Before its first step, a run records itself and its teardown steps in `.apitest/state.json` next to `apitest.nova` (the directory ignores itself in git). A run that is killed never removes that record. The next start finds it and, as `stale:` says, first runs the recorded teardown steps (`teardown`), starts over without them (`ignore`), or stops with exit code 2 (`fail`). Setup and teardown steps must therefore be safe to repeat, and a teardown step must cope with a setup that got only half-way. Two runs of one project at the same time are refused.
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "check .apitest/state.json" as check
+    state "stale: decides" as stale
+    state "recorded teardown" as teardown_old
+    state "setup steps" as setup
+    state "suites" as tests
+    state "teardown steps" as teardown
+    [*] --> check: apitest run
+    check --> setup: no record, record written
+    check --> stale: record of an aborted run
+    stale --> teardown_old: stale teardown (default)
+    stale --> setup: stale ignore
+    stale --> [*]: stale fail, exit 2
+    teardown_old --> setup
+    setup --> tests
+    tests --> teardown
+    teardown --> [*]: record removed
+    tests --> [*]: killed, record stays
+```
+
 **Splitting the cycle.** `apitest setup` runs the setup steps and leaves them in place, and so does `apitest run --keep`. Later runs then reuse that setup: they neither set up nor tear down. `apitest teardown` runs the recorded teardown steps (or the configured ones when nothing is recorded), which is also the way out after an aborted run.
 
 ```bash
@@ -525,6 +547,16 @@ let session = cx.http("POST", "/auth/mfa", #{ json: #{
 - **Declared variables.** Scripts read variables through `cx.env` that no `${NAME}` mentions, so the check above can't see them. `requires:` in `apitest.nova` declares them, with a hint on where this project gets them (a wrapper task that mints tokens, CI secrets, a vault). `run`, `tui`, `load` and `setup` check them before anything runs. A missing variable stops them with code 2, as an unresolved `${NAME}` does, naming every missing one and printing the hint: `missing required variables: API_TOKEN; hint: run through task test`. A declared variable that is set but empty counts as missing. A `suites:` entry can declare its own `requires:`. Then only the suites of that file (or of the files below a directory entry) are skipped while its variables are missing, each test with the same message as its reason, and the run goes on. A suite file can also declare what it reads, next to the code: `s.requires(["API_TOKEN"])` in Rhai, JavaScript and Python, `Suite::new("admin").requires(["API_TOKEN"])` in Rust, and a feature tag `@requires(API_TOKEN,ADMIN_TOKEN)` in Gherkin (commas only: a tag ends at whitespace). Its variables are added to those of its `suites:` entry, and a miss skips that suite the same way, with the entry's hint or else the project's. `apitest load` and the TUI's Load tab skip a scenario whose suite misses a variable instead of running it; nothing is measured, the verdict is `SKIPPED` with the reason, and the run does not pass (exit code 1). Without a hint, the message says how to set variables in general. `apitest call` ignores `requires:`. The value of a declared variable whose name looks secret (`API_TOKEN`, `ADMIN_PASSWORD`) is masked like the secrets below.
 - **Variables from commands.** A short-lived token can come from a command instead of a wrapper script, so `apitest tui` can start directly: `API_TOKEN: { command: ["./scripts/mint-token", "--audience", "api"], ttl: @duration("10m") }` under `vars:`. The command runs without a shell (`command` is the argv), in the directory of `apitest.nova` (a program given with a path is relative to it, a bare name is looked up in `PATH`), without input, and is stopped after `timeout:` (default 30 s). Its stdout, trimmed, is the value. A non-zero exit, a timeout (which also bounds waiting for anything the command left running with its output open) or output that is not UTF-8 stops the run with an error that names the variable and shows the command's stderr, masked and cut short. The precedence above holds: a variable set by `--var`, the environment or a `.env` file wins, and its command doesn't run at all, so wrappers keep working. A command runs once per process; with `ttl:`, the TUI fetches the value again before the next run once it is older (a run in progress keeps its value). The TUI waits for that fetch, up to the command's `timeout:`, before the run starts. The value is a secret: masked like the ones below, shown as `***` on the Env tab, and never written to reports, the history or the run's fingerprint. `setup:` and `teardown:` steps get it in their environment like the other variables.
 - **Trust.** `apitest run`, `setup` and `teardown` run the project's code: its suites, the `run:` steps of `setup:` and `teardown:`, and once trusted its `vars:` commands. That is the same boundary as `cargo test` or npm scripts: run them only in a project whose code you trust. Trust for `vars:` commands exists for one thing: merely *loading* a config (the TUI's Env tab, `apitest load`) must not run commands from a freshly cloned repository. So a command runs only once you trusted it, the way direnv and mise handle `.envrc` and `mise.toml`. `apitest trust` lists the project's commands and asks once (`y/N`; without a terminal it refuses unless you pass `--yes`). `apitest trust --list` shows which are trusted, and `apitest trust --revoke` forgets them. Names and arguments with spaces, control, bidi or zero-width characters are shown quoted and escaped, and `apitest.nova` may not put control characters into a command at all. The record lives outside the repository, in `$XDG_CONFIG_HOME/apitest/trust.json` (else `~/.config/apitest/trust.json`; `%APPDATA%\apitest\trust.json` on Windows). It holds a SHA-256 per command over its command line as written (the argv), the project's canonical directory and the path of the config file that declares it.
+
+  ```mermaid
+  flowchart LR
+      cmd["vars: command"] --> ci{"APITEST_TRUST_COMMANDS=1?"}
+      ci -->|yes| run["runs, stdout<br/>becomes the variable"]
+      ci -->|no| pinned{"pin in trust.json<br/>matches?"}
+      pinned -->|yes| run
+      pinned -->|no| missing["not run, variable missing<br/>(untrusted command)"]
+      trust["apitest trust"] -.->|records the pin| pinned
+  ```
   - **Pinned:** the command lines, the project directory and the config file's path. Nothing else.
   - **Not pinned:** the scripts and programs the commands call, and anything they read. An edited `./scripts/mint-token` (after a `git pull`, say) runs without asking again, so review changes to it as you would any code of the project. A program given with a path is relative to the project directory; a bare name is looked up in the absolute directories of `PATH` (with `.exe` on Windows) each time it runs.
   - Editing a URL or a suite needs no new trust; a changed command line, or the same one in another directory or config file, does. Trust is checked again right before each command runs, so `apitest trust --revoke` also stops the TUI's next refresh. A trust file written by an older apitest, whose pins covered more, still reads, but its pins no longer match: the commands count as untrusted until you run `apitest trust` again.
@@ -896,6 +928,18 @@ suite billing-rust
     ...
   ✗ setup failed: live API is incompatible with pinned contract(s): billing
   - create and fetch invoice [0 ms] (skipped: contract drift)
+```
+
+How the pieces fit together: the pinned spec and the lockfile live in the repository, the live spec or named comparison specs come from outside, and the drift check between them decides whether the suite runs at all.
+
+```mermaid
+flowchart LR
+    pin["pinned spec<br/>(checked in)"] --> drift
+    lock["apitest.lock.nova<br/>(used surface)"] --> drift
+    live["live spec or<br/>drift targets"] --> drift
+    drift{"drift check"} -->|compatible| tests["tests run,<br/>calls validated<br/>against the pin"]
+    drift -->|breaking| skip["suite setup fails,<br/>tests skipped"]
+    tests -->|"all passed and --update-lock"| lock
 ```
 
 - **Calls are checked before and after sending.** A contract call fails before it is sent when a required path, query or header parameter is missing (`missing required query parameter 'start_time' for get_events`), when a parameter value does not match its schema (`"5"` passes for an integer, since parameters travel as text), or when the JSON body does not match the request schema. The response status must be documented and its JSON body must match. Cookie parameters and array or object parameters are not checked. To send a request the spec forbids on purpose, use a raw request (`cx.request` / `cx.http`).
