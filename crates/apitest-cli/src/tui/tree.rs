@@ -39,6 +39,20 @@ pub(crate) struct SuiteNode {
     pub(crate) ms: Option<f64>,
 }
 
+/// Where a suite is, from its tests, setup and notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuiteState {
+    /// Not run yet, or only queued.
+    Idle,
+    /// A test of it waits or runs.
+    Running,
+    /// Its last run passed: every test passed or was skipped, and neither
+    /// its setup nor a note failed.
+    Passed,
+    /// Its setup, a test or a note failed, or a test was left unfinished.
+    Failed,
+}
+
 /// A suite-level line: a contract check or a failed teardown.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Note {
@@ -277,6 +291,13 @@ impl Tree {
         }
     }
 
+    /// Collapses suite `name` once its run passed, so the tree shows it as
+    /// one green line, and expands it otherwise, so what went wrong shows.
+    fn fold(&mut self, name: &str) {
+        let suite = self.suite(name);
+        suite.expanded = suite.state() != SuiteState::Passed;
+    }
+
     /// The suite `name`, added if it is new.
     fn suite(&mut self, name: &str) -> &mut SuiteNode {
         let i = self
@@ -369,6 +390,8 @@ impl Tree {
                 n.finish(r, &[], 0.0);
             }
         }
+
+        self.fold(&report.suite);
     }
 }
 
@@ -403,6 +426,29 @@ fn drift_notes(reports: &[DriftReport]) -> Vec<Note> {
 }
 
 impl SuiteNode {
+    /// Where the suite is: running while any test waits or runs, then
+    /// failed or passed as its last run ended.
+    pub(crate) fn state(&self) -> SuiteState {
+        let has = |f: fn(&Status) -> bool| self.tests.iter().any(|t| f(&t.status));
+        if has(|s| matches!(s, Status::Waiting | Status::Running)) {
+            SuiteState::Running
+        } else if self.setup.is_some()
+            || self.notes.iter().any(|n| n.bad)
+            || has(|s| matches!(s, Status::Failed | Status::Unfinished))
+        {
+            SuiteState::Failed
+        } else if self.ms.is_some()
+            && self
+                .tests
+                .iter()
+                .all(|t| matches!(t.status, Status::Passed | Status::Skipped(_)))
+        {
+            SuiteState::Passed
+        } else {
+            SuiteState::Idle
+        }
+    }
+
     /// An empty, expanded suite.
     fn new(name: &str) -> Self {
         Self {
@@ -595,6 +641,54 @@ mod tests {
         assert_eq!(status(&app.tree, TESTS[1]), Status::Queued);
         assert!(app.tree.suites[0].tests[1].steps.is_empty());
         assert_eq!(status(&app.tree, TESTS[0]), Status::Passed);
+    }
+
+    /// A suite runs while a test does, fails with a failed test, and once
+    /// a run of it passed it folds into one line; a failed run unfolds it.
+    #[test]
+    fn suites_show_their_state_and_fold_once_they_passed() {
+        let t0 = Instant::now();
+        let mut app = sample::app(t0);
+        assert_eq!(app.tree.suites[0].state(), SuiteState::Running);
+        app.tree.end();
+        assert_eq!(app.tree.suites[0].state(), SuiteState::Failed);
+
+        let test = |name: &str, outcome: Outcome| TestReport {
+            name: name.into(),
+            id: id(name),
+            outcome,
+            duration_ms: 1.0,
+            paused_ms: 0.0,
+            teardown_errors: vec![],
+            steps: vec![],
+        };
+        let finished = |tests: Vec<TestReport>| Event::SuiteFinished {
+            report: SuiteReport {
+                suite: "s".into(),
+                tests,
+                setup_error: None,
+                setup_chain: vec![],
+                teardown_errors: vec![],
+                drift: vec![],
+                notes: vec![],
+                duration_ms: 2.0,
+                not_run: false,
+            },
+            setup_chain: vec![],
+        };
+        let mut tree = Tree::default();
+        assert_eq!(tree.suite("s").state(), SuiteState::Idle);
+        tree.on_event(&finished(vec![test("a", Outcome::Passed)]), t0);
+        let s = &tree.suites[0];
+        assert_eq!((s.state(), s.expanded), (SuiteState::Passed, false));
+
+        tree.suites[0].tests.clear();
+        tree.on_event(
+            &finished(vec![test("a", Outcome::failed(&anyhow::anyhow!("boom")))]),
+            t0,
+        );
+        let s = &tree.suites[0];
+        assert_eq!((s.state(), s.expanded), (SuiteState::Failed, true));
     }
 
     #[test]
