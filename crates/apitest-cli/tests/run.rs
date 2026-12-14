@@ -579,7 +579,7 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
         p.0.join("leak.rhai"),
         r#"
         let s = suite("leak");
-        s.test("<script> | `x`", |cx| { throw "denied for " + cx.env("KEY") + "\nsecond line"; });
+        s.test("<script> | `x`", |cx| { throw "denied for " + cx.env("KEY") + "\nsecond line " + cx.env("KEY"); });
         s.test("passes", |cx| {});
         s
         "#,
@@ -611,7 +611,8 @@ fn html_and_markdown_reports_are_escaped_and_redacted() {
         md.contains("- **leak::\\<script\\> \\| \\`x\\`**: "),
         "{md}"
     );
-    assert!(md.contains("\n  - second line"), "{md}");
+    // Detail lines are redacted as well as the first.
+    assert!(md.contains("\n  - second line \\*\\*\\*"), "{md}");
     assert!(
         md.contains("### Slowest tests\n\n| # | Test | Time |"),
         "{md}"
