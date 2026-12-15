@@ -149,7 +149,7 @@ String fields may contain `${NAME}` placeholders. They are resolved from run var
 | Read a fixture or a stored value from this scope or a parent scope | `cx.get(key)`, `()` if missing | `cx.get(key)`, `null` if missing | `cx.get(key)`, `None` if missing |
 | Store a JSON value in the current scope | `cx.set(key, value)` | `cx.set(key, value)` (`undefined` is stored as `null`) | `cx.set(key, value)` |
 | Read a variable, fail if it is not set | `cx.env(key)` | `cx.env(key)` | `cx.env(key)` |
-| Read a variable with a default | `cx.env(key, default)` | `cx.env(key, default)` (the default is converted to a string) | `cx.env(key, default)` or `cx.env(key, default=..)` |
+| Read a variable with a default | `cx.env(key, default)` | `cx.env(key, default)` (the default is converted to a string; a `null` default gives `null`) | `cx.env(key, default)` or `cx.env(key, default=..)` |
 
 Variables come from `--var`, the environment, `.env` files and then `vars:` in the configuration.
 
@@ -226,6 +226,7 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 - There is no header lookup method in the script frontends. Response header names are lowercase, so index the map with a lowercase name: `r.headers["content-type"]` (Rhai, JavaScript, Python) or `r.headers.location` (Rhai, JavaScript).
 - A failed `expect` reads `expected status 401, got 200: <first 300 characters of the body>`. With a message it reads `<message>: expected status 401, got 200: <body>`.
 - In Rhai and JavaScript a failed `expect` is a script error. In Python it raises `AssertionError`. Other request failures raise `RuntimeError` in Python.
+- In JavaScript, `r.body` holds numbers as JavaScript numbers. An integer larger than 2^53 (9007199254740992) loses its last digits there. Read such a value, for example a 64-bit id, from `r.text`.
 - `r.bytes` holds the body before any decoding, also when it is not text. In Rhai, a value that holds a `Blob` becomes an array of byte values when it is stored with `cx.set` or compared with `assert_eq`; in JavaScript, `JSON.stringify(r)` leaves `bytes` out.
 - `verify_digest` / `verifyDigest` fails with `Content-Digest sha-256 mismatch: expected …, got …` and when the response carries no digest with a known algorithm (`sha-256`, `sha-512`, `sha`, `md5`), since then nothing was checked. A failure is a script error in Rhai and JavaScript and raises `AssertionError` in Python.
 - `verify_signature` / `verifySignature` checks every signature in `Signature-Input` with the key its `keyid` names in `signing_keys:`, or else by `kid` in the JSON Web Key Sets of `signing_jwks:` (both in `apitest.nova`; for Python the `signing_keys=` and `signing_jwks=` arguments of `run`, `check` and `load`). A JWKS is fetched once per run, the first time a signature needs it; that call waits for the fetch. It fails with the reason (no keys configured, an unknown `keyid` with the sources searched, a JWKS that cannot be fetched with its URL, an `alg` that differs from the key's, a time out of range, a missing covered header) or with the signature base an invalid signature was checked over. It works inside fixtures, hooks, tests and cleanups. See the [README](https://github.com/sunsided/apitest/blob/main/README.md#response-signatures) for the covered components and algorithms.
@@ -259,11 +260,12 @@ The options of `cx.http` and `cx.op` / `cx.call` are the same in every frontend:
 | Check a condition with a message | `assert(cond, "message")` | `assert(cond, "message")` | `assert cond, "message"` |
 | Check equality | `assert_eq(a, b)` | `assertEq(a, b)` | `assert a == b` |
 | Check equality with a message | `assert_eq(a, b, "ids differ")` | `assertEq(a, b, "ids differ")` | `assert a == b, "ids differ"` |
-| Retry a block until it passes, return its value | `eventually(\|\| { .. })` or `eventually(#{ timeout_ms: 30000, interval_ms: 500 }, \|\| { .. })` | `eventually(() => { .. }, { timeoutMs: 30000, intervalMs: 500 })` | `apitest.eventually(fn, timeout=10.0, interval=None)` (seconds) |
+| Retry a block until it passes, return its value | `eventually(\|\| { .. })` or `eventually(#{ timeout_ms: 30000, interval_ms: 500 }, \|\| { .. })` | `eventually(() => { .. }, { timeout_ms: 30000, interval_ms: 500 })`; `timeoutMs` and `intervalMs` are aliases | `apitest.eventually(fn, timeout=10.0, interval=None)` (seconds) |
 | Fail the test | `fail("message")` | `throw new Error("message")` | `raise AssertionError("message")` |
 | Check a status | `r.expect(status)` | `r.expect(status)` | `r.expect(status)` |
 
-- `assert_eq` and `assertEq` compare both sides as JSON values: object members in any order, array elements in order. `1` and `1.0` are equal in JavaScript, where they are the same number.
+- `assert_eq` and `assertEq` compare both sides as JSON values: object members in any order, array elements in order. Numbers compare by value, so `1` and `1.0` are equal. In Rhai, as in the Gherkin steps, two integers compare exactly.
+- `eventually` fails on an unknown option key.
 - `eventually` retries while the block fails (throws, or a failing assertion or `expect`). The default limit is 10 s; attempts are 50 ms apart at first, growing by 1.5× up to 1 s, unless a fixed interval is given. When the time is up, the last error is reported with the number of attempts. When the test, fixture or hook times out, `sleep` and `eventually` stop within about 50 ms with a `stopped: this callback timed out` error instead of waiting on; in Python, `time.sleep` does not stop, so use `apitest.sleep`.
 - Rhai `assert` takes a boolean. JavaScript `assert` takes any value and checks that it is truthy.
 - `assert`, `assert_eq`, `assertEq` and `fail` are global functions provided by the frontend. Python uses its own `assert` statement.

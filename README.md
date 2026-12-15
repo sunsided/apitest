@@ -763,7 +763,9 @@ s
 
 ### JavaScript suite
 
-Synchronous like k6, with one QuickJS runtime per worker or VU.
+Synchronous like k6, with one QuickJS runtime per worker or VU. `r.body`
+holds JavaScript numbers, so an integer above 2^53 (a 64-bit id, say)
+loses digits; read such values from `r.text`.
 
 ```js
 const s = suite("billing");

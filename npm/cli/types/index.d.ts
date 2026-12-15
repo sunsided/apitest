@@ -122,6 +122,8 @@ declare namespace apitest {
     set(key: string, value: unknown): void;
     /** A variable (`--var`, the environment, `.env` files, then `vars:`); throws if missing and no default is given. */
     env(key: string, defaultValue?: string): string;
+    /** With a `null` default, an unset variable gives `null`. */
+    env(key: string, defaultValue: null): string | null;
     /** Default header for every request from this scope and its children that goes to a configured service or the base URL. Requests to other hosts do not carry it. */
     header(name: string, value: string | number): void;
     log(...args: unknown[]): void;
@@ -222,7 +224,7 @@ declare function sleep(ms: number): void;
  * and waits 50 ms, growing by 1.5× up to 1 s, between attempts; `intervalMs` waits a fixed time instead.
  * When the time is up it throws the last error (as `cause`) with the number of attempts.
  */
-declare function eventually<T>(fn: () => T, opts?: { timeoutMs?: number; intervalMs?: number }): T;
+declare function eventually<T>(fn: () => T, opts?: { timeoutMs?: number; timeout_ms?: number; intervalMs?: number; interval_ms?: number }): T;
 declare function assert(condition: unknown, message?: string): asserts condition;
 /** A value unique across this run and concurrent runs: `"<prefix>-<run>-<n>"`. */
 declare function unique(prefix: string): string;
