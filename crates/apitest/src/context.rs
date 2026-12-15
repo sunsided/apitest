@@ -719,21 +719,31 @@ where
     guarded_value(cx, fut, timeout).await
 }
 
+/// How long [`guarded_value`] waits for an aborted task to stop. A task
+/// stops at its next `.await`; one that blocks its thread longer is left
+/// behind.
+const ABORT_GRACE: Duration = Duration::from_secs(1);
+
 /// [`guarded`] for futures that produce a value (fixture setups).
 ///
-/// On timeout the task is aborted, so it stops at its next `.await`. Time
-/// the scope spends paused for a person ([`crate::prompt`]) moves the
-/// timeout back.
+/// On timeout the task is aborted, so it stops at its next `.await`; the
+/// call waits up to [`ABORT_GRACE`] for that, so the cleanups after it do
+/// not run beside it. Time the scope spends paused for a person
+/// ([`crate::prompt`]) moves the timeout back.
 pub(crate) async fn guarded_value<T, F>(cx: &Ctx, fut: F, timeout: Duration) -> Result<T>
 where
     T: Send + 'static,
     F: Future<Output = Result<T>> + Send + 'static,
 {
-    let handle = tokio::spawn(cx.enter(fut));
-    let abort = handle.abort_handle();
-    match crate::prompt::within(cx, timeout, handle).await.ok_or(()) {
+    let mut handle = tokio::spawn(cx.enter(fut));
+    match crate::prompt::within(cx, timeout, &mut handle)
+        .await
+        .ok_or(())
+    {
         Err(()) => {
-            abort.abort();
+            handle.abort();
+            // The result is the abort or a late outcome; the timeout stands either way.
+            let _ = tokio::time::timeout(ABORT_GRACE, handle).await;
             Err(anyhow!("timed out after {timeout:?}"))
         }
         Ok(Err(join)) if join.is_panic() => Err(anyhow!(
@@ -751,4 +761,37 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<Stri
         .downcast_ref::<&str>()
         .map(std::string::ToString::to_string)
         .or_else(|| payload.downcast_ref::<String>().cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::runner::{RunConfig, make_shared};
+    use crate::suite::Suite;
+
+    /// A body that blocks its thread past the timeout has stopped when
+    /// [`guarded`] returns, so the cleanups after it do not run beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_body_has_stopped_when_guarded_returns() {
+        let shared = make_shared(&Suite::new("s"), &RunConfig::default().quiet(true)).unwrap();
+        let cx = Ctx::root(shared);
+        let in_body = Arc::new(AtomicBool::new(false));
+        let flag = in_body.clone();
+        let body = async move {
+            flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        };
+
+        let err = guarded(&cx, body, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(!in_body.load(Ordering::SeqCst), "the body still runs");
+    }
 }
