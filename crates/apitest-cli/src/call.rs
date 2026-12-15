@@ -102,6 +102,10 @@ fn parse_timeout(s: &str) -> Result<Duration, String> {
 /// summary and the messages, like the reports of `apitest run`.
 pub async fn call(a: Args, redactor: &Redactor) -> Result<bool> {
     let (mut cfg, source) = run_config(&a, redactor)?;
+    // Register first: the checks below put the path and headers in their errors.
+    let mut query = a.query.clone();
+    query.extend(path_query(&a.path));
+    summary::register_secrets(redactor, &a.header, &query);
     target::check_request(&a.method, &a.path)?;
     target::check_service(&cfg, &a.service, &source)?;
     if let Some(name) = &a.actor {
@@ -111,9 +115,6 @@ pub async fn call(a: Args, redactor: &Redactor) -> Result<bool> {
     // Only the actor this call uses must resolve: an unrelated actor's missing
     // secret doesn't block a one-off request.
     cfg.actors.retain(|name, _| a.actor.as_ref() == Some(name));
-    let mut query = a.query.clone();
-    query.extend(path_query(&a.path));
-    summary::register_secrets(redactor, &a.header, &query);
     let opts = request_opts(&a)?;
     let resp = send(&cfg, &a, opts).await?;
     if a.verbose {

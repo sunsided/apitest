@@ -31,9 +31,11 @@ pub fn check_request(method: &str, path: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Fails with a message naming the path and what to write instead.
-fn check_path(path: &str) -> Result<()> {
-    if !path.starts_with('/') {
+/// Fails with a message naming the path, without its query and fragment
+/// (they may hold a credential), and what to write instead.
+fn check_path(full: &str) -> Result<()> {
+    let path = full.split(['?', '#']).next().unwrap_or_default();
+    if !full.starts_with('/') {
         bail!(
             "path '{path}' must start with '/'\n\
              help: `apitest call` only sends to configured services, never to arbitrary URLs, \
@@ -41,24 +43,24 @@ fn check_path(path: &str) -> Result<()> {
         );
     }
 
-    if path.starts_with("//") {
+    if full.starts_with("//") {
         bail!(
             "path '{path}' starts with '//'\nhelp: the path is appended to the service's URL; start it with a single '/'"
         );
     }
 
-    if path.contains('#') {
+    if full.contains('#') {
         bail!("path '{path}' contains '#', and a fragment is never sent\nhelp: write '#' as %23");
     }
 
-    if path.contains(['{', '}']) {
+    if full.contains(['{', '}']) {
         bail!(
             "path '{path}' contains '{{' or '}}'\n\
              help: `apitest call` has no path parameters; fill in the value, or write them as %7B and %7D"
         );
     }
 
-    if path.chars().any(char::is_control) {
+    if full.chars().any(char::is_control) {
         bail!("path {path:?} contains a control character\nhelp: percent-encode it");
     }
 

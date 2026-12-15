@@ -78,6 +78,10 @@ pub(crate) async fn send(cfg: RunConfig, contracts: Vec<Arc<Contract>>, req: Req
 /// Fails on a refused request, a body that is not JSON, a failed login, a
 /// connection error or the timeout.
 async fn respond(mut cfg: RunConfig, req: &Request) -> Result<(RunConfig, Response)> {
+    // Registered first: a refused request's error must not show a query secret.
+    let mut query = req.query.clone();
+    query.extend(path_query(&req.path));
+    summary::register_secrets(&cfg.redactor, &req.headers, &query);
     target::check_request(&req.method, &req.path)?;
     target::check_service(&cfg, &req.service, SOURCE)?;
     if let Some(name) = &req.actor {
@@ -87,9 +91,6 @@ async fn respond(mut cfg: RunConfig, req: &Request) -> Result<(RunConfig, Respon
     // Only the actor this call uses must resolve, as in `apitest call`.
     cfg.actors
         .retain(|name, _| req.actor.as_ref() == Some(name));
-    let mut query = req.query.clone();
-    query.extend(path_query(&req.path));
-    summary::register_secrets(&cfg.redactor, &req.headers, &query);
     let opts = opts(req)?;
     let cx = Ctx::standalone(&cfg)?;
     let send = cx.request(&req.method, &req.path).opts(opts).send();
