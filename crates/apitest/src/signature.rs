@@ -942,6 +942,25 @@ MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=
         r
     }
 
+    /// A field sent in two lines is covered as one value, the lines joined
+    /// with `, ` (RFC 9421 section 2.1), not as its last line.
+    #[test]
+    fn a_repeated_covered_field_is_combined() {
+        let mut sent = reqwest::header::HeaderMap::new();
+        sent.append("x-a", "1".parse().unwrap());
+        sent.append("x-a", "2".parse().unwrap());
+        let mut r = response(200, &[]);
+        r.headers = crate::http::header_map(&sent);
+        let input = r#"sig1=("x-a");created=1700000000;keyid="k""#;
+        let Some(ListEntry::InnerList(list)) =
+            parse_dictionary("x", input).unwrap().swap_remove("sig1")
+        else {
+            unreachable!()
+        };
+        let base = r.signature_base(&list).unwrap();
+        assert!(base.starts_with("\"x-a\": 1, 2\n"), "{base}");
+    }
+
     /// `public` as the only key, `k`.
     fn only_key(alg: KeyAlgorithm, public: &[u8]) -> SigningKeys {
         SigningKeys::from([(

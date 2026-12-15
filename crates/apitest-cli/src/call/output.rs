@@ -30,8 +30,11 @@ fn write_to_stdout(resp: &Response, include: bool, redactor: &Redactor) -> std::
     let mut out = std::io::stdout().lock();
     if include {
         write!(out, "HTTP {}\r\n", resp.status)?;
+        // `split` undoes the `\n` join of repeated `Set-Cookie` lines.
         for (k, v) in &resp.headers {
-            write!(out, "{}: {}\r\n", redactor.redact(k), redactor.redact(v))?;
+            for line in v.split('\n') {
+                write!(out, "{}: {}\r\n", redactor.redact(k), redactor.redact(line))?;
+            }
         }
 
         write!(out, "\r\n")?;
