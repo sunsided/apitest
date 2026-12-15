@@ -21,11 +21,20 @@ fn run_tag() -> &'static str {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
 
-        format!(
-            "{:x}",
-            (nanos ^ (u128::from(std::process::id()) << 64)) & 0xff_ffff
-        )
+        tag(nanos, std::process::id())
     })
+}
+
+/// The run tag of a process with id `pid` that started `nanos` after the epoch.
+///
+/// The pid is multiplied by an odd constant, so pids that differ in their low
+/// 24 bits give different tags for the same `nanos`. The product is below
+/// 2^64 and cannot overflow a `u128`.
+fn tag(nanos: u128, pid: u32) -> String {
+    format!(
+        "{:x}",
+        (nanos ^ (u128::from(pid) * 0x9e37_79b9)) & 0xff_ffff
+    )
 }
 
 /// A value unique across this run and concurrent runs: `prefix-<run>-<n>`.
@@ -144,5 +153,12 @@ mod tests {
     fn unique_values_differ() {
         assert_ne!(unique("a"), unique("a"));
         assert!(unique_email("p").ends_with("@example.test"));
+    }
+
+    /// Two processes that start in the same nanosecond still get different tags.
+    #[test]
+    fn the_tag_depends_on_the_process_id() {
+        assert_ne!(tag(1_000, 1), tag(1_000, 2));
+        assert!(tag(u128::MAX, u32::MAX).len() <= 6);
     }
 }
