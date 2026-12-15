@@ -1014,7 +1014,8 @@ fn load_suite(
     let suites = load_suites(
         &args.file,
         &LoadOptions {
-            js_workers: max_vus(&scenario.executor).max(1),
+            // One JS runtime per VU; at least one, also for a ramp without stages.
+            js_workers: scenario.executor.max_vus().max(1),
             ..LoadOptions::default()
         },
     )?;
@@ -1172,14 +1173,6 @@ fn parse_stages(spec: &str) -> Result<Vec<Stage>> {
             })
         })
         .collect()
-}
-
-/// Peak number of concurrent VUs the executor will run (one JS runtime each).
-fn max_vus(executor: &Executor) -> usize {
-    match executor {
-        Executor::RampingVus { stages } => stages.iter().map(|s| s.target).max().unwrap_or(1),
-        Executor::ConstantVus { vus, .. } | Executor::Iterations { vus, .. } => *vus,
-    }
 }
 
 /// Picks the suite called `name`, or the first one when no name is given.

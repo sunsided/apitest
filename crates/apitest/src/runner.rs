@@ -1159,7 +1159,10 @@ async fn drift_gate(
     cfg: &RunConfig,
     report: &mut SuiteReport,
 ) -> Result<(), (anyhow::Error, &'static str)> {
-    match check_drift(&suite.contracts, cfg).await {
+    let checked = drift_or_note(suite, cfg)
+        .await
+        .map_err(|e| (e, "contract check failed"))?;
+    match checked {
         Ok(drift) => {
             cfg.emit(|| Event::DriftChecked {
                 suite: suite.name.clone(),
@@ -1167,15 +1170,10 @@ async fn drift_gate(
             });
             report.drift = drift;
         }
-        // The check is off, so a spec that cannot be had must not stop the
-        // tests either: they may well run against a service that hides it.
-        Err(e) if !cfg.check_drift => {
-            report.notes.push(format!(
-                "drift not checked, the contract check failed: {e:#}"
-            ));
+        Err(note) => {
+            report.notes.push(note);
             return Ok(());
         }
-        Err(e) => return Err((e.context("contract check"), "contract check failed")),
     }
 
     report
@@ -1188,6 +1186,28 @@ async fn drift_gate(
     }
 
     Ok(())
+}
+
+/// Checks the contract drift of `suite`: `Ok(Ok(drift))` with the results,
+/// or `Ok(Err(note))` when the check failed with [`RunConfig::check_drift`]
+/// off. Functional and load runs share this rule.
+///
+/// # Errors
+///
+/// Fails when the check failed with [`RunConfig::check_drift`] on.
+pub(crate) async fn drift_or_note(
+    suite: &Suite,
+    cfg: &RunConfig,
+) -> Result<std::result::Result<Vec<DriftReport>, String>> {
+    match check_drift(&suite.contracts, cfg).await {
+        Ok(drift) => Ok(Ok(drift)),
+        // The check is off, so a spec that cannot be had must not stop the
+        // tests either: they may well run against a service that hides it.
+        Err(e) if !cfg.check_drift => Ok(Err(format!(
+            "drift not checked, the contract check failed: {e:#}"
+        ))),
+        Err(e) => Err(e.context("contract check")),
+    }
 }
 
 /// Runs suite fixtures, then the `before_all` hooks; returns the joined errors on failure.
