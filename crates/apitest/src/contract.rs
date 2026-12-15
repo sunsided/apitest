@@ -17,7 +17,6 @@ mod lockfile;
 mod target;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -151,13 +150,7 @@ impl Spec {
             Some("json") => serde_json::from_slice(raw)?,
             _ => serde_json::from_slice(raw).or_else(|_| serde_saphyr::from_slice(raw))?,
         };
-        let sha256 = Sha256::digest(raw)
-            .iter()
-            .fold(String::new(), |mut hex, b| {
-                // Writing into a `String` cannot fail.
-                let _ = write!(hex, "{b:02x}");
-                hex
-            });
+        let sha256 = crate::digest::hex(&Sha256::digest(raw));
 
         Spec::from_value(&doc, sha256)
     }

@@ -11,7 +11,6 @@
 //! ```
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -427,13 +426,7 @@ fn drift_cache_key(
 
     h.update(serde_json::to_vec(&used).unwrap_or_default());
     h.update(serde_json::to_vec(notes).unwrap_or_default());
-    h.finalize()
-        .iter()
-        .take(12)
-        .fold(String::with_capacity(24), |mut key, b| {
-            let _ = write!(key, "{b:02x}");
-            key
-        })
+    crate::digest::hex(&h.finalize()[..12])
 }
 
 /// The setup error for breaking drift reports, `None` if none is breaking:

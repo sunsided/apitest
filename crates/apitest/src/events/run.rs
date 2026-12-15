@@ -1,7 +1,6 @@
 //! Run boundaries, scope and step events, and the run's fingerprint.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -220,11 +219,7 @@ fn fingerprint(inputs: &[(String, String)]) -> String {
         h.update(b"\n");
     }
 
-    h.finalize().iter().fold(String::new(), |mut hex, b| {
-        // Writing into a `String` cannot fail.
-        let _ = write!(hex, "{b:02x}");
-        hex
-    })
+    crate::digest::hex(&h.finalize())
 }
 
 /// The host name, from the environment or the kernel, else `unknown`.
