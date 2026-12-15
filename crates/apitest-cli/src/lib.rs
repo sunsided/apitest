@@ -816,12 +816,14 @@ async fn run_tests(mut args: RunArgs, redactor: &Redactor, color: ColorChoice) -
         None => true,
     };
 
+    // Reports and lockfile first: a failed events file must not cost them.
+    let written = write_reports(&reports, wall_ms, args.reports, project.as_ref())
+        .and_then(|()| update_lock(&cfg, &suites, &reports, partial));
     if let Some(w) = writer {
         w.finish()?;
     }
 
-    write_reports(&reports, wall_ms, args.reports, project.as_ref())?;
-    update_lock(&cfg, &suites, &reports, partial)?;
+    written?;
 
     // Agrees with `RunFinished`: a Ctrl-C after the last test does not fail the run.
     let cancelled = cfg.cancel.cut_short();
@@ -1085,13 +1087,18 @@ async fn run_load_test(args: LoadArgs, redactor: &Redactor, color: ColorChoice) 
     };
     // A load run sends no `RunFinished`: the stream ends with the last sink.
     drop(cfg);
+    // The report first: a failed events file must not cost it.
+    let written = match args.json {
+        Some(p) => serde_json::to_string_pretty(&report)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| write(&p, &json)),
+        None => Ok(()),
+    };
     if let Some(w) = writer {
         w.finish()?;
     }
 
-    if let Some(p) = args.json {
-        write(&p, &serde_json::to_string_pretty(&report)?)?;
-    }
+    written?;
 
     Ok(torn_down && !report.cancelled && report.passed())
 }
@@ -1268,6 +1275,50 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use clap::CommandFactory as _;
+
+    /// An events file that cannot be written does not cost a run or a load
+    /// run its report files: they are written, then the error comes back.
+    /// `/dev/full` takes the file but fails every write.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_events_write_keeps_the_reports() {
+        use clap::Parser as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("apitest-cli-events-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let suite = dir.join("s.rhai");
+        std::fs::write(&suite, r#"let s = suite("s"); s.test("t", |cx| {}); s"#).unwrap();
+        let (suite, junit, json) = (
+            suite.display().to_string(),
+            dir.join("junit.xml"),
+            dir.join("load.json"),
+        );
+        let run = |args: &[&str]| {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            Box::pin(async move { Box::pin(super::run(cli, &super::Redactor::default())).await })
+        };
+
+        let events = ["--events", "ndjson=/dev/full"];
+        let junit_arg = ["--junit", junit.to_str().unwrap()];
+        let ran = run(&[&["apitest", "run", &suite][..], &events, &junit_arg].concat()).await;
+        let json_arg = ["--json", json.to_str().unwrap()];
+        let load = [
+            "apitest",
+            "load",
+            &suite,
+            "--test",
+            "t",
+            "--iterations",
+            "1",
+        ];
+        let loaded = run(&[&load[..], &events, &json_arg].concat()).await;
+        let files = (junit.exists(), json.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(ran.is_err() && loaded.is_err(), "{ran:?} {loaded:?}");
+        assert_eq!(files, (true, true));
+    }
 
     #[test]
     fn suites_of_one_name_are_rejected_with_both_files() {
