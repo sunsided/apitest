@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use super::steps::{StepArgs, Steps};
 use super::world::World;
 use crate::auth::Auth;
-use crate::dsl::{Actor, json_includes, unique, unique_email};
+use crate::dsl::{Actor, json_eq, json_includes, unique, unique_email};
 use crate::http::{Request, RequestOpts, scalar, truncate};
 use crate::prompt::PromptKind;
 
@@ -281,7 +281,7 @@ async fn check_at(w: World, a: StepArgs) -> Result<()> {
     let expected = w.interpolate_json(a.get(2)?)?;
     let actual = w.response_at(ptr)?;
     ensure!(
-        same(&actual, &expected),
+        json_eq(&actual, &expected),
         "at {ptr}: expected {expected}, got {actual}"
     );
     Ok(())
@@ -499,24 +499,6 @@ fn fill_from_table(w: &World, rows: &[Vec<String>], opts: &mut RequestOpts) -> R
     Ok(())
 }
 
-/// JSON equality where `4200` and `4200.0` are the same number, at any depth.
-/// Integers compare exactly; only a float on either side compares as `f64`.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i128(), y.as_i128()) {
-            (Some(x), Some(y)) => x == y,
-            _ => x.as_f64() == y.as_f64(),
-        },
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
-        }
-        _ => a == b,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,15 +547,22 @@ mod tests {
         }
     }
 
+    /// Gherkin `is` steps compare numbers by value and integers exactly.
     #[test]
     fn numbers_compare_by_value() {
-        assert!(same(&serde_json::json!(4200), &serde_json::json!(4200.0)));
-        assert!(!same(&serde_json::json!("4200"), &serde_json::json!(4200)));
-        assert!(same(
+        assert!(json_eq(
+            &serde_json::json!(4200),
+            &serde_json::json!(4200.0)
+        ));
+        assert!(!json_eq(
+            &serde_json::json!("4200"),
+            &serde_json::json!(4200)
+        ));
+        assert!(json_eq(
             &serde_json::json!({ "n": [4200] }),
             &serde_json::json!({ "n": [4200.0] })
         ));
-        assert!(!same(
+        assert!(!json_eq(
             &serde_json::json!(9_007_199_254_740_993_u64),
             &serde_json::json!(9_007_199_254_740_992_u64)
         ));

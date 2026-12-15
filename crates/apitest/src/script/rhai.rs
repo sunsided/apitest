@@ -524,10 +524,11 @@ fn expect_status(r: &Map, status: i64, message: Option<&str>) -> RResult<Map> {
 }
 
 /// `assert_eq(a, b)`: fails unless both are the same JSON value, with
-/// `message` in place of the default lead.
+/// `message` in place of the default lead. Numbers compare by value, so
+/// `10.0` equals `10` (see [`crate::dsl::json_eq`]).
 fn assert_same(a: &Dynamic, b: &Dynamic, message: Option<&str>) -> RResult<()> {
     let (x, y) = (from_dyn(a)?, from_dyn(b)?);
-    if x == y {
+    if crate::dsl::json_eq(&x, &y) {
         Ok(())
     } else {
         let lead = message.unwrap_or("assert_eq failed");
@@ -941,4 +942,16 @@ fn convert_test_opts(name: &str, mut o: Map, rt: &Arc<Runtime>) -> Result<TestOp
         from_dyn(&Dynamic::from_map(o)).map_err(|e| anyhow!("test '{name}' options: {e}"))?;
     super::apply_test_opts(&mut opts, &rest).with_context(|| format!("test '{name}' options"))?;
     Ok(opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `assert_eq` takes `10.0` and `10` as the same number, like the other frontends.
+    #[test]
+    fn assert_eq_compares_numbers_by_value() {
+        assert_same(&Dynamic::from(10.0_f64), &Dynamic::from(10_i64), None).unwrap();
+        assert!(assert_same(&Dynamic::from(10.5_f64), &Dynamic::from(10_i64), None).is_err());
+    }
 }

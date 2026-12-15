@@ -43,6 +43,8 @@ pub use data::{capture, link_containing, links, unique, unique_email};
 pub use helpers::Retry;
 pub(crate) use helpers::{StepIds, attempt_name, step_begun, step_ended};
 pub use helpers::{actor, current_trace, cx, defer, env, step, step_retry, undo, visit};
+#[cfg(any(feature = "rhai", feature = "cucumber"))]
+pub(crate) use json::json_eq;
 pub use json::{AsJson, json_includes};
 #[cfg(feature = "rhai")]
 pub(crate) use time::unit_seconds;
