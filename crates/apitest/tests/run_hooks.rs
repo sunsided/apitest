@@ -27,12 +27,20 @@ fn log(dir: &Path, line: &str) -> Result<()> {
 }
 
 /// The child's plan: a setup and a teardown hook and one test, all logging.
-/// `RUN_HOOKS_FAIL` makes the setup fail after it logged.
+/// `RUN_HOOKS_FAIL` makes the setup fail after it logged. `RUN_HOOKS_HOLD`
+/// makes the test wait after it logged, until [`release`] exists.
 fn child(dir: &Path) -> Plan {
     let (setup, teardown, test) = (dir.to_path_buf(), dir.to_path_buf(), dir.to_path_buf());
     let suite = Suite::new("child").test("runs", move |_cx| {
         let dir = test.clone();
-        async move { log(&dir, "test") }
+        async move {
+            log(&dir, "test")?;
+            if std::env::var_os("RUN_HOOKS_HOLD").is_some() {
+                wait_for(|| dir.join("release").exists())?;
+            }
+
+            Ok(())
+        }
     });
 
     Plan::new(RunConfig::new("http://127.0.0.1:1"))
@@ -55,6 +63,23 @@ fn child(dir: &Path) -> Plan {
         .suite(suite)
 }
 
+/// Polls `done` every 20 ms for at most 30 s.
+///
+/// # Errors
+///
+/// Fails when `done` is still false after 30 s.
+fn wait_for(done: impl Fn() -> bool) -> Result<()> {
+    for _ in 0..1500 {
+        if done() {
+            return Ok(());
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    bail!("gave up waiting after 30 s")
+}
+
 /// A scratch directory, removed when the test ends.
 struct Scratch(PathBuf);
 
@@ -75,13 +100,19 @@ impl Scratch {
     /// Runs the child with the extra environment `env` and returns whether it
     /// succeeded. Variables of an outer nextest run don't reach it.
     fn run(&self, env: &[(&str, &str)]) -> Result<bool> {
-        let out = Command::new(std::env::current_exe()?)
-            .env("RUN_HOOKS_DIR", &self.0)
+        Ok(self.child(env)?.output()?.status.success())
+    }
+
+    /// The child command with the extra environment `env`, not started yet.
+    fn child(&self, env: &[(&str, &str)]) -> Result<Command> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.env("RUN_HOOKS_DIR", &self.0)
             .env_remove("NEXTEST_RUN_ID")
             .env_remove("APITEST_JUNIT")
             .envs(env.iter().copied())
-            .output()?;
-        Ok(out.status.success())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Ok(cmd)
     }
 
     /// What the child logged so far, lines joined with a space.
@@ -97,6 +128,28 @@ impl Scratch {
     fn has_state(&self) -> bool {
         self.0.join("state/state.json").exists()
     }
+}
+
+/// While a process of nextest run `one` still runs a test, run `two` must
+/// not tear down the setup of `one`. Once `one` has ended, it does.
+fn live_nextest_run() -> Result<()> {
+    let s = Scratch::new("live")?;
+    let mut live = s
+        .child(&[("NEXTEST_RUN_ID", "one"), ("RUN_HOOKS_HOLD", "1")])?
+        .spawn()?;
+    let checked = (|| {
+        wait_for(|| s.log() == "setup test")?;
+        ensure!(!s.run(&[("NEXTEST_RUN_ID", "two")])?);
+        ensure!(s.log() == "setup test", "{}", s.log());
+        Ok(())
+    })();
+    std::fs::write(s.0.join("release"), "")?;
+    ensure!(live.wait()?.success());
+    checked?;
+
+    ensure!(s.run(&[("NEXTEST_RUN_ID", "two")])?);
+    ensure!(s.log() == "setup test teardown setup test", "{}", s.log());
+    Ok(())
 }
 
 /// The tests of the driving part.
@@ -139,6 +192,10 @@ fn driver() -> Suite {
             ensure!(!s.has_state());
             Ok(())
         })
+        .test(
+            "a second run does not tear down under a live nextest run",
+            |_cx| async { live_nextest_run() },
+        )
         .test("a setup phase is reused and left alone", |_cx| async {
             let s = Scratch::new("phase")?;
             ensure!(s.run(&[("APITEST_PHASE", "setup")])?);

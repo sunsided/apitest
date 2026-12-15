@@ -85,7 +85,17 @@ impl Hooks {
     /// up, unless a setup of this run or a kept one is there already.
     /// Returns whether this call set up.
     async fn start(&self, dir: &RunDir, run: &str) -> Result<bool> {
-        match on_start(dir.read()?.as_ref(), run, self.stale) {
+        let state = dir.read()?;
+        let start = on_start(state.as_ref(), run, self.stale);
+        // Another run's setup with a live user is not stale, whatever the policy.
+        if start != Start::Reuse && state.is_some() && dir.in_use_by_others()? {
+            bail!(
+                "another run still uses the setup in {}; start this run when it has ended",
+                dir.path().display()
+            );
+        }
+
+        match start {
             Start::Reuse => return Ok(false),
             Start::Refuse => bail!(
                 "an earlier run was aborted before its teardown (stale: fail); run the target with APITEST_PHASE=teardown"
@@ -124,6 +134,10 @@ impl Hooks {
     /// Under nextest (`nextest_run` is its run id) every test process calls
     /// this, the first one sets up, and none tears down: the others still
     /// run. The next run's start or `APITEST_PHASE=teardown` does that.
+    ///
+    /// Every process marks itself as a user of the setup until it ends
+    /// ([`RunDir::use_setup`]). A start of another run refuses to clean up
+    /// while a user is left, so it cannot tear down under a live nextest run.
     pub(super) async fn begin(&self, nextest_run: Option<&str>) -> Result<Option<Held>> {
         if self.setup.is_empty() && self.teardown.is_empty() {
             return Ok(None);
@@ -135,6 +149,9 @@ impl Hooks {
         let lock = dir.lock(nextest_run.is_some())?;
         let run = nextest_run.map_or_else(process_run_id, str::to_string);
         let owns = self.start(&dir, &run).await? && nextest_run.is_none();
+        // The shared lock lives until the process ends, also after a teardown:
+        // the process no longer needs the setup then, and nothing waits on it.
+        std::mem::forget(dir.use_setup()?);
 
         Ok(owns.then_some(Held { dir, _lock: lock }))
     }

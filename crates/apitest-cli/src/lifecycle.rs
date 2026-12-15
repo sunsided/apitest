@@ -140,7 +140,15 @@ pub(crate) async fn begin<'a>(
     let project = session.project;
     let run = process_run_id();
     let left = session.dir.read()?;
-    match on_start(left.as_ref(), &run, project.stale) {
+    let start = on_start(left.as_ref(), &run, project.stale);
+    // Another run's setup with a live user (a nextest run) is not stale, whatever the policy.
+    if start != Start::Reuse && left.is_some() && session.dir.in_use_by_others()? {
+        bail!(
+            "another run still uses the setup in {}; start this run when it has ended",
+            session.dir.path().display()
+        );
+    }
+    match start {
         Start::Reuse => {
             eprintln!("setup: already in place, kept (`apitest teardown` removes it)");
             session.owns = false;

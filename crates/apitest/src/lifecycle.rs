@@ -12,6 +12,7 @@
 //!     start[start] --> state{state file?}
 //!     state -->|none| fresh[write state, run setup]
 //!     state -->|kept, or this run's| reuse[skip setup, leave teardown to its owner]
+//!     state -->|of a run still in use, harness only| busy[refuse to start]
 //!     state -->|of an aborted run| stale{stale:}
 //!     stale -->|teardown| recover[run its teardown] --> fresh
 //!     stale -->|ignore| fresh
@@ -179,6 +180,55 @@ impl RunDir {
         }
     }
 
+    /// Marks this process as a user of the setup until the returned file is
+    /// dropped or the process ends: a shared lock on the `in-use` file.
+    ///
+    /// Take it under [`RunDir::lock`], after the start, so that a later
+    /// start sees it in [`RunDir::in_use_by_others`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be created or locked.
+    pub fn use_setup(&self) -> Result<File> {
+        let (file, path) = self.in_use_file()?;
+        file.lock_shared()
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(file)
+    }
+
+    /// Whether another process still uses the setup (see [`RunDir::use_setup`]),
+    /// for example a test process of a live nextest run.
+    ///
+    /// Call it under [`RunDir::lock`] and before this process calls
+    /// [`RunDir::use_setup`]: its own lock counts as another user.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be created or the lock state cannot be read.
+    pub fn in_use_by_others(&self) -> Result<bool> {
+        let (file, path) = self.in_use_file()?;
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    /// Opens the `in-use` file of [`RunDir::use_setup`], and returns it with its path.
+    fn in_use_file(&self) -> Result<(File, PathBuf)> {
+        self.create()?;
+        let path = self.0.join("in-use");
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        Ok((file, path))
+    }
+
     /// The state an earlier run left, if any.
     ///
     /// # Errors
@@ -288,6 +338,13 @@ mod tests {
         assert!(run_dir.lock(false).is_err());
         drop(held);
         run_dir.lock(false).unwrap();
+
+        // A user of the setup is seen by every other open of the file.
+        assert!(!run_dir.in_use_by_others().unwrap());
+        let user = run_dir.use_setup().unwrap();
+        assert!(run_dir.in_use_by_others().unwrap());
+        drop(user);
+        assert!(!run_dir.in_use_by_others().unwrap());
 
         run_dir.clear().unwrap();
         run_dir.clear().unwrap();
