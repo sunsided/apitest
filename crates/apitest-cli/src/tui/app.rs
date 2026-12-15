@@ -35,6 +35,8 @@ pub(crate) enum Action {
     Run(Selection),
     /// Stop the current run; its cleanups still run.
     Stop,
+    /// Stop the setup steps where they are: a command of theirs is killed.
+    AbortSetup,
     /// Open this file in the editor.
     Edit(PathBuf),
     /// Watch mode went on or off.
@@ -68,6 +70,19 @@ pub(crate) enum Tab {
     Load,
     /// The Env tab.
     Env,
+}
+
+/// Where the project's `setup:` steps stand, which the UI runs before its
+/// first run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Done, or there are none: runs may start.
+    #[default]
+    Done,
+    /// Still running: runs wait for it.
+    Running,
+    /// Failed with this (redacted) error: nothing runs.
+    Failed(String),
 }
 
 /// The UI's state.
@@ -134,6 +149,11 @@ pub(crate) struct App {
     /// Why no run has a baseline yet, if none has: under `--cargo`, until
     /// the first list step said which tests are compiled.
     pub(crate) no_baseline: Option<&'static str>,
+    /// The project's setup steps.
+    pub(crate) setup: Setup,
+    /// What the setup steps printed, line by line, for the terminal once
+    /// the UI closed (where the UI's error then says why they failed).
+    pub(crate) setup_log: Vec<String>,
     /// Set once the user quit.
     quit: bool,
     /// What the last frame drew where, for the mouse.
@@ -186,6 +206,8 @@ impl App {
             notice: None,
             watch: None,
             no_baseline: None,
+            setup: Setup::Done,
+            setup_log: vec![],
             quit: false,
             hits: Hits::default(),
         }
@@ -221,8 +243,7 @@ impl App {
         }
 
         if ctrl_c {
-            self.request_quit();
-            return Action::None;
+            return self.request_quit();
         }
 
         let run_tab = self.screen == Tab::Run;
@@ -255,7 +276,7 @@ impl App {
             Request::Edit(suite) => return self.edit(&suite),
             Request::Notice(n) => self.notice = Some(n.into()),
             Request::Unhandled => match key.code {
-                KeyCode::Char('q') => self.request_quit(),
+                KeyCode::Char('q') => return self.request_quit(),
                 KeyCode::Char('?') => self.help = true,
                 KeyCode::Char('a') => return self.rerun(self.base.clone()),
                 KeyCode::Char('x') => return self.stop_run(),
@@ -306,6 +327,11 @@ impl App {
     /// `Enter` on the Load tab: a load run of the selected test, unless the
     /// variables don't resolve or a run or load run is in progress.
     fn start_load(&mut self) -> Action {
+        if let Some(why) = self.setup_blocks() {
+            self.notice = Some(why);
+            return Action::None;
+        }
+
         if self.env.problem.is_some() {
             self.screen = Tab::Env;
             self.notice = Some("unresolved variables: nothing runs until they are set".into());
@@ -438,24 +464,89 @@ impl App {
         self.files = files;
     }
 
-    /// `q`: quits, or during a run quits once the run finished. A load run
-    /// is stopped first.
-    fn request_quit(&mut self) {
+    /// Why no run may start because of the setup steps, if they keep it.
+    fn setup_blocks(&self) -> Option<String> {
+        match &self.setup {
+            Setup::Done => None,
+            Setup::Running => Some("setting up: runs start once setup finished".into()),
+            Setup::Failed(e) => Some(format!("setup failed, nothing runs: {e}")),
+        }
+    }
+
+    /// The setup steps started: runs wait for them.
+    pub(crate) fn setting_up(&mut self) {
+        self.setup = Setup::Running;
+        self.notice = Some("setup: starting".into());
+    }
+
+    /// Output of the setup steps: kept for the terminal, and its last line
+    /// shown in the status line.
+    pub(crate) fn setup_output(&mut self, text: &str) {
+        let lines = text.lines().filter(|l| !l.trim().is_empty());
+        self.setup_log.extend(lines.map(str::to_string));
+        if let Some(last) = self.setup_log.last() {
+            self.notice = Some(if last.starts_with("setup") {
+                last.clone()
+            } else {
+                format!("setup: {last}")
+            });
+        }
+    }
+
+    /// The setup steps ended with `done` (the error redacted). Returns
+    /// whether the first run may start: they passed and the user is not
+    /// quitting, which they now do if they asked to.
+    pub(crate) fn setup_done(&mut self, done: Result<(), String>) -> bool {
+        self.quit |= self.quitting;
+        match done {
+            Ok(()) => {
+                self.setup = Setup::Done;
+                self.notice = None;
+                !self.quit
+            }
+            Err(e) => {
+                self.notice = Some(format!("setup failed, nothing runs: {e}"));
+                self.setup = Setup::Failed(e);
+                false
+            }
+        }
+    }
+
+    /// `q`: quits. A run or a load run is stopped first, as `x` stops it
+    /// (its cleanups still run), and the UI quits once it ended. Setup
+    /// steps are waited for, unless `q` comes again: then they stop.
+    fn request_quit(&mut self) -> Action {
         if self.load.running() {
             self.load.stopping();
             self.quitting = true;
             self.notice = Some("stopping the load run to quit".into());
-        } else if self.run.running() {
+        } else if self.setup == Setup::Running {
+            if self.quitting {
+                return Action::AbortSetup;
+            }
+
             self.quitting = true;
-            self.notice = Some("quitting once the run finished".into());
+            self.notice = Some("quitting once setup finished; q again stops it".into());
+        } else if self.run.running() {
+            self.withdraw_prompt();
+            self.quitting = true;
+            self.notice = Some("stopping the run to quit; its cleanups still run".into());
+            return Action::Stop;
         } else {
             self.quit = true;
         }
+
+        Action::None
     }
 
     /// A run of `select`, unless the variables don't resolve or a run is
     /// in progress.
     pub(crate) fn rerun(&mut self, select: Selection) -> Action {
+        if let Some(why) = self.setup_blocks() {
+            self.notice = Some(why);
+            return Action::None;
+        }
+
         if self.env.problem.is_some() {
             self.screen = Tab::Env;
             self.notice = Some("unresolved variables: nothing runs until they are set".into());
@@ -824,11 +915,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn q_during_a_run_waits_for_it() {
+    fn q_during_a_run_stops_it_and_quits_once_it_ended() {
         let mut app = App::new(Selection::All, HashMap::new());
         let now = Instant::now();
         app.run_started(now);
-        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c), Action::Stop);
         assert!(app.quitting && !app.done());
 
         app.on_event(&finished(RunOutcome::Failed), now);

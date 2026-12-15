@@ -77,89 +77,44 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// On pipes the UI refuses and points to `apitest run`, after the setup
-/// ran, and the setup is torn down again.
+/// On pipes the UI refuses and points to `apitest run` before any setup
+/// step: whether the setup would pass, fail or pause, with or without a
+/// selection of tests, nothing is set up and nothing torn down.
 #[test]
-fn without_a_terminal_it_refuses_and_tears_down_the_setup() {
-    let p = project("pipes", STEPS);
+fn without_a_terminal_it_refuses_before_any_setup() {
+    let failing = "setup:\n  - run: echo setup>>log.txt\n  - run: exit 3\nteardown:\n  - run: echo teardown>>log.txt\n";
+    let pausing = "setup:\n  - run: echo setup>>log.txt\n  - pause: plug in the reader\nteardown:\n  - run: echo teardown>>log.txt\n";
+    let cases: [(&str, &str, &[&str]); 4] = [
+        (
+            "pipes",
+            STEPS,
+            &[
+                "--only",
+                "passes",
+                "--max-parallel",
+                "2",
+                "--tags",
+                "@smoke",
+            ],
+        ),
+        ("none", STEPS, &["--only", "no such test"]),
+        ("broken", failing, &[]),
+        ("pause", pausing, &["--skip-interactive"]),
+    ];
+    for (name, config, args) in cases {
+        let p = project(name, config);
 
-    let o = apitest_tui(
-        &p.0,
-        &[
-            "--only",
-            "passes",
-            "--max-parallel",
-            "2",
-            "--tags",
-            "@smoke",
-        ],
-    );
-
-    let err = stderr(&o);
-    assert_eq!(o.status.code(), Some(2), "{err}");
-    assert!(err.contains("apitest tui needs a terminal"), "{err}");
-    assert!(err.contains("use `apitest run`"), "{err}");
-    assert_eq!(p.log(), ["setup", "teardown"]);
-}
-
-/// A selection without tests sets nothing up before the refusal, with
-/// variables resolved or not; a selection with tests does.
-#[test]
-fn a_selection_without_tests_sets_nothing_up() {
-    let actor = "actors:\n  monitor:\n    headers:\n      X-Api-Key: \"${KEY}\"\n";
-    let p = project("none", &format!("{STEPS}{actor}"));
-
-    for args in [
-        &["--var", "KEY=k", "--only", "no such test"][..],
-        &["--only", "no such test"],
-    ] {
         let o = apitest_tui(&p.0, args);
+
         let err = stderr(&o);
+        assert_eq!(o.status.code(), Some(2), "{name}: {err}");
         assert!(
             err.contains("apitest tui needs a terminal"),
-            "{args:?}: {err}"
+            "{name}: {err}"
         );
-        assert_eq!(p.log(), [""; 0], "{args:?}");
+        assert!(err.contains("use `apitest run`"), "{name}: {err}");
+        assert_eq!(p.log(), [""; 0], "{name}");
     }
-
-    let o = apitest_tui(&p.0, &["--var", "KEY=k"]);
-    let err = stderr(&o);
-    assert!(err.contains("apitest tui needs a terminal"), "{err}");
-    assert_eq!(p.log(), ["setup", "teardown"]);
-}
-
-/// A failed setup is the error, and what it set up is torn down.
-#[test]
-fn a_failed_setup_is_torn_down_and_reported() {
-    let p = project(
-        "broken",
-        "setup:\n  - run: echo setup>>log.txt\n  - run: exit 3\nteardown:\n  - run: echo teardown>>log.txt\n",
-    );
-
-    let o = apitest_tui(&p.0, &[]);
-
-    let err = stderr(&o);
-    assert!(!o.status.success(), "{err}");
-    assert!(!err.contains("needs a terminal"), "{err}");
-    assert_eq!(p.log(), ["setup", "teardown"]);
-}
-
-/// Under `skip` a setup with a `pause:` step stops the UI before it
-/// starts, without a prompt, and the teardown still cleans up.
-#[test]
-fn a_paused_setup_under_skip_stops_it_without_a_prompt() {
-    let p = project(
-        "pause",
-        "setup:\n  - run: echo setup>>log.txt\n  - pause: plug in the reader\nteardown:\n  - run: echo teardown>>log.txt\n",
-    );
-
-    let o = apitest_tui(&p.0, &["--skip-interactive"]);
-
-    let err = stderr(&o);
-    assert_eq!(o.status.code(), Some(2), "{err}");
-    assert!(err.contains("interactive setup skipped"), "{err}");
-    assert!(!err.contains("[Enter] continue"), "{err}");
-    assert_eq!(p.log(), ["teardown"]);
 }
 
 /// Bad `--tags` and conflicting arguments stop before any setup. So do

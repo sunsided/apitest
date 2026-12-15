@@ -81,6 +81,47 @@ pub(crate) fn open(project: Option<&ProjectConfig>, color: bool) -> Result<Optio
     }))
 }
 
+/// Where the output of setup steps goes: the terminal, as `apitest run`
+/// prints it, or a function, such as the TUI's, which shows it while its
+/// screen is up.
+pub(crate) enum Out<'s> {
+    /// Step lines and command output on stderr, suite reports on stdout.
+    Console,
+    /// Everything to the function, suite reports without color.
+    #[cfg_attr(
+        all(not(feature = "tui"), not(test)),
+        expect(dead_code, reason = "only the TUI uses it")
+    )]
+    To(&'s dyn Fn(&str)),
+}
+
+impl Out<'_> {
+    /// A line about a step.
+    fn line(&self, text: &str) {
+        match self {
+            Out::Console => eprintln!("{text}"),
+            Out::To(f) => f(text),
+        }
+    }
+
+    /// A command's output, as it came.
+    fn output(&self, text: &str) {
+        match self {
+            Out::Console => eprint!("{text}"),
+            Out::To(f) if !text.is_empty() => f(text),
+            Out::To(_) => {}
+        }
+    }
+
+    /// The report of a setup suite.
+    fn report(&self, report: &apitest::report::SuiteReport, color: bool) {
+        match self {
+            Out::Console => print!("{}", report.render_terminal(color)),
+            Out::To(f) => f(&report.render_terminal(false)),
+        }
+    }
+}
+
 /// [`open`], then cleans up after an aborted earlier run as `stale:` says and
 /// records this run. Setup itself has not run yet: see [`Session::setup`].
 ///
@@ -138,18 +179,37 @@ impl Session<'_> {
     /// with a `pause:` step in a run that does not ask runs no step: it
     /// fails with [`SetupSkipped`] under `skip`, else with the policy.
     pub(crate) async fn setup(&self, cfg: &RunConfig) -> Result<()> {
+        self.setup_to(cfg, &Out::Console).await
+    }
+
+    /// Whether [`Session::setup`] has steps to run: this run owns the
+    /// session and the project has any.
+    #[cfg_attr(
+        not(feature = "tui"),
+        expect(dead_code, reason = "only the TUI uses it")
+    )]
+    pub(crate) fn sets_up(&self) -> bool {
+        self.owns && !self.project.setup.is_empty()
+    }
+
+    /// [`Session::setup`] with its output going to `out`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::setup`].
+    pub(crate) async fn setup_to(&self, cfg: &RunConfig, out: &Out<'_>) -> Result<()> {
         if !self.owns {
             return Ok(());
         }
 
-        if let Some(e) = unasked(&self.project.setup, cfg) {
+        if let Some(e) = unasked(&self.project.setup, cfg, out) {
             return Err(e);
         }
 
         for step in &self.project.setup {
             let shown = cfg.redactor.redact(&step.to_string());
-            eprintln!("setup: {shown}");
-            self.run_step(step, cfg, "setup")
+            out.line(&format!("setup: {shown}"));
+            self.run_step(step, cfg, "setup", out)
                 .await
                 .with_context(|| format!("run setup: {shown}"))?;
         }
@@ -196,7 +256,7 @@ impl Session<'_> {
             }
 
             eprintln!("teardown: {shown}");
-            if let Err(e) = self.run_step(step, cfg, "teardown").await {
+            if let Err(e) = self.run_step(step, cfg, "teardown", &Out::Console).await {
                 let error = cfg.redactor.redact(&format!("{e:#}"));
                 eprintln!("teardown: {shown} failed: {error}");
                 ok = false;
@@ -227,24 +287,33 @@ impl Session<'_> {
 
     /// Runs one step of `phase` (`setup` or `teardown`): a shell command in
     /// the project directory, a suite file that must pass, or a pause.
-    async fn run_step(&self, step: &RunStep, cfg: &RunConfig, phase: &str) -> Result<()> {
+    async fn run_step(
+        &self,
+        step: &RunStep,
+        cfg: &RunConfig,
+        phase: &str,
+        out: &Out<'_>,
+    ) -> Result<()> {
         if let Some(text) = &step.pause {
-            pause(phase, text, cfg).await?;
+            pause(phase, text, cfg, out).await?;
         }
 
         if let Some(line) = &step.run {
-            let mut command = shell(line);
+            let mut command = tokio::process::Command::from(shell(line));
             command.current_dir(&self.project.root).envs(variables(cfg));
-            let out = tokio::task::spawn_blocking(move || command.output())
-                .await?
+            // Dropping the step (the TUI's second `q` during setup) stops the command.
+            let done = command
+                .kill_on_drop(true)
+                .output()
+                .await
                 .with_context(|| format!("starting `{line}`"))?;
             // After the step, not live: the output passes the redactor first.
-            for stream in [&out.stdout, &out.stderr] {
-                eprint!("{}", cfg.redactor.redact(&String::from_utf8_lossy(stream)));
+            for stream in [&done.stdout, &done.stderr] {
+                out.output(&cfg.redactor.redact(&String::from_utf8_lossy(stream)));
             }
 
-            if !out.status.success() {
-                bail!("`{line}` ended with {}", out.status);
+            if !done.status.success() {
+                bail!("`{line}` ended with {}", done.status);
             }
         }
 
@@ -260,7 +329,7 @@ impl Session<'_> {
             let file = self.project.resolve(file);
             for suite in load_suites(&file, &LoadOptions::default())? {
                 let report = run_suite(&suite, &cfg).await;
-                print!("{}", report.render_terminal(self.color));
+                out.report(&report, self.color);
                 if !report.passed() {
                     return Err(anyhow!("suite '{}' failed", suite.name));
                 }
@@ -278,7 +347,7 @@ impl Session<'_> {
 /// Call it only for a setup this run owns (after the `owns` check of
 /// [`Session::setup`]): a reused setup runs no step, so it must neither ask
 /// nor count as skipped.
-fn unasked(steps: &[RunStep], cfg: &RunConfig) -> Option<anyhow::Error> {
+fn unasked(steps: &[RunStep], cfg: &RunConfig, out: &Out<'_>) -> Option<anyhow::Error> {
     let policy = cfg.interactive;
     if policy == InteractivePolicy::Ask {
         return None;
@@ -288,7 +357,9 @@ fn unasked(steps: &[RunStep], cfg: &RunConfig) -> Option<anyhow::Error> {
     let step = cfg.redactor.redact(&step.to_string());
     let why = format!("`{step}` needs a person, and the run's interactive policy is `{policy}`");
     if policy == InteractivePolicy::Skip {
-        eprintln!("setup: interactive setup skipped, no test runs: {why}");
+        out.line(&format!(
+            "setup: interactive setup skipped, no test runs: {why}"
+        ));
         return Some(SetupSkipped(format!("interactive setup skipped: {why}")).into());
     }
 
@@ -303,7 +374,7 @@ fn unasked(steps: &[RunStep], cfg: &RunConfig) -> Option<anyhow::Error> {
 /// Fails when the person fails, with their redacted note, or aborts, which
 /// also cancels the run. Fails when the prompter fails, for example at the
 /// end of input.
-async fn pause(phase: &str, text: &str, cfg: &RunConfig) -> Result<()> {
+async fn pause(phase: &str, text: &str, cfg: &RunConfig, out: &Out<'_>) -> Result<()> {
     let redactor = &cfg.redactor;
     let prompt = Prompt {
         kind: PromptKind::Pause,
@@ -316,7 +387,7 @@ async fn pause(phase: &str, text: &str, cfg: &RunConfig) -> Result<()> {
     match cfg.prompter.ask(prompt).await.context("pause prompt")? {
         Verdict::Continue | Verdict::Answer(_) => Ok(()),
         Verdict::Skip => {
-            eprintln!("{phase}: pause skipped by a person, going on");
+            out.line(&format!("{phase}: pause skipped by a person, going on"));
             Ok(())
         }
         Verdict::Fail(None) => bail!("failed at a pause"),
@@ -478,6 +549,69 @@ mod tests {
         let (cfg, _) = cfg(InteractivePolicy::Ask, answers);
         let session = open(Some(project), false).unwrap().unwrap();
         (session.setup(&cfg).await, cfg)
+    }
+
+    /// `setup_to` hands step lines, command output and skipped pauses to
+    /// its function, masked, instead of printing them.
+    #[tokio::test]
+    async fn setup_output_goes_to_the_function() {
+        let dir = Dir::new("out");
+        let (cfg, _) = cfg(InteractivePolicy::Ask, vec![Verdict::Skip]);
+        cfg.redactor.secret("s3cr3t-word");
+        let project = ProjectConfig {
+            setup: vec![
+                RunStep {
+                    run: Some("echo said s3cr3t-word".into()),
+                    ..RunStep::default()
+                },
+                pause("plug in the reader"),
+            ],
+            ..project(&dir)
+        };
+        let session = open(Some(&project), false).unwrap().unwrap();
+        let said = Mutex::new(vec![]);
+        let say = |text: &str| said.lock().unwrap().push(text.trim().to_string());
+
+        session.setup_to(&cfg, &super::Out::To(&say)).await.unwrap();
+        assert_eq!(
+            *said.lock().unwrap(),
+            [
+                "setup: run: echo said ***",
+                "said ***",
+                "setup: pause: plug in the reader",
+                "setup: pause skipped by a person, going on",
+            ]
+        );
+    }
+
+    /// Dropping a setup whose command still runs kills the command, so
+    /// the TUI can stop a setup that hangs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_setup_kills_its_command() {
+        let dir = Dir::new("kill");
+        let (cfg, _) = cfg(InteractivePolicy::Ask, vec![]);
+        let project = ProjectConfig {
+            setup: vec![
+                log("start"),
+                RunStep {
+                    run: Some("sleep 0.3; echo end>>log.txt".into()),
+                    ..RunStep::default()
+                },
+            ],
+            ..project(&dir)
+        };
+        let session = open(Some(&project), false).unwrap().unwrap();
+        let said = |_: &str| {};
+
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            session.setup_to(&cfg, &super::Out::To(&said)),
+        )
+        .await;
+        assert!(ended.is_err(), "the setup should still run");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(dir.log(), ["start"]);
     }
 
     #[tokio::test]

@@ -21,12 +21,15 @@
 //! ```
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use ratatui::crossterm::event::Event as CtEvent;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use apitest::config::Regression;
@@ -59,7 +62,7 @@ const BATCH: usize = 512;
 const USE_RUN: &str = "use `apitest run` (add `--events ndjson` for live progress)";
 
 /// What `apitest tui` runs.
-pub(crate) struct Options {
+pub(crate) struct Options<'a> {
     /// The loaded suites.
     pub suites: Vec<Suite>,
     /// The run configuration. Its variables are checked here: if the check
@@ -94,6 +97,33 @@ pub(crate) struct Options {
     /// Runs Rust suites under cargo instead of [`Options::suites`]
     /// (`--cargo`): their test processes send their events back.
     pub cargo: Option<cargo::Cargo>,
+    /// The project's setup steps, which run once the screen is up and
+    /// before the first run; `None` when there are none to run.
+    pub setup: Option<SetupFn<'a>>,
+}
+
+/// Starts the project's setup steps with the UI's run configuration (its
+/// prompter asks in the UI) and a sender for their output.
+pub(crate) type SetupFn<'a> =
+    Box<dyn FnOnce(RunConfig, UnboundedSender<String>) -> SetupTask<'a> + 'a>;
+
+/// The setup steps in flight.
+pub(crate) type SetupTask<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+
+/// The setup steps while they run inside the UI, with their output.
+struct Setting<'a> {
+    /// The steps.
+    task: SetupTask<'a>,
+    /// What they print.
+    output: UnboundedReceiver<String>,
+}
+
+/// What the setup steps did next.
+enum SetupNews {
+    /// They printed this.
+    Output(String),
+    /// They ended.
+    Done(Result<()>),
 }
 
 /// Watch mode's inputs.
@@ -271,16 +301,29 @@ fn refusal(terminal: bool, agent: bool) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Fails without a terminal or under a coding agent ([`preflight`]), on a
-/// conflicting selection in `cfg`, or when the terminal fails.
-pub(crate) async fn run(opts: Options) -> Result<()> {
-    preflight()?;
+/// Fails on a conflicting selection in `cfg`, when the terminal fails, or
+/// with the setup steps' error. Callers check for a terminal first
+/// ([`preflight`]).
+pub(crate) async fn run(mut opts: Options<'_>) -> Result<()> {
     let mouse = opts.mouse;
+    let setup = opts.setup.take();
     let (mut app, mut runner, mut watching) = prepare(opts)?;
+    let setting = setup.map(|start| {
+        let (tx, output) = unbounded_channel();
+        Setting {
+            task: start(runner.cfg.clone(), tx),
+            output,
+        }
+    });
     let mut screen = Screen::enter(mouse)?;
-    let result = event_loop(&mut screen, &mut app, &mut runner, &mut watching).await;
+    let result = event_loop(&mut screen, &mut app, &mut runner, &mut watching, setting).await;
     app.call.cancel();
     screen.leave()?;
+    // The setup steps printed into the UI; the terminal keeps their output.
+    for line in &app.setup_log {
+        eprintln!("{line}");
+    }
+
     result
 }
 
@@ -289,7 +332,7 @@ pub(crate) async fn run(opts: Options) -> Result<()> {
 /// # Errors
 ///
 /// Fails on a conflicting selection in the configuration.
-fn prepare(opts: Options) -> Result<(App, Runner, Watching)> {
+fn prepare(opts: Options<'_>) -> Result<(App, Runner, Watching)> {
     let (base, cfg) = ready(opts.cfg)?;
     let mut app = App::new(base, opts.files);
     app.checked(env_tab::EnvTab::check(&cfg));
@@ -348,9 +391,13 @@ async fn event_loop(
     app: &mut App,
     runner: &mut Runner,
     watch: &mut Watching,
+    setting: Option<Setting<'_>>,
 ) -> Result<()> {
-    let first = app.rerun(app.base.clone());
-    let mut active = start(app, runner, first);
+    let mut steps = SetupSteps {
+        running: setting,
+        failed: None,
+    };
+    let mut active = steps.start(app, runner);
     let mut load: Option<ActiveLoad> = None;
     watch.follow(app);
     let mut tick = tokio::time::interval(TICK);
@@ -365,7 +412,15 @@ async fn event_loop(
                     Some(_) => Action::None,
                     None => bail!("the terminal's input ended"),
                 };
-                act(screen, app, runner, watch, action, &mut active, &mut load);
+                match action {
+                    Action::AbortSetup => steps.stop(app),
+                    action => act(screen, app, runner, watch, action, &mut active, &mut load),
+                }
+            }
+            news = steps.news() => {
+                if steps.on_news(app, news, &runner.cfg.redactor) {
+                    active = first_run(app, runner);
+                }
             }
             ended = next_call(app.call.task.as_mut()) => app.call.ended(ended),
             Some(asked) = runner.prompts.recv() => open_prompt(app, active.as_ref(), asked),
@@ -396,7 +451,13 @@ async fn event_loop(
         }
     }
 
-    Ok(())
+    steps.failed.map_or(Ok(()), Err)
+}
+
+/// Starts the first run of the selected tests, unless something keeps it.
+fn first_run(app: &mut App, runner: &mut Runner) -> Option<ActiveRun> {
+    let first = app.rerun(app.base.clone());
+    start(app, runner, first)
 }
 
 /// Sends `req` from the Call tab on a task of its own, under the current
@@ -405,6 +466,82 @@ fn send_call(runner: &Runner, req: call_tab::send::Request) -> JoinHandle<Outcom
     let contracts = runner.suites().iter().flat_map(|s| s.contracts.clone());
     let contracts = contracts.collect();
     tokio::spawn(call_tab::send::send(runner.cfg.clone(), contracts, req))
+}
+
+/// The project's setup steps inside the UI: while they run, and why they
+/// failed, which is the UI's result once it closed.
+struct SetupSteps<'a> {
+    /// The steps, while they run.
+    running: Option<Setting<'a>>,
+    /// Why they failed or were stopped.
+    failed: Option<anyhow::Error>,
+}
+
+impl SetupSteps<'_> {
+    /// Shows the steps as running, or without any starts the first run.
+    fn start(&self, app: &mut App, runner: &mut Runner) -> Option<ActiveRun> {
+        if self.running.is_none() {
+            return first_run(app, runner);
+        }
+
+        app.setting_up();
+        None
+    }
+
+    /// The next output or the end of the steps, output first; output sent
+    /// in the poll they ended in is still queued at the end. Never resolves
+    /// without steps running.
+    async fn news(&mut self) -> SetupNews {
+        let Some(s) = self.running.as_mut() else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            biased;
+            Some(text) = s.output.recv() => SetupNews::Output(text),
+            done = &mut s.task => SetupNews::Done(done),
+        }
+    }
+
+    /// Shows `news` of the steps. Returns whether they passed, so the
+    /// first run may start.
+    fn on_news(
+        &mut self,
+        app: &mut App,
+        news: SetupNews,
+        redactor: &apitest::redact::Redactor,
+    ) -> bool {
+        let done = match news {
+            SetupNews::Output(text) => {
+                app.setup_output(&text);
+                return false;
+            }
+            SetupNews::Done(done) => done,
+        };
+        // What the steps printed in the poll they ended in.
+        if let Some(mut s) = self.running.take() {
+            while let Ok(text) = s.output.try_recv() {
+                app.setup_output(&text);
+            }
+        }
+
+        match done {
+            Ok(()) => app.setup_done(Ok(())),
+            Err(e) => {
+                app.setup_done(Err(redactor.redact(&format!("{e:#}"))));
+                self.failed = Some(e);
+                false
+            }
+        }
+    }
+
+    /// The second `q` during setup: drops the steps, which kills a command
+    /// of theirs that still runs.
+    fn stop(&mut self, app: &mut App) {
+        if self.running.take().is_some() {
+            app.setup_done(Err("stopped by the person".into()));
+            self.failed = Some(anyhow::anyhow!("setup stopped by the person"));
+        }
+    }
 }
 
 /// The end of the call in flight; never resolves without one.
@@ -453,7 +590,8 @@ fn act(
     }
 
     match action {
-        Action::None => {}
+        // The event loop holds the setup steps and stops them itself.
+        Action::None | Action::AbortSetup => {}
         Action::Run(select) => *active = start(app, runner, Action::Run(select)),
         Action::UpdateLock(select) => {
             *active = Some(runner.start_locking(select));
@@ -765,7 +903,7 @@ mod tests {
 
     /// Options for `suites`, with `s` loaded from `s.rhai`, asking the
     /// person as `--interactive ask` would.
-    fn options(suites: Vec<Suite>) -> Options {
+    fn options(suites: Vec<Suite>) -> Options<'static> {
         let cfg = RunConfig {
             interactive: InteractivePolicy::Ask,
             ..RunConfig::default()
@@ -782,22 +920,240 @@ mod tests {
             load: LoadProfile::default(),
             mouse: true,
             cargo: None,
+            setup: None,
         }
     }
 
     /// Runs the event loop on `console` until it ends, or fails the test
     /// after 20 s with the last frame.
-    async fn drive(console: &mut Scripted, opts: Options) -> (App, Result<()>) {
+    async fn drive(console: &mut Scripted, opts: Options<'_>) -> (App, Result<()>) {
+        drive_with(console, opts, None).await
+    }
+
+    /// [`drive`] with the project's setup steps as `setting`.
+    async fn drive_with(
+        console: &mut Scripted,
+        opts: Options<'_>,
+        setting: Option<Setting<'_>>,
+    ) -> (App, Result<()>) {
         let (mut app, mut runner, mut watching) = prepare(opts).unwrap();
         watching.debounce = Debounce::new(Duration::from_millis(20));
         console.changes = Some(watching.watcher.tx.clone());
         let ended = tokio::time::timeout(
             Duration::from_secs(20),
-            event_loop(console, &mut app, &mut runner, &mut watching),
+            event_loop(console, &mut app, &mut runner, &mut watching, setting),
         )
         .await;
         let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
         (app, result)
+    }
+
+    /// Setup steps that print `seed` and take 100 ms, then mark `done`.
+    fn slow_setup(done: &Arc<AtomicUsize>) -> Setting<'static> {
+        let (tx, output) = unbounded_channel();
+        let done = Arc::clone(done);
+        Setting {
+            task: Box::pin(async move {
+                tx.send("setup: seed".into()).unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            output,
+        }
+    }
+
+    /// A suite whose one test fails unless the setup marked `done` first.
+    fn after_setup(done: &Arc<AtomicUsize>) -> Vec<Suite> {
+        let done = Arc::clone(done);
+        vec![Suite::new("p").test("t", move |_cx| {
+            let done = Arc::clone(&done);
+            async move {
+                anyhow::ensure!(done.load(Ordering::SeqCst) == 1, "ran before setup");
+                Ok(())
+            }
+        })]
+    }
+
+    /// The setup steps run with the screen up, their output in the status
+    /// line, and the first run starts once they passed.
+    #[tokio::test]
+    async fn setup_runs_inside_the_ui_before_the_first_run() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut console = Scripted::new(&[("run #1 · passed", key('q'))]);
+        let opts = options(after_setup(&done));
+        let (app, result) = drive_with(&mut console, opts, Some(slow_setup(&done))).await;
+        result.unwrap();
+
+        assert!(
+            console.frames[0].contains("setup: starting"),
+            "{}",
+            console.frames[0]
+        );
+        assert!(console.showed("setup: seed"));
+        assert_eq!(app.setup, app::Setup::Done);
+        assert_eq!(app.setup_log, ["setup: seed"]);
+    }
+
+    /// A failed setup shows why and starts no run, also when asked for one;
+    /// its error is the UI's result.
+    #[tokio::test]
+    async fn a_failed_setup_starts_no_run() {
+        let (tx, output) = unbounded_channel();
+        let setting = Setting {
+            task: Box::pin(async move {
+                tx.send("setup: ./seed.sh".into()).unwrap();
+                bail!("`./seed.sh` ended with exit status: 1")
+            }),
+            output,
+        };
+        let mut console = Scripted::new(&[
+            ("setup failed", key('a')),
+            ("setup failed, nothing runs", key('q')),
+        ]);
+        let (app, result) = drive_with(&mut console, options(suites()), Some(setting)).await;
+
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "`./seed.sh` ended with exit status: 1");
+        assert!(
+            console.showed("setup failed, nothing runs: `./seed.sh` ended with exit status: 1")
+        );
+        assert!(!console.showed("run #1"));
+        assert_eq!(app.setup_log, ["setup: ./seed.sh"]);
+    }
+
+    /// A project's real setup steps in the UI: a `pause:` between two
+    /// commands asks in the modal, and `Enter` lets the setup go on to the
+    /// first run.
+    #[tokio::test]
+    async fn a_setup_pause_asks_in_the_modal() {
+        use apitest::config::{ProjectConfig, RunStep};
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |line: &str| RunStep {
+            run: Some(line.into()),
+            ..RunStep::default()
+        };
+        let pause = RunStep {
+            pause: Some("connect the card".into()),
+            ..RunStep::default()
+        };
+        let project = ProjectConfig {
+            setup: vec![run("echo one>>log.txt"), pause, run("echo two>>log.txt")],
+            root: dir.path().to_path_buf(),
+            ..ProjectConfig::default()
+        };
+        let session = crate::lifecycle::open(Some(&project), false)
+            .unwrap()
+            .unwrap();
+        let opts = options(vec![Suite::new("p").test("t", |_cx| async { Ok(()) })]);
+        let (mut app, mut runner, mut watching) = prepare(opts).unwrap();
+        let (tx, output) = unbounded_channel();
+        let start = crate::tui::setup_job(&session).expect("the project sets up");
+        let setting = Setting {
+            task: start(runner.cfg.clone(), tx),
+            output,
+        };
+        // The modal's title: the step line names the pause before it opens.
+        let mut console = Scripted::new(&[
+            ("⏸ waiting for you", code(KeyCode::Enter)),
+            ("run #1 · passed", key('q')),
+        ]);
+
+        let ended = tokio::time::timeout(
+            Duration::from_secs(20),
+            event_loop(
+                &mut console,
+                &mut app,
+                &mut runner,
+                &mut watching,
+                Some(setting),
+            ),
+        )
+        .await;
+        let result = ended.unwrap_or_else(|_| panic!("stuck at:\n{:?}", console.frames.last()));
+        result.unwrap();
+
+        let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+        assert_eq!(log.split_whitespace().collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(app.setup, app::Setup::Done);
+    }
+
+    /// A second `q` during setup stops it: the steps are dropped, the UI
+    /// quits, and its result is the stop.
+    #[tokio::test]
+    async fn a_second_q_stops_a_setup_that_hangs() {
+        /// Counts its drop.
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let guard = Dropped(Arc::clone(&dropped));
+        let (tx, output) = unbounded_channel();
+        let setting = Setting {
+            task: Box::pin(async move {
+                let _guard = guard;
+                tx.send("setup: run: ./wait-for-db.sh".into()).unwrap();
+                std::future::pending().await
+            }),
+            output,
+        };
+        let mut console = Scripted::new(&[
+            ("wait-for-db", key('q')),
+            ("q again stops it", key('q')),
+            // Never shown: the loop must end without this key.
+            ("\u{0}", key('q')),
+        ]);
+        let opts = options(vec![Suite::new("p").test("t", |_cx| async { Ok(()) })]);
+        let (app, result) = drive_with(&mut console, opts, Some(setting)).await;
+
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "setup stopped by the person");
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(app.done());
+        assert!(!console.showed("run #1"));
+    }
+
+    /// `q` during setup waits for it to finish, then quits without a run.
+    #[tokio::test]
+    async fn quitting_during_setup_lets_it_finish() {
+        let done = Arc::new(AtomicUsize::new(0));
+        // The second cue never shows: the input stays open, as a terminal's does.
+        let mut console = Scripted::new(&[("setup: seed", key('q')), ("\u{0}", key('q'))]);
+        let opts = options(after_setup(&done));
+        let (_, result) = drive_with(&mut console, opts, Some(slow_setup(&done))).await;
+        result.unwrap();
+
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        assert!(console.showed("quitting once setup finished"));
+        assert!(!console.showed("run #1"));
+    }
+
+    /// `q` during a setup that then fails quits once it failed, with its
+    /// error as the result, without another key.
+    #[tokio::test]
+    async fn quitting_during_a_failing_setup_quits_once_it_failed() {
+        let (tx, output) = unbounded_channel();
+        let setting = Setting {
+            task: Box::pin(async move {
+                tx.send("setup: seed".into()).unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bail!("seed failed")
+            }),
+            output,
+        };
+        // The second cue never shows: the input stays open, as a terminal's does.
+        let mut console = Scripted::new(&[("setup: seed", key('q')), ("\u{0}", key('q'))]);
+        let opts = options(vec![Suite::new("p").test("t", |_cx| async { Ok(()) })]);
+        let (app, result) = drive_with(&mut console, opts, Some(setting)).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "seed failed");
+        assert!(app.done());
+        assert!(console.showed("quitting once setup finished"));
     }
 
     /// `--cargo` end to end, with this test binary's
@@ -840,7 +1196,7 @@ mod tests {
     /// Options for a `--cargo` run with this test binary's stand-in test
     /// `process` in cargo's place, history in `history` and the socket's
     /// directory in `sockets`.
-    fn cargo_options(process: &str, history: &Path, sockets: &Path) -> Options {
+    fn cargo_options(process: &str, history: &Path, sockets: &Path) -> Options<'static> {
         let process = cargo::tests::stand_in_cargo(process, cargo::tests::CARGO_TEST_LIST, sockets);
         Options {
             history: Some(history.to_path_buf()),
@@ -1220,11 +1576,12 @@ mod tests {
         assert_eq!(app.screen, app::Tab::Contracts);
     }
 
-    /// `q` while a test still runs waits for the run, then quits.
+    /// `q` while a test still runs stops the run, as `x` does, then quits
+    /// once it ended, without waiting for the test.
     #[tokio::test]
-    async fn q_during_a_run_quits_once_it_finished() {
+    async fn q_during_a_run_stops_it_then_quits() {
         let slow = Suite::new("slow").test("waits", |_cx| async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
             Ok(())
         });
         // The second cue never shows: the loop must end without that key.
@@ -1233,15 +1590,15 @@ mod tests {
         result.unwrap();
 
         assert!(app.done());
-        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
-        assert!(console.showed("quitting once the run finished"));
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Cancelled))));
+        assert!(console.showed("stopping the run to quit"));
     }
 
     /// Options for a load of suite `l` under `executor`, its tests not
     /// asking anyone: `steady` takes 5 ms, `ask` is interactive, and
     /// `slow` takes 10 ms with a VU fixture whose teardown counts in
     /// `torn_down`.
-    fn load_options(executor: Executor, torn_down: &Arc<AtomicUsize>) -> Options {
+    fn load_options(executor: Executor, torn_down: &Arc<AtomicUsize>) -> Options<'static> {
         let torn_down = torn_down.clone();
         let l = Suite::new("l")
             .fixture_with_teardown(
@@ -1520,7 +1877,7 @@ mod tests {
     /// an unreadable one with its reason; `b` pins the selected run and the
     /// header compares with it, `Enter` opens a run until `Esc`, and a
     /// second `b` unpins. Starting a run closes an opened one, so `q`
-    /// during it still waits for it.
+    /// during it stops that run, which is kept as cancelled.
     #[tokio::test]
     async fn the_runs_pane_pins_and_opens_runs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1556,7 +1913,7 @@ mod tests {
         result.unwrap();
 
         assert!(app.done());
-        assert!(matches!(app.run.ended, Some((_, RunOutcome::Passed))));
+        assert!(matches!(app.run.ended, Some((_, RunOutcome::Cancelled))));
         assert_eq!(app.run.number, 4);
         assert_eq!(history::run_files(&dir).unwrap().len(), 4);
         assert_eq!(history::pinned(&dir), None);
@@ -1570,7 +1927,7 @@ mod tests {
             "● #2",
             "▸ #2",
             "run #2 · passed · 1/1",
-            "quitting once the run finished",
+            "stopping the run to quit",
         ] {
             assert!(console.showed(shown), "never showed {shown:?}");
         }
@@ -1604,7 +1961,7 @@ mod tests {
         dir: &Path,
         suites: Vec<Suite>,
         reload: impl FnMut() -> Result<Loaded> + 'static,
-    ) -> Options {
+    ) -> Options<'static> {
         let Loaded {
             suites,
             cfg,
@@ -1627,6 +1984,7 @@ mod tests {
             load: LoadProfile::default(),
             mouse: true,
             cargo: None,
+            setup: None,
         }
     }
 
@@ -1881,7 +2239,7 @@ mod tests {
     /// Options for a suite that pins contract `hub` (`GET /echo`, `/slow`
     /// and `/teapot`, each documenting 200) on service `hub` at `url`, and
     /// an actor `admin` that sends [`TOKEN`] as a bearer token.
-    fn call_options(url: &str) -> Options {
+    fn call_options(url: &str) -> Options<'static> {
         let doc = contracts::tests::spec("1.0.0", &["echo", "slow", "teapot"]);
         let spec = apitest::contract::Spec::from_value(&doc, String::new()).unwrap();
         let hub = apitest::contract::Contract::from_spec("hub", spec);
