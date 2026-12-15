@@ -73,7 +73,7 @@ Test options:
 | Per-test setup, runs before the body inside the test scope | `setup: \|cx\| { .. }` | `setup: (cx) => { .. }` | `setup=f` |
 | Per-test teardown, runs after the body even if it failed | `teardown: \|cx\| { .. }` | `teardown: (cx) => { .. }` | `teardown=f` |
 
-- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a `resources` value that is neither a string nor a list, and a `timeout_ms` that is not a non-negative integer, and a test that is both `parallel` and `interactive` (in Python, registering such a test raises `ValueError`).
+- In Rhai and JavaScript an unknown option key is an error when the file is loaded. So is a value of the wrong type: a `parallel`, `serial` or `interactive` that is not a boolean, a `resources` value that is neither a string nor a list of strings, `tags` that are not a list of strings, and a `timeout_ms` that is not a non-negative integer. A test that is both `parallel` and `serial`, or both `parallel` and `interactive`, is an error too (in Python, registering such a test raises `ValueError`).
 - A callback that runs into its timeout is stopped. Requests it makes after that fail with `stopped: this callback timed out`.
 
 ### Suite hooks
