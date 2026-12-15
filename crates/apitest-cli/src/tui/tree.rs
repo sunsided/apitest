@@ -42,14 +42,15 @@ pub(crate) struct SuiteNode {
 /// Where a suite is, from its tests, setup and notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SuiteState {
-    /// Not run yet, or only queued.
+    /// Not run yet, only queued, or left unfinished by a stopped run with
+    /// nothing failed.
     Idle,
     /// A test of it waits or runs.
     Running,
     /// Its last run passed: every test passed or was skipped, and neither
     /// its setup nor a note failed.
     Passed,
-    /// Its setup, a test or a note failed, or a test was left unfinished.
+    /// Its setup, a test (a cleanup included) or a note failed.
     Failed,
 }
 
@@ -434,7 +435,7 @@ impl SuiteNode {
             SuiteState::Running
         } else if self.setup.is_some()
             || self.notes.iter().any(|n| n.bad)
-            || has(|s| matches!(s, Status::Failed | Status::Unfinished))
+            || has(|s| matches!(s, Status::Failed))
         {
             SuiteState::Failed
         } else if self.ms.is_some()
@@ -652,6 +653,11 @@ mod tests {
         assert_eq!(app.tree.suites[0].state(), SuiteState::Running);
         app.tree.end();
         assert_eq!(app.tree.suites[0].state(), SuiteState::Failed);
+        // A stopped run leaves tests unfinished; that alone is no failure.
+        app.tree.suites[0]
+            .tests
+            .retain(|t| t.status == Status::Unfinished);
+        assert_eq!(app.tree.suites[0].state(), SuiteState::Idle);
 
         let test = |name: &str, outcome: Outcome| TestReport {
             name: name.into(),
@@ -687,6 +693,16 @@ mod tests {
             &finished(vec![test("a", Outcome::failed(&anyhow::anyhow!("boom")))]),
             t0,
         );
+        let s = &tree.suites[0];
+        assert_eq!((s.state(), s.expanded), (SuiteState::Failed, true));
+
+        // A passed body with a failed cleanup fails, as `TestReport::passed` says.
+        tree.suites[0].tests.clear();
+        let cleanup = TestReport {
+            teardown_errors: vec!["drop: 503".into()],
+            ..test("a", Outcome::Passed)
+        };
+        tree.on_event(&finished(vec![cleanup]), t0);
         let s = &tree.suites[0];
         assert_eq!((s.state(), s.expanded), (SuiteState::Failed, true));
     }
