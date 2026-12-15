@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Outcome, RunSummary, StepReport, SuiteReport, TestReport, duration, esc};
+use super::{Outcome, RunSummary, Severity, StepReport, SuiteReport, TestReport, duration, esc};
 
 /// The stylesheet, inlined so the file needs nothing else.
 const STYLE: &str = "body{font:14px/1.45 system-ui,sans-serif;margin:2em auto;max-width:60em;padding:0 1em;color:#222}\
@@ -96,7 +96,7 @@ fn slowest_bars(h: &mut String, s: &RunSummary) {
 }
 
 /// Appends a suite as a `<details>` element, open if it failed, holding
-/// its setup error, tests and teardown errors.
+/// its setup error, breaking drift, notes, tests and teardown errors.
 fn suite_section(h: &mut String, s: &SuiteReport) {
     let (p, f, sk) = s.counts();
     let (mark, open) = if s.passed() {
@@ -123,6 +123,7 @@ fn suite_section(h: &mut String, s: &SuiteReport) {
         );
     }
 
+    drift_and_notes(h, s);
     for t in &s.tests {
         test_section(h, t);
     }
@@ -136,6 +137,35 @@ fn suite_section(h: &mut String, s: &SuiteReport) {
     }
 
     h.push_str("</details>\n");
+}
+
+/// Appends the breaking findings of each drift report as a list, then the
+/// suite's notes.
+fn drift_and_notes(h: &mut String, s: &SuiteReport) {
+    for d in s.drift.iter().filter(|d| d.is_breaking()) {
+        let _ = writeln!(
+            h,
+            "<p class=\"fail\">breaking contract drift: {}</p>\n<ul>",
+            esc(&d.label())
+        );
+        for f in d
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Breaking)
+        {
+            let _ = writeln!(
+                h,
+                "<li>{}</li>",
+                esc(&format!("{} @ {}: {}", f.operation, f.location, f.message))
+            );
+        }
+
+        h.push_str("</ul>\n");
+    }
+
+    for n in &s.notes {
+        let _ = writeln!(h, "<p class=\"ms\">{}</p>", esc(n));
+    }
 }
 
 /// Appends a test as a `<details>` element, open if it failed, with its
@@ -302,5 +332,24 @@ mod tests {
         assert!(!h.contains("Slowest tests") && h.contains("PASSED"), "{h}");
         let h = html_report(&[suite("a", vec![ok("t", 0.0)])], 0.0);
         assert!(h.contains("width:0.0%") && !h.contains("NaN"), "{h}");
+    }
+
+    /// Breaking drift findings and suite notes are shown, escaped; other
+    /// findings are not.
+    #[test]
+    fn shows_breaking_drift_and_notes() {
+        let mut s = suite("a", vec![ok("t", 1.0)]);
+        s.drift.push(crate::report::tests::breaking_drift());
+        s.notes.push("contract 'hub' has no <live> spec".into());
+        let h = html_report(&[s], 1.0);
+        assert!(
+            h.contains("<li>getInvoice @ response 200.total: property removed</li>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("contract &apos;hub&apos; has no &lt;live&gt; spec"),
+            "{h}"
+        );
+        assert!(!h.contains("format changed"), "{h}");
     }
 }

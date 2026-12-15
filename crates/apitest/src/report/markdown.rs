@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Outcome, RunSummary, SuiteReport, duration};
+use super::{Outcome, RunSummary, Severity, SuiteReport, duration};
 
 /// How many failures the Markdown summary lists, so a run with many keeps
 /// within GitHub's 65,536 characters per comment.
@@ -15,8 +15,9 @@ const MAX_FAILURES: usize = 50;
 const MAX_DETAIL_LINES: usize = 5;
 
 /// Renders suites as a Markdown summary: the run's figures as a table, the
-/// slowest tests as a table, and each failure with its message's first line
-/// and up to [`MAX_DETAIL_LINES`] more as a sub-list.
+/// slowest tests as a table, each failure with its message's first line
+/// and up to [`MAX_DETAIL_LINES`] more as a sub-list, then breaking drift
+/// findings and suite notes.
 ///
 /// `wall_ms` is the run's wall time, as for [`RunSummary::render`]. Names
 /// and messages are escaped so they cannot break a table or a list; the
@@ -34,6 +35,7 @@ pub fn markdown_report(suites: &[SuiteReport], wall_ms: f64) -> String {
     summary_table(&mut m, &summary, wall_ms);
     slowest_table(&mut m, &summary);
     failure_list(&mut m, suites);
+    drift_and_notes(&mut m, suites);
     m
 }
 
@@ -121,6 +123,45 @@ fn failure_list(m: &mut String, suites: &[SuiteReport]) {
         if rest.len() > MAX_DETAIL_LINES {
             let _ = writeln!(m, "  - and {} more", rest.len() - MAX_DETAIL_LINES);
         }
+    }
+
+    if items.len() > MAX_FAILURES {
+        let _ = writeln!(m, "- and {} more", items.len() - MAX_FAILURES);
+    }
+
+    m.push('\n');
+}
+
+/// Appends a list of the breaking drift findings and the suites' notes, one
+/// item each, nothing if there are none.
+fn drift_and_notes(m: &mut String, suites: &[SuiteReport]) {
+    let mut items = vec![];
+    for s in suites {
+        for d in &s.drift {
+            let name = format!("{}::[contract] {}", s.suite, d.label());
+            items.extend(
+                d.findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::Breaking)
+                    .map(|f| {
+                        (
+                            name.clone(),
+                            format!("{} @ {}: {}", f.operation, f.location, f.message),
+                        )
+                    }),
+            );
+        }
+
+        items.extend(s.notes.iter().map(|n| (s.suite.clone(), n.clone())));
+    }
+
+    if items.is_empty() {
+        return;
+    }
+
+    m.push_str("### Contract drift and notes\n\n");
+    for (name, text) in items.iter().take(MAX_FAILURES) {
+        let _ = writeln!(m, "- **{}**: {}", md(name), md(text));
     }
 
     if items.len() > MAX_FAILURES {
@@ -317,5 +358,24 @@ mod tests {
             m.contains("| 1 | a::t | 3 ms |") && !m.contains("Failures"),
             "{m}"
         );
+    }
+
+    /// Breaking drift findings and suite notes are listed, escaped; other
+    /// findings are not.
+    #[test]
+    fn lists_breaking_drift_and_notes() {
+        let mut s = suite("a", vec![ok("t", 1.0)]);
+        s.drift.push(crate::report::tests::breaking_drift());
+        s.notes.push("contract 'hub' has no <live> spec".into());
+        let m = markdown_report(&[s], 1.0);
+        assert!(
+            m.contains("- **a::\\[contract\\] billing**: getInvoice @\u{2060} response 200.total: property removed\n"),
+            "{m}"
+        );
+        assert!(
+            m.contains("- **a**: contract 'hub' has no \\<live\\> spec\n"),
+            "{m}"
+        );
+        assert!(!m.contains("format changed"), "{m}");
     }
 }

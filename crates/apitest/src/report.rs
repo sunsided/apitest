@@ -676,7 +676,7 @@ impl<'a> SuiteCases<'a> {
         let mut cases: Vec<String> = suite
             .drift
             .iter()
-            .map(|d| contract_case(&suite.suite, d))
+            .map(|d| contract_case(&suite.suite, d, drift_failed(suite)))
             .collect();
         if let Some(e) = &suite.setup_error {
             cases.push(format!(
@@ -751,15 +751,24 @@ pub fn junit_xml(suites: &[SuiteReport]) -> String {
     x
 }
 
+/// Whether the drift check failed `suite`: its setup error is the one
+/// [`crate::runner::drift_failure`] makes of its drift. With the drift check
+/// off, breaking drift leaves no setup error, or a different one.
+fn drift_failed(suite: &SuiteReport) -> bool {
+    suite.setup_error.is_some() && suite.setup_error == crate::runner::drift_failure(&suite.drift)
+}
+
 /// The `[contract] <name>` case: a `<failure>` listing breaking findings if the
-/// drift is breaking, other findings as `<system-out>`.
-fn contract_case(suite: &str, d: &DriftReport) -> String {
+/// drift is breaking and `failed` the suite, other findings (all of them when
+/// it did not fail the suite) as `<system-out>`.
+fn contract_case(suite: &str, d: &DriftReport, failed: bool) -> String {
     let mut c = format!(
         "    <testcase classname=\"{}\" name=\"[contract] {}\" time=\"0\">\n",
         esc(suite),
         esc(&d.label())
     );
-    if d.is_breaking() {
+    let fails = failed && d.is_breaking();
+    if fails {
         let body: Vec<String> = d
             .findings
             .iter()
@@ -779,7 +788,7 @@ fn contract_case(suite: &str, d: &DriftReport) -> String {
     let other: Vec<String> = d
         .findings
         .iter()
-        .filter(|f| f.severity != Severity::Breaking)
+        .filter(|f| !fails || f.severity != Severity::Breaking)
         .map(|f| {
             format!(
                 "{:?} {} @ {}: {}",
@@ -870,8 +879,9 @@ fn indent(text: &str, by: &str) -> String {
         .join("\n")
 }
 
-/// Escapes `s` for XML text and attribute values, dropping control characters
-/// XML 1.0 forbids (everything below U+0020 except tab, newline and carriage return).
+/// Escapes `s` for XML text and attribute values, dropping the characters
+/// XML 1.0 forbids: control characters below U+0020 except tab, newline and
+/// carriage return, and the noncharacters U+FFFE and U+FFFF.
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -883,6 +893,7 @@ fn esc(s: &str) -> String {
             '\'' => o.push_str("&apos;"),
             // XML 1.0 forbids most control characters.
             c if (c as u32) < 0x20 && !matches!(c, '\n' | '\r' | '\t') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c => o.push(c),
         }
     }
@@ -925,6 +936,61 @@ mod tests {
             duration_ms: 0.0,
             not_run: false,
         }
+    }
+
+    /// A drift report of contract `billing` against the live spec with one
+    /// breaking finding and one warning.
+    pub(super) fn breaking_drift() -> DriftReport {
+        let finding = |severity, message: &str| crate::contract::Finding {
+            severity,
+            operation: "getInvoice".into(),
+            location: "response 200.total".into(),
+            message: message.into(),
+        };
+        DriftReport {
+            contract: "billing".into(),
+            target: crate::contract::LIVE.into(),
+            pinned_version: "1".into(),
+            live_version: "2".into(),
+            source: "live".into(),
+            scope: "all".into(),
+            findings: vec![
+                finding(Severity::Breaking, "property removed"),
+                finding(Severity::Warning, "format changed"),
+            ],
+        }
+    }
+
+    /// Breaking drift is a `<failure>` only when it failed the suite; with
+    /// the drift check off it is reported as output, and the suite passes.
+    #[test]
+    fn breaking_drift_fails_junit_only_when_it_failed_the_suite() {
+        let mut unchecked = suite("a", vec![ok("t", 1.0)]);
+        unchecked.drift.push(breaking_drift());
+        let xml = junit_xml(std::slice::from_ref(&unchecked));
+        assert!(!xml.contains("<failure"), "{xml}");
+        assert!(
+            xml.contains("getInvoice @ response 200.total: property removed"),
+            "{xml}"
+        );
+
+        let mut failed = unchecked.clone();
+        failed.set_setup_error(&anyhow::anyhow!(
+            crate::runner::drift_failure(&failed.drift).unwrap()
+        ));
+        let xml = junit_xml(&[failed]);
+        assert!(xml.contains("<failure type=\"ContractDrift\""), "{xml}");
+
+        let mut other = unchecked;
+        other.set_setup_error(&anyhow::anyhow!("fixture db failed"));
+        let xml = junit_xml(&[other]);
+        assert!(!xml.contains("ContractDrift"), "{xml}");
+    }
+
+    /// The noncharacters U+FFFE and U+FFFF are not XML 1.0 and are dropped.
+    #[test]
+    fn xml_escape_drops_noncharacters() {
+        assert_eq!(esc("a\u{FFFE}b\u{FFFF}c\u{1}<"), "abc&lt;");
     }
 
     /// The summary of `suites`.
