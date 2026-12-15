@@ -18,7 +18,7 @@ use crate::tui::app::App;
 use crate::tui::baseline::{Counter, Key};
 use crate::tui::run_tab::Focus;
 use crate::tui::timings::View;
-use crate::tui::tree::{Failure, Row, Status, SuiteNode, TestNode};
+use crate::tui::tree::{Failure, Row, Status, SuiteNode, SuiteState, TestNode};
 
 /// Spinner frames for running tests.
 pub(super) const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -65,7 +65,7 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
     let mut at = 0;
     for (i, r) in app.tree.rows(&app.tab.filter).into_iter().enumerate() {
         let mut line = match r {
-            Row::Suite(s) => suite_line(&app.tree.suites[s], width),
+            Row::Suite(s) => suite_line(app, &app.tree.suites[s], width, now),
             Row::Test(s, t) => test_line(app, &app.tree.suites[s].tests[t], width, now),
         };
         if Some(r) == row {
@@ -111,8 +111,9 @@ fn draw_tree(f: &mut Frame, area: Rect, app: &App, row: Option<Row>, now: Instan
     f.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), area);
 }
 
-/// `▾ billing      6/7  4.1 s`.
-fn suite_line(s: &SuiteNode, width: usize) -> Line<'static> {
+/// `▸ ✓ billing      7/7  4.1 s`: green once it passed, red once it
+/// failed, a spinner while it runs.
+fn suite_line(app: &App, s: &SuiteNode, width: usize, now: Instant) -> Line<'static> {
     let fold = if s.expanded { '▾' } else { '▸' };
     let passed = s
         .tests
@@ -129,12 +130,23 @@ fn suite_line(s: &SuiteNode, width: usize) -> Line<'static> {
         right.push_str(&duration(ms));
     }
 
-    let name = if s.setup.is_some() {
-        Span::styled(format!("{fold} ✗ {}", s.name), Style::new().red())
-    } else {
-        Span::raw(format!("{fold} {}", s.name))
+    let name = match s.state() {
+        SuiteState::Running => {
+            right = format!("running · {right}");
+            let mark = spinner(app.tree.ms_at(now));
+            Span::styled(format!("{fold} {mark} {}", s.name), Style::new().cyan())
+        }
+        SuiteState::Passed => Span::styled(format!("{fold} ✓ {}", s.name), Style::new().green()),
+        SuiteState::Failed => Span::styled(format!("{fold} ✗ {}", s.name), Style::new().red()),
+        SuiteState::Idle => Span::raw(format!("{fold} {}", s.name)),
     };
     padded(name, &right, width)
+}
+
+/// The spinner frame `ms` into something, one frame per tenth of a second.
+fn spinner(ms: f64) -> char {
+    let tenths = Duration::from_secs_f64(ms.max(0.0) / 1000.0).as_millis() / 100;
+    SPINNER[usize::try_from(tenths % 10).unwrap_or(0)]
 }
 
 /// The `[contract]` and `[teardown]` lines under a suite.
@@ -168,10 +180,8 @@ fn test_line(app: &App, t: &TestNode, width: usize, now: Instant) -> Line<'stati
         }
         Status::Running => {
             let ms = tree.ms_at(now) - t.began_at.unwrap_or(0.0);
-            let tenths = Duration::from_secs_f64(ms.max(0.0) / 1000.0).as_millis() / 100;
-            let frame = usize::try_from(tenths % 10).unwrap_or(0);
             (
-                SPINNER[frame],
+                spinner(ms),
                 Style::new().cyan(),
                 format!("{}…", duration(ms)),
             )

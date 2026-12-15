@@ -371,7 +371,7 @@ pub(crate) mod tests {
     const SAMPLE: &str = r"
  apitest  [Run]  Call   Contracts   Load   Env            run #1 · running · 2/4 · 1 failed · 2.5 s
 ┌ Suites ───────────────────────────────────┐┌ billing::create_invoice ────────────────────────────┐
-│▾ billing                               1/4││  ✗ create_invoice  1.92 s                           │
+│▾ ⠴ billing                   running · 1/4││  ✗ create_invoice  1.92 s                           │
 │  ✓ list_invoices                    212 ms││Steps                                                │
 │  ✗ create_invoice                   1.92 s││  ✓ create draft  240 ms                             │
 │  ⠹ void_invoice                    250 ms…││  ✗ finalize  1.49 s                                 │

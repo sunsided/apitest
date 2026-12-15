@@ -367,7 +367,7 @@ mod tests {
         let mut app = sample::app(Instant::now());
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let screen = draw(&app, 100, 24);
-        let suite = find(&screen, "▾ billing");
+        let suite = find(&screen, "billing                   running");
         app.on_mouse(click(suite));
         assert_eq!(app.tab.focus, Focus::Tree);
         assert_eq!(app.tree.rows("").len(), 5);

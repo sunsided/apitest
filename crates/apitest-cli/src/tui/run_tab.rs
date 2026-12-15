@@ -66,8 +66,14 @@ impl RunTab {
     /// The selected row, if it is visible, else the first visible row.
     pub(crate) fn current(&self, tree: &Tree) -> Option<Row> {
         let rows = tree.rows(&self.filter);
+        // A test of a suite that folded keeps its suite selected.
+        let shown = |r: Row| match r {
+            r if rows.contains(&r) => Some(r),
+            Row::Test(s, _) => Some(Row::Suite(s)).filter(|r| rows.contains(r)),
+            Row::Suite(_) => None,
+        };
         self.selected
-            .filter(|r| rows.contains(r))
+            .and_then(shown)
             .or_else(|| rows.first().copied())
     }
 
@@ -234,6 +240,21 @@ mod tests {
     /// A key without a character.
     fn code(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    /// A selected test whose suite folds leaves its suite selected, so `r`
+    /// then reruns that suite.
+    #[test]
+    fn a_folded_suite_keeps_the_selection_on_it() {
+        let mut app = sample::app(Instant::now());
+        let (tab, tree) = (&mut app.tab, &mut app.tree);
+        tab.on_key(key('j'), tree);
+        tab.on_key(key('j'), tree);
+        assert_eq!(tab.current(tree), Some(Row::Test(0, 1)));
+
+        tree.suites[0].expanded = false;
+        assert_eq!(tab.current(tree), Some(Row::Suite(0)));
+        assert_eq!(tab.on_key(key('r'), tree), exact(&TESTS));
     }
 
     #[test]
