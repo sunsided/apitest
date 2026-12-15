@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/sunsided/apitest/compare/v0.2.5...v0.2.6) - 2026-12-15
+
+### Changed
+
+- Show suite state in the TUI tree and fold passed suites ([#244](https://github.com/sunsided/apitest/pull/244))
+- *(tui)* q during a setup that then fails quits once it failed
+- *(tui)* a stopped run leaves its suite unmarked, not failed
+- *(tui)* let a second q stop a setup that hangs
+- *(tui)* cue the setup pause on the modal, assert the failure notice
+- *(tui)* show suite state in the tree and fold passed suites
+- *(tui)* stop the run on q, and keep a failed setup's exit code
+- *(tui)* run the project's setup steps inside the UI
+
 ## [0.2.5](https://github.com/sunsided/apitest/compare/v0.2.4...v0.2.5) - 2026-12-14
 
 ### Added
