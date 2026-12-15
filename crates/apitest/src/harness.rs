@@ -1028,13 +1028,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        // A directory where `Lockfile::save` writes its temporary file: the
-        // write fails on every platform, while the lockfile itself, which the
-        // suite setup reads, is just missing.
+        // A lockfile in a missing directory: the suite setup reads it as
+        // absent, and its write fails on every platform.
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("apitest-harness-lock-dir-{pid}"));
-        let path = dir.join("apitest.lock");
-        std::fs::create_dir_all(dir.join(format!("apitest.tmp{pid}"))).unwrap();
+        let path = dir.join("missing").join("apitest.lock");
+        std::fs::create_dir_all(&dir).unwrap();
         let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../demo/specs/billing-1.0.yaml");
         let suites = [

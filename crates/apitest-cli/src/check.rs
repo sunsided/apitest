@@ -219,9 +219,12 @@ fn edit_distance(a: &str, b: &str) -> usize {
 ///
 /// # Errors
 ///
-/// Fails when the lockfile is missing or unreadable, `contract` names no
-/// entry, a spec file cannot be read, or the lockfile cannot be written.
+/// Fails when the lockfile cannot be locked against concurrent updates, is
+/// missing or unreadable, `contract` names no entry, a spec file cannot be
+/// read, or the lockfile cannot be written.
 pub(crate) fn pin(lockfile: &Path, contract: Option<&str>, prune: bool) -> Result<bool> {
+    // A test run that updates the lockfile at the same time waits its turn.
+    let _turn = Lockfile::turn(lockfile).context("locking the lockfile update")?;
     let mut lock = Lockfile::load(lockfile)?.ok_or_else(|| {
         anyhow!(
             "no lockfile at {} (a test run with --update-lock creates it)",

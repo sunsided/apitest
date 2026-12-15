@@ -219,10 +219,8 @@ impl RunDir {
     pub fn write(&self, state: &State) -> Result<()> {
         self.create()?;
         let path = self.state_file();
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string_pretty(state)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
+        crate::atomic::replace(&path, serde_json::to_string_pretty(state)?.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Removes the state file: nothing is set up any more. A missing file is

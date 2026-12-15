@@ -198,7 +198,7 @@ fn write(path: &Path, store: &Store) -> Result<()> {
         std::fs::File::create(path).with_context(context)?;
     }
 
-    crate::atomic::replace(path, json.as_bytes()).with_context(context)
+    apitest::atomic::replace(path, json.as_bytes()).with_context(context)
 }
 
 /// `apitest trust`: lists, records or revokes the trust of the project's

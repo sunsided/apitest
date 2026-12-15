@@ -8,7 +8,6 @@
 
 #![forbid(unsafe_code)]
 
-mod atomic;
 mod call;
 #[cfg(feature = "tui")]
 mod cargo_apitest;

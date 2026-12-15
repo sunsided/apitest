@@ -69,7 +69,7 @@ pub(crate) fn save(
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let name = unique_name(&text, &format!("{} {}", req.method, req.path));
     let added = add(lang, &text, suite, &name, req, (status, bound))?;
-    crate::atomic::replace(path, added.as_bytes())
+    apitest::atomic::replace(path, added.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(name)
 }

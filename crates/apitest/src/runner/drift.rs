@@ -361,12 +361,12 @@ fn read_cached_drift(file: &Path) -> Option<DriftReport> {
 ///
 /// Fails only if the report cannot be serialized.
 fn write_cached_drift(file: &Path, report: &DriftReport) -> Result<()> {
-    // Write-then-rename so concurrent processes never read a partial file.
-    let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, serde_json::to_vec(report)?).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    }
+    let bytes = serde_json::to_vec(report)?;
+    // Replaced whole, so concurrent processes never read a partial file.
+    // An I/O error only costs a later cache miss.
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))
+        .and_then(|()| crate::atomic::replace(file, &bytes))
+        .ok();
 
     Ok(())
 }
