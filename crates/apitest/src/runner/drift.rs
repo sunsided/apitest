@@ -155,14 +155,19 @@ impl RunConfig {
 ///
 /// Fails if the target selection is invalid, the lockfile cannot be read or
 /// parsed, a contract's service is unknown, a compared spec cannot be read,
-/// fetched or parsed, or a result cannot be serialized for the cache.
+/// fetched or parsed, or a result cannot be serialized for the cache. A live
+/// spec that takes longer than [`RunConfig::hook_timeout`] to fetch fails too.
 pub async fn check_drift(contracts: &[Arc<Contract>], cfg: &RunConfig) -> Result<Vec<DriftReport>> {
     let targets = cfg.selected_drift_targets()?;
     let lock = match &cfg.lockfile {
         Some(p) => Lockfile::load(p)?,
         None => None,
     };
-    let http = reqwest::Client::new();
+    // Without a timeout, a host that never answers would hang the run.
+    let http = reqwest::Client::builder()
+        .timeout(cfg.hook_timeout)
+        .build()
+        .context("building the HTTP client for live specs")?;
 
     let mut out = vec![];
     for c in contracts {
@@ -250,10 +255,13 @@ async fn pair_drift(
     }
 
     let loaded = match (pair.source, file_bytes) {
-        (SpecSource::File(p), Some(raw)) => {
-            parse_spec_file(p, &raw).map(|s| (s, p.display().to_string()))
+        // `read_spec_file` read every file source, so `raw` is `Some`.
+        (SpecSource::File(p), raw) => parse_spec_file(p, raw.as_deref().unwrap_or_default())
+            .map(|s| (s, p.display().to_string())),
+        (SpecSource::Url(url), _) => fetch_spec(url, http).await,
+        (SpecSource::Document(doc), _) => {
+            Spec::from_value(doc, String::new()).map(|s| (s, "in-process document".to_string()))
         }
-        (source, _) => fetch_spec(source, http).await,
     };
     let (spec, shown) = loaded.with_context(what)?;
 
@@ -291,31 +299,23 @@ fn parse_spec_file(path: &Path, raw: &[u8]) -> Result<Spec> {
         .with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Loads a compared spec and describes where it came from.
+/// Fetches the spec at `url` and returns it with `url` as where it came from.
 ///
 /// # Errors
 ///
-/// Fails if the request fails or returns an error status, the file cannot be
-/// read, or the document is not a valid spec.
-async fn fetch_spec(source: &SpecSource, http: &reqwest::Client) -> Result<(Spec, String)> {
-    match source {
-        SpecSource::Document(doc) => Ok((
-            Spec::from_value(doc, String::new())?,
-            "in-process document".to_string(),
-        )),
-        SpecSource::File(p) => Ok((Spec::from_file(p)?, p.display().to_string())),
-        SpecSource::Url(url) => {
-            let resp = http
-                .get(url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .with_context(|| format!("fetching {url}"))?;
-            let bytes = resp.bytes().await?;
-            let ext = is_yaml_url(url).then_some("yaml");
-            Ok((Spec::from_bytes(&bytes, ext)?, url.clone()))
-        }
-    }
+/// Fails if the request fails, times out or returns an error status, or the
+/// document is not a valid spec.
+async fn fetch_spec(url: &str, http: &reqwest::Client) -> Result<(Spec, String)> {
+    let fetching = || format!("fetching {url}");
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(fetching)?;
+    let bytes = resp.bytes().await.with_context(fetching)?;
+    let ext = is_yaml_url(url).then_some("yaml");
+    Ok((Spec::from_bytes(&bytes, ext)?, url.to_string()))
 }
 
 /// The used surface to check, from the lockfile if its pin matches the contract's.
@@ -548,5 +548,30 @@ mod tests {
     fn yaml_urls_ignore_query_and_fragment() {
         assert!(is_yaml_url("https://x.test/openapi.yaml?v=2#top"));
         assert!(!is_yaml_url("https://x.test/openapi.json?f=a.yaml"));
+    }
+
+    /// A live spec host that accepts but never answers fails the check after
+    /// [`RunConfig::hook_timeout`] instead of hanging the run.
+    #[tokio::test]
+    async fn a_live_spec_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/openapi.json", listener.local_addr().unwrap());
+        let doc = serde_json::json!({ "info": { "version": "1" }, "paths": {} });
+        let c =
+            Contract::from_spec("t", Spec::from_value(&doc, String::new()).unwrap()).live_spec(url);
+        let cfg = RunConfig {
+            hook_timeout: std::time::Duration::from_millis(200),
+            ..RunConfig::default()
+        };
+
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            check_drift(&[Arc::new(c)], &cfg),
+        )
+        .await
+        .expect("the drift check ends on its own");
+        drop(listener);
+        let err = checked.unwrap_err();
+        assert!(format!("{err:#}").contains("fetching http://"), "{err:#}");
     }
 }
