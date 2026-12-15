@@ -1133,6 +1133,29 @@ mod tests {
         assert!(!console.showed("run #1"));
     }
 
+    /// `q` during a setup that then fails quits once it failed, with its
+    /// error as the result, without another key.
+    #[tokio::test]
+    async fn quitting_during_a_failing_setup_quits_once_it_failed() {
+        let (tx, output) = unbounded_channel();
+        let setting = Setting {
+            task: Box::pin(async move {
+                tx.send("setup: seed".into()).unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bail!("seed failed")
+            }),
+            output,
+        };
+        // The second cue never shows: the input stays open, as a terminal's does.
+        let mut console = Scripted::new(&[("setup: seed", key('q')), ("\u{0}", key('q'))]);
+        let opts = options(vec![Suite::new("p").test("t", |_cx| async { Ok(()) })]);
+        let (app, result) = drive_with(&mut console, opts, Some(setting)).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "seed failed");
+        assert!(app.done());
+        assert!(console.showed("quitting once setup finished"));
+    }
+
     /// `--cargo` end to end, with this test binary's
     /// [`cargo::tests::TEST_PROCESS`] in cargo's place: the run binds,
     /// spawns it, takes its token and events, shows its tests, and writes
