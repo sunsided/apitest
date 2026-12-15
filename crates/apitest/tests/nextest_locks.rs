@@ -107,6 +107,28 @@ async fn db_writer_2() -> Result<()> {
     .await
 }
 
+/// A fixture with a raw identifier as its name; it is injected as `match`.
+#[apitest::fixture]
+#[expect(
+    clippy::unused_async,
+    reason = "the attribute takes async functions only"
+)]
+async fn r#match() -> Result<String> {
+    Ok("raw".to_string())
+}
+
+/// A test with a raw identifier as its name gets the fixture `match`.
+#[apitest::test(parallel)]
+#[expect(
+    clippy::unused_async,
+    reason = "the attribute takes async functions only"
+)]
+async fn r#type(r#match: String) -> Result<()> {
+    let got = r#match;
+    ensure!(got == "raw", "fixture `match` gave {got:?}");
+    Ok(())
+}
+
 /// Runs the registered tests with up to eight in parallel; no service is contacted.
 fn main() {
     apitest::harness::main(|| async {
