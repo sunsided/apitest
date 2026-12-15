@@ -981,6 +981,9 @@ mod tests {
 
         let err = result.unwrap_err().to_string();
         assert_eq!(err, "`./seed.sh` ended with exit status: 1");
+        assert!(
+            console.showed("setup failed, nothing runs: `./seed.sh` ended with exit status: 1")
+        );
         assert!(!console.showed("run #1"));
         assert_eq!(app.setup_log, ["setup: ./seed.sh"]);
     }
@@ -1023,8 +1026,9 @@ mod tests {
             }),
             output,
         };
+        // The modal's title: the step line names the pause before it opens.
         let mut console = Scripted::new(&[
-            ("connect the card", code(KeyCode::Enter)),
+            ("⏸ waiting for you", code(KeyCode::Enter)),
             ("run #1 · passed", key('q')),
         ]);
 
