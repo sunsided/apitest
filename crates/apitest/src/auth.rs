@@ -20,7 +20,6 @@
 //! service answers `401` (e.g. because a test revoked the token).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::context::Ctx;
+use crate::digest::{base64, hex};
 use crate::http::{Request, Response};
+use crate::redact::Redactor;
 
 /// How an actor authenticates.
 ///
@@ -546,29 +547,6 @@ pub(crate) fn interpolate_with(
     Ok(out)
 }
 
-/// Standard base64 (RFC 4648 §4) with `=` padding.
-pub(crate) fn base64(input: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(T[(n >> shift & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-
-    out
-}
-
 /// An acquired credential header and when to stop reusing it.
 #[derive(Clone)]
 struct Cached {
@@ -591,14 +569,7 @@ fn cache() -> &'static Mutex<HashMap<String, Slot>> {
 /// First 8 bytes of SHA-256 as 16 hex digits: keeps secrets out of cache keys.
 pub(crate) fn digest(s: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(s.as_bytes())
-        .iter()
-        .take(8)
-        .fold(String::with_capacity(16), |mut out, b| {
-            // Writing to a String cannot fail.
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+    hex(&Sha256::digest(s.as_bytes())[..8])
 }
 
 /// The header an [`Auth`] produces for a request. Dynamic credentials are cached;
@@ -838,7 +809,7 @@ async fn run_ensure(cx: &Ctx, actor: &str, service: &str, ensure: &Ensure) -> Re
     let resp = Request::raw(Some(cx.clone()), &ensure.method, &path)
         .opts(opts)
         .await?;
-    ensure_success(resp).map(drop)
+    ensure_success(resp, &cx.config().redactor).map(drop)
 }
 
 /// `value` with `${NAME}` resolved in every string.
@@ -1007,7 +978,7 @@ async fn login(
             answer_challenge(cx, service, flow, mfa, &id).await?,
             &mfa.token,
         ),
-        None => (ensure_success(resp)?, &flow.token),
+        None => (ensure_success(resp, &cx.config().redactor)?, &flow.token),
     };
 
     let token: String = resp
@@ -1044,7 +1015,7 @@ async fn answer_challenge(
     let code = json!(fresh_totp(&mfa.secret).await?);
     let body = substitute(&mfa.body, &[("{challenge_id}", id), ("{code}", &code)]);
     let req = Request::raw(Some(cx.clone()), "POST", &mfa.path).service(service);
-    ensure_success(send(req, body, flow.form).await?)
+    ensure_success(send(req, body, flow.form).await?, &cx.config().redactor)
         .with_context(|| format!("second factor at {}", mfa.path))
 }
 
@@ -1130,13 +1101,15 @@ fn form_fields(body: &Value) -> Vec<(String, String)> {
 }
 
 /// Passes 2xx responses through; anything else fails with the status and the
-/// first 300 characters of the body.
-fn ensure_success(resp: Response) -> Result<Response> {
+/// first 300 characters of the body, masked with `redactor` before the cut so
+/// no part of a secret stays.
+fn ensure_success(resp: Response, redactor: &Redactor) -> Result<Response> {
     if !(200..300).contains(&resp.status) {
+        let body = redactor.redact(&resp.text);
         bail!(
             "status {}: {}",
             resp.status,
-            resp.text.chars().take(300).collect::<String>()
+            body.chars().take(300).collect::<String>()
         );
     }
 
@@ -1166,7 +1139,7 @@ async fn client_credentials(cx: &Ctx, c: &ClientCredentials) -> Result<Cached> {
         req = req.header(&name, value);
     }
 
-    let resp = ensure_success(req.await?)?;
+    let resp = ensure_success(req.await?, &cx.config().redactor)?;
     // Not `get`'s own error: it quotes the body, which may hold the token.
     let token: String = resp
         .get("/access_token")
@@ -1208,6 +1181,27 @@ mod tests {
             base64(b"Aladdin:open sesame"),
             "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
         );
+    }
+
+    /// A secret that crosses the cut of a failed login's body is masked
+    /// whole, not left half shown.
+    #[test]
+    fn a_failed_login_masks_before_it_cuts_the_body() {
+        let redactor = Redactor::default();
+        redactor.secret("SECRET-ACROSS-THE-CUT");
+        let resp = Response {
+            status: 401,
+            text: format!("{}SECRET-ACROSS-THE-CUT", "x".repeat(290)),
+            headers: BTreeMap::new(),
+            body: Value::Null,
+            bytes: bytes::Bytes::new(),
+            elapsed_ms: 0.0,
+            operation: None,
+            request: crate::http::SentRequest::default(),
+            trace: None,
+        };
+        let err = ensure_success(resp, &redactor).unwrap_err().to_string();
+        assert!(!err.contains("SECRET"), "{err}");
     }
 
     #[tokio::test]

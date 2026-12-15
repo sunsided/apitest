@@ -170,15 +170,38 @@ impl Redactor {
     }
 }
 
-/// `value` as a server may echo it: escaped as in a JSON string, percent-encoded,
-/// and percent-encoded with `+` for spaces (form bodies).
-fn encoded_forms(value: &str) -> [String; 3] {
+/// `value` as a server may echo it: escaped as in a JSON string, also with
+/// `/` written as `\/`, percent-encoded with upper- and lowercase hex, and
+/// percent-encoded with `+` for spaces (form bodies). Forms equal to `value`
+/// are registered once, as a set.
+fn encoded_forms(value: &str) -> [String; 5] {
     let json = serde_json::to_string(value).unwrap_or_default();
     let json = json.trim_matches('"').to_string();
+    let json_slash = json.replace('/', "\\/");
     let percent = crate::http::encode_value(value);
+    let lower = lowercase_escapes(&percent);
     let form = percent.replace("%20", "+");
 
-    [json, percent, form]
+    [json, json_slash, percent, lower, form]
+}
+
+/// `percent` with the hex digits after each `%` in lowercase.
+fn lowercase_escapes(percent: &str) -> String {
+    let mut out = String::with_capacity(percent.len());
+    let mut hex_left = 0;
+    for c in percent.chars() {
+        if hex_left > 0 {
+            out.push(c.to_ascii_lowercase());
+            hex_left -= 1;
+        } else {
+            out.push(c);
+            if c == '%' {
+                hex_left = 2;
+            }
+        }
+    }
+
+    out
 }
 
 /// Redacts `text` with every [activated](Redactor::activate) redactor that is
@@ -445,6 +468,11 @@ mod tests {
         assert_eq!(
             r.redact(r#"{"password":"pa\"ss\\1 x"} pass=pa%22ss%5C1+x or pa%22ss%5C1%20x"#),
             r#"{"password":"***"} pass=*** or ***"#
+        );
+        r.secret("a/b:c~d");
+        assert_eq!(
+            r.redact(r#"{"k":"a\/b:c~d"} k=a%2fb%3ac~d"#),
+            r#"{"k":"***"} k=***"#
         );
     }
 
