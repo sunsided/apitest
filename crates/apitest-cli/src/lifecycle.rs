@@ -88,6 +88,10 @@ pub(crate) enum Out<'s> {
     /// Step lines and command output on stderr, suite reports on stdout.
     Console,
     /// Everything to the function, suite reports without color.
+    #[cfg_attr(
+        all(not(feature = "tui"), not(test)),
+        expect(dead_code, reason = "only the TUI uses it")
+    )]
     To(&'s dyn Fn(&str)),
 }
 
@@ -180,6 +184,10 @@ impl Session<'_> {
 
     /// Whether [`Session::setup`] has steps to run: this run owns the
     /// session and the project has any.
+    #[cfg_attr(
+        not(feature = "tui"),
+        expect(dead_code, reason = "only the TUI uses it")
+    )]
     pub(crate) fn sets_up(&self) -> bool {
         self.owns && !self.project.setup.is_empty()
     }
@@ -291,10 +299,13 @@ impl Session<'_> {
         }
 
         if let Some(line) = &step.run {
-            let mut command = shell(line);
+            let mut command = tokio::process::Command::from(shell(line));
             command.current_dir(&self.project.root).envs(variables(cfg));
-            let done = tokio::task::spawn_blocking(move || command.output())
-                .await?
+            // Dropping the step (the TUI's second `q` during setup) stops the command.
+            let done = command
+                .kill_on_drop(true)
+                .output()
+                .await
                 .with_context(|| format!("starting `{line}`"))?;
             // After the step, not live: the output passes the redactor first.
             for stream in [&done.stdout, &done.stderr] {
@@ -571,6 +582,36 @@ mod tests {
                 "setup: pause skipped by a person, going on",
             ]
         );
+    }
+
+    /// Dropping a setup whose command still runs kills the command, so
+    /// the TUI can stop a setup that hangs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_setup_kills_its_command() {
+        let dir = Dir::new("kill");
+        let (cfg, _) = cfg(InteractivePolicy::Ask, vec![]);
+        let project = ProjectConfig {
+            setup: vec![
+                log("start"),
+                RunStep {
+                    run: Some("sleep 0.3; echo end>>log.txt".into()),
+                    ..RunStep::default()
+                },
+            ],
+            ..project(&dir)
+        };
+        let session = open(Some(&project), false).unwrap().unwrap();
+        let said = |_: &str| {};
+
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            session.setup_to(&cfg, &super::Out::To(&said)),
+        )
+        .await;
+        assert!(ended.is_err(), "the setup should still run");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(dir.log(), ["start"]);
     }
 
     #[tokio::test]

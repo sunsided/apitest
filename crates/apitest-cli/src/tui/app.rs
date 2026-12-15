@@ -35,6 +35,8 @@ pub(crate) enum Action {
     Run(Selection),
     /// Stop the current run; its cleanups still run.
     Stop,
+    /// Stop the setup steps where they are: a command of theirs is killed.
+    AbortSetup,
     /// Open this file in the editor.
     Edit(PathBuf),
     /// Watch mode went on or off.
@@ -511,16 +513,20 @@ impl App {
     }
 
     /// `q`: quits. A run or a load run is stopped first, as `x` stops it
-    /// (its cleanups still run), and the UI quits once it ended; setup
-    /// steps are waited for.
+    /// (its cleanups still run), and the UI quits once it ended. Setup
+    /// steps are waited for, unless `q` comes again: then they stop.
     fn request_quit(&mut self) -> Action {
         if self.load.running() {
             self.load.stopping();
             self.quitting = true;
             self.notice = Some("stopping the load run to quit".into());
         } else if self.setup == Setup::Running {
+            if self.quitting {
+                return Action::AbortSetup;
+            }
+
             self.quitting = true;
-            self.notice = Some("quitting once setup finished".into());
+            self.notice = Some("quitting once setup finished; q again stops it".into());
         } else if self.run.running() {
             self.withdraw_prompt();
             self.quitting = true;

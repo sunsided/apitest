@@ -312,6 +312,7 @@ impl Args {
 pub(crate) async fn run(args: Args, redactor: &Redactor, color: ColorChoice) -> Result<bool> {
     if args.cargo.on {
         let (cargo, ui) = args.cargo_ui()?;
+        preflight()?;
         run_cargo(cargo, ui).await
     } else {
         run_suites(args, redactor, color).await
@@ -349,7 +350,7 @@ async fn run_suites(mut args: Args, redactor: &Redactor, color: ColorChoice) -> 
     let reload = reloader(args.clone(), redactor.clone(), restart);
 
     // Before any step: a UI that can't start must not set anything up.
-    event_loop::preflight()?;
+    preflight()?;
     let color = use_color(color, &std::io::stdout());
     // Two reasons to skip the project's steps: unresolved variables (the UI
     // opens on its Env tab), or a selection without tests (nothing to run).
