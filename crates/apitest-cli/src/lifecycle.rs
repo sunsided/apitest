@@ -739,4 +739,32 @@ mod tests {
         assert_eq!(dir.log(), ["stale", "setup"]);
         assert!(seen.lock().unwrap().is_empty());
     }
+
+    /// A setup another process still uses (a live nextest run) is not
+    /// stale: the run refuses to start instead of tearing it down.
+    #[tokio::test]
+    async fn a_setup_in_use_by_another_run_is_not_torn_down() {
+        let dir = Dir::new("in-use");
+        std::fs::create_dir_all(dir.0.join(".apitest")).unwrap();
+        std::fs::write(
+            dir.0.join(".apitest/state.json"),
+            r#"{"version":1,"run":"other","kept":false,"teardown":[{"run":"echo stale>>log.txt"}]}"#,
+        )
+        .unwrap();
+        let user = apitest::lifecycle::RunDir::new(dir.0.join(".apitest"))
+            .use_setup()
+            .unwrap();
+        let project = project(&dir);
+        let (cfg, _) = cfg(InteractivePolicy::Skip, vec![]);
+
+        let err = begin(Some(&project), &cfg, false).await.err().unwrap();
+
+        assert!(
+            err.to_string()
+                .starts_with("another run still uses the setup"),
+            "{err:#}"
+        );
+        assert_eq!(dir.log(), [] as [String; 0]);
+        drop(user);
+    }
 }

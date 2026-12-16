@@ -354,4 +354,22 @@ mod tests {
         assert!(run_dir.read().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A directory where the state or the `in-use` file belongs is an
+    /// error that names the file.
+    #[test]
+    fn a_directory_in_place_of_a_file_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("apitest-lifecycle-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_dir = RunDir::new(dir.join(".apitest"));
+        std::fs::create_dir_all(run_dir.path().join("state.json")).unwrap();
+        std::fs::create_dir_all(run_dir.path().join("in-use")).unwrap();
+
+        let err = run_dir.write(&State::started("run-1", vec![])).unwrap_err();
+        assert!(format!("{err}").starts_with("writing "), "{err:#}");
+        let err = run_dir.in_use_by_others().unwrap_err();
+        assert!(format!("{err}").starts_with("opening "), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

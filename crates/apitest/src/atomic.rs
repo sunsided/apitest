@@ -181,6 +181,21 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A path through a file, not a directory, is an error that is not
+    /// "not found", and nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_file_is_an_error() {
+        let dir = scratch("through");
+        fs::write(dir.join("f"), b"x").unwrap();
+
+        let err = replace(&dir.join("f").join("a.txt"), b"y").unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert_eq!(listing(&dir), ["f"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     /// Writing through a symlink replaces its target, keeps the link, and
     /// keeps the target's mode.
     #[cfg(unix)]
