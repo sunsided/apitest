@@ -378,4 +378,14 @@ mod tests {
         );
         assert!(!m.contains("format changed"), "{m}");
     }
+
+    /// Past `MAX_FAILURES` drift findings and notes, the rest are counted.
+    #[test]
+    fn caps_drift_and_notes() {
+        let mut s = suite("s", vec![ok("t", 1.0)]);
+        s.notes = (0..MAX_FAILURES + 3).map(|i| format!("note {i}")).collect();
+        let m = markdown_report(&[s], 1.0);
+        assert_eq!(m.matches("- **s**: note ").count(), MAX_FAILURES, "{m}");
+        assert!(m.contains("- and 3 more\n"), "{m}");
+    }
 }

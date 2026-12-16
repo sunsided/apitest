@@ -2068,6 +2068,64 @@ async fn load_ignores_a_failed_drift_check_when_the_check_is_off() {
         "{:?}",
         report.notes
     );
+    assert!(
+        report.render().contains("  ! drift not checked"),
+        "{}",
+        report.render()
+    );
+}
+
+/// A run fixture that fails is the load run's setup error: no scenario runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_fixture_stops_a_load_run() {
+    let suite = Suite::new("s")
+        .fixture("token", Scope::Run, |_cx| async {
+            Err::<(), _>(anyhow::anyhow!("no token"))
+        })
+        .test("t", |_cx| async { panic!("no scenario runs") });
+    let executor = Executor::Iterations {
+        vus: 1,
+        iterations: 1,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+
+    let report = run_load(&plan, &RunConfig::default().quiet(true)).await;
+
+    let error = report.setup_error.as_deref().unwrap_or_default();
+    assert!(error.contains("no token"), "{}", report.render());
+    assert!(report.scenarios.is_empty(), "{}", report.render());
+}
+
+/// A VU setup that fails because the run was cancelled is no setup failure:
+/// the run is just cut short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_vu_setup_cuts_the_ramp_short() {
+    let cfg = RunConfig::default().quiet(true);
+    let cancel = cfg.cancel.clone();
+    let suite = Suite::new("s")
+        .fixture("login", Scope::Vu, move |_cx| {
+            cancel.cancel();
+            async { Err::<(), _>(anyhow::anyhow!("cancelled while logging in")) }
+        })
+        .test("t", |_cx| async { Ok(()) });
+    let stage = || Stage {
+        duration: Duration::from_millis(20),
+        target: 1,
+    };
+    let stages = vec![stage(), stage()];
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", Executor::RampingVus { stages }));
+
+    let report = run_load(&plan, &cfg).await;
+
+    assert!(report.cancelled, "{}", report.render());
+    assert!(
+        report
+            .teardown_errors
+            .iter()
+            .all(|e| !e.contains("VU setup")),
+        "{:?}",
+        report.teardown_errors
+    );
 }
 
 /// A suite whose VU fixture fails the first time only; `setups` counts
