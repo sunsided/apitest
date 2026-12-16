@@ -120,7 +120,7 @@ function __cx(n) {
   return {
     get: (k) => JSON.parse(n.get(k)),
     set: (k, v) => n.set(k, JSON.stringify(v === undefined ? null : v)),
-    env: (k, dflt) => (dflt === undefined ? n.env(k) : n.envOr(k, String(dflt))),
+    env: (k, dflt) => (dflt === undefined ? n.env(k) : n.envOpt(k) ?? (dflt === null ? null : String(dflt))),
     header: (k, v) => n.header(k, String(v)),
     log: (...a) => n.log(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),
     vu: () => n.vu(),
@@ -192,7 +192,9 @@ globalThis.verify = (alg, key, data, sig) => {
 globalThis.sign = (alg, key, data) => __sign(String(alg), ...__bytes(key, "sign: key"), ...__bytes(data, "sign: data"));
 globalThis.eventually = (f, opts) => {
   if (typeof f !== "function") throw new TypeError("eventually: expected a function");
-  const timeout = opts?.timeoutMs ?? 10000, fixed = opts?.intervalMs;
+  const unknown = Object.keys(opts ?? {}).find((k) => !["timeout_ms", "interval_ms", "timeoutMs", "intervalMs"].includes(k));
+  if (unknown !== undefined) throw new TypeError(`eventually: unknown option '${unknown}' (timeout_ms, interval_ms)`);
+  const timeout = opts?.timeout_ms ?? opts?.timeoutMs ?? 10000, fixed = opts?.interval_ms ?? opts?.intervalMs;
   const started = Date.now();
   let delay = fixed ?? 50;
   for (let attempts = 1; ; attempts++) {
@@ -385,7 +387,7 @@ fn install_natives<'js>(
     install_defer_native(ctx, n, sync, pool, worker)
 }
 
-/// Installs the scope-value and variable accessors: `get`, `set`, `env`, `envOr`.
+/// Installs the scope-value and variable accessors: `get`, `set`, `env`, `envOpt`.
 fn install_state_natives<'js>(
     ctx: &Ctx<'js>,
     n: &Object<'js>,
@@ -424,9 +426,9 @@ fn install_state_natives<'js>(
 
     let s = sync.clone();
     n.set(
-        "envOr",
-        Function::new(ctx.clone(), move |k: String, d: String| -> String {
-            s.env_opt(&k).unwrap_or(d)
+        "envOpt",
+        Function::new(ctx.clone(), move |k: String| -> Option<String> {
+            s.env_opt(&k)
         })?,
     )
 }
@@ -1141,6 +1143,49 @@ mod tests {
             let e = format!("{:#}", load_str(&src, Path::new("."), 1).err().unwrap());
             assert!(e.contains("non-empty variable names"), "{e}");
         }
+    }
+
+    /// Runs the JS suite file `src` and returns the outcome of each test.
+    async fn outcomes(src: &str) -> Vec<(String, crate::Outcome)> {
+        let cfg = crate::RunConfig::new("http://127.0.0.1:9").quiet(true);
+        let suites = load_str(src, Path::new("."), 1).unwrap();
+        let report = crate::run_suite(&suites[0], &cfg).await;
+        report
+            .tests
+            .into_iter()
+            .map(|t| (t.name, t.outcome))
+            .collect()
+    }
+
+    /// `cx.env(k, null)` returns `null` for an unset variable, not `"null"`.
+    #[tokio::test]
+    async fn env_with_a_null_default_returns_null() {
+        let src = r#"
+            const s = suite("s");
+            s.test("null", (cx) => assertEq(cx.env("APITEST_JS_SURELY_UNSET", null), null));
+            s.test("string", (cx) => assertEq(cx.env("APITEST_JS_SURELY_UNSET", 5), "5"));
+            s.test("missing", (cx) => cx.env("APITEST_JS_SURELY_UNSET"));
+        "#;
+        let got = outcomes(src).await;
+        assert_eq!(got[0].1, crate::Outcome::Passed, "{got:?}");
+        assert_eq!(got[1].1, crate::Outcome::Passed, "{got:?}");
+        assert_ne!(got[2].1, crate::Outcome::Passed, "{got:?}");
+    }
+
+    /// `eventually` takes the Rhai option names too and rejects unknown ones.
+    #[tokio::test]
+    async fn eventually_options_are_checked() {
+        let src = r#"
+            const s = suite("s");
+            s.test("snake", () => assertEq(eventually(() => 1, { timeout_ms: 50, interval_ms: 10 }), 1));
+            s.test("camel", () => assertEq(eventually(() => 1, { timeoutMs: 50, intervalMs: 10 }), 1));
+            s.test("typo", () => eventually(() => 1, { bogus_ms: 5 }));
+        "#;
+        let got = outcomes(src).await;
+        assert_eq!(got[0].1, crate::Outcome::Passed, "{got:?}");
+        assert_eq!(got[1].1, crate::Outcome::Passed, "{got:?}");
+        let typo = format!("{:?}", got[2].1);
+        assert!(typo.contains("unknown option 'bogus_ms'"), "{typo}");
     }
 
     #[test]

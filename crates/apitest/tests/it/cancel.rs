@@ -227,3 +227,38 @@ async fn a_cancel_after_the_last_test_keeps_the_run_passed() {
         })
     ));
 }
+
+/// A cancel that comes after the last iteration of a load run, while a VU
+/// fixture tears down, cut nothing short: the run is not cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_after_the_last_load_iteration_changes_nothing() {
+    use apitest::load::{Executor, LoadPlan, Scenario, run_load};
+
+    let cfg = RunConfig::default().quiet(true);
+    let cancel = cfg.cancel.clone();
+    let suite = Suite::new("s")
+        .fixture_with_teardown(
+            "login",
+            Scope::Vu,
+            |_cx| async { Ok(1) },
+            move |_cx| {
+                let cancel = cancel.clone();
+                async move {
+                    cancel.cancel();
+                    Ok(())
+                }
+            },
+        )
+        .test("t", |_cx| async { Ok(()) });
+    let executor = Executor::Iterations {
+        vus: 1,
+        iterations: 1,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+
+    let report = run_load(&plan, &cfg).await;
+
+    assert_eq!(report.scenarios[0].iterations.count, 1);
+    assert!(!report.cancelled, "{}", report.render());
+    assert!(!cfg.cancel.cut_short());
+}

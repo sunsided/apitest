@@ -1,9 +1,12 @@
 //! Attribute macros for apitest. Use them through the `apitest` crate with the
 //! `macros` feature: `#[apitest::test]`, `#[apitest::fixture]`, `#[apitest::suite]`.
 //!
-//! Every annotated item stays an ordinary function and is additionally
-//! registered in a `linkme` distributed slice. The libtest-mimic harness
-//! collects the registrations at startup (`Plan::registered()`).
+//! Every annotated item is registered in a `linkme` distributed slice. The
+//! libtest-mimic harness collects the registrations at startup
+//! (`Plan::registered()`). `#[apitest::fixture]` and `#[apitest::suite]`
+//! keep the function as it is. `#[apitest::test]` moves the body to a hidden
+//! function: its original name becomes a `#[cfg(test)]` marker for tooling,
+//! which panics when it is called. Do not call a test function directly.
 //!
 //! * The **module is the suite**: items in `mod billing` belong to suite
 //!   `billing` unless `suite = "..."` says otherwise.
@@ -19,6 +22,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt as _;
 use syn::parse::Parser;
 use syn::{Expr, ExprArray, ExprLit, FnArg, ItemFn, Lit, Pat, ReturnType, Type, parse_macro_input};
 
@@ -198,7 +202,7 @@ fn wrapper(
         match p {
             Param::Ctx => args.push(quote!(cx.clone())),
             Param::Fixture(name, ty) => {
-                let key = name.to_string();
+                let key = name.unraw().to_string();
                 let var = format_ident!("__fixture_{}", i);
                 resolve.push(quote!(let #var: #ty = cx.get_as::<#ty>(#key)?;));
                 args.push(quote!(#var));
@@ -265,10 +269,10 @@ fn expand_test(attr: TokenStream, f: &ItemFn) -> syn::Result<TokenStream2> {
         ],
     )?;
     let ident = &f.sig.ident;
-    let fn_name = ident.to_string();
+    let fn_name = ident.unraw().to_string();
     let body_fn = format_ident!("__apitest_test_{}", ident);
     let opts_fn = format_ident!("__apitest_opts_{}", ident);
-    let stat = format_ident!("__APITEST_TEST_{}", ident.to_string().to_uppercase());
+    let stat = format_ident!("__APITEST_TEST_{}", fn_name.to_uppercase());
 
     // The user's function is kept under a hidden name; its original name becomes a
     // `#[test]` marker that only exists for tooling (see below).
@@ -397,7 +401,8 @@ pub fn fixture(attr: TokenStream, item: TokenStream) -> TokenStream {
 fn expand_fixture(attr: TokenStream, f: &ItemFn) -> syn::Result<TokenStream2> {
     let a = parse_args(attr, &["scope", "teardown", "name", "suite"])?;
     let ident = &f.sig.ident;
-    let fname = a.name.clone().unwrap_or_else(|| ident.to_string());
+    let bare = ident.unraw().to_string();
+    let fname = a.name.clone().unwrap_or_else(|| bare.clone());
     let scope = a.scope.clone().unwrap_or_else(|| "test".into());
     if !["run", "suite", "vu", "test"].contains(&scope.as_str()) {
         return Err(syn::Error::new(
@@ -407,7 +412,7 @@ fn expand_fixture(attr: TokenStream, f: &ItemFn) -> syn::Result<TokenStream2> {
     }
 
     let setup_fn = format_ident!("__apitest_fixture_{}", ident);
-    let stat = format_ident!("__APITEST_FIXTURE_{}", ident.to_string().to_uppercase());
+    let stat = format_ident!("__APITEST_FIXTURE_{}", bare.to_uppercase());
     let map = quote! {
         let v = ::core::result::Result::map_err(out, ::core::convert::Into::<::apitest::__private::anyhow::Error>::into)?;
         ::core::result::Result::Ok(::apitest::__private::serde_json::to_value(v)?)
@@ -490,7 +495,10 @@ pub fn suite(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let ident = &f.sig.ident;
-    let stat = format_ident!("__APITEST_SUITE_{}", ident.to_string().to_uppercase());
+    let stat = format_ident!(
+        "__APITEST_SUITE_{}",
+        ident.unraw().to_string().to_uppercase()
+    );
     let suite = opt_str(a.suite.as_deref());
     quote! {
         #f

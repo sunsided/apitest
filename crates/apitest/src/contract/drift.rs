@@ -20,6 +20,20 @@ use serde_json::{Map, Value};
 
 use super::{Body, Compat, Contract, LIVE, OpUsage, Operation, Param, Spec};
 
+/// Keywords that describe a schema but do not limit what it accepts. A schema
+/// with only these (or none) accepts a value of any type.
+const ANNOTATIONS: [&str; 9] = [
+    "title",
+    "description",
+    "default",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "externalDocs",
+    "xml",
+    "$comment",
+];
+
 /// Deepest schema nesting [`Differ::compare_schema`] descends into. Anything
 /// below is not compared, which bounds the work on recursive schemas.
 const MAX_SCHEMA_DEPTH: usize = 16;
@@ -284,17 +298,23 @@ impl Differ<'_> {
 
     /// Compares path, query, header and cookie parameters.
     fn params(&mut self, p: &Operation, l: &Operation, used: Option<&OpUsage>) {
-        self.new_required_params(p, l);
+        self.new_required_params(p, l, used);
         self.used_params(p, l, used);
     }
 
-    /// Reports required live parameters the pinned spec does not know, since
-    /// the suite cannot be sending them.
-    fn new_required_params(&mut self, p: &Operation, l: &Operation) {
-        for lp in &l.params {
-            let known = p.params.iter().any(|pp| same_param(pp, lp));
-            if lp.required && !known {
-                self.push(Severity::Breaking, &param_loc(lp), "new required parameter");
+    /// Reports required live parameters the suite may not send: ones the
+    /// pinned spec does not know, and pinned optional ones it is not known to
+    /// send (see [`is_sent`]).
+    fn new_required_params(&mut self, p: &Operation, l: &Operation, used: Option<&OpUsage>) {
+        for lp in l.params.iter().filter(|lp| lp.required) {
+            match p.params.iter().find(|pp| same_param(pp, lp)) {
+                None => self.push(Severity::Breaking, &param_loc(lp), "new required parameter"),
+                Some(pp) if !is_sent(pp, used) => self.push(
+                    Severity::Breaking,
+                    &param_loc(lp),
+                    "parameter is now required but this suite does not send it",
+                ),
+                Some(_) => {}
             }
         }
     }
@@ -302,12 +322,7 @@ impl Differ<'_> {
     /// Checks every pinned parameter the suite sends (required ones always,
     /// optional ones when the usage records them) is still accepted.
     fn used_params(&mut self, p: &Operation, l: &Operation, used: Option<&OpUsage>) {
-        for pp in &p.params {
-            let we_use = pp.required || used.is_some_and(|u| u.params.contains(&pp.name));
-            if !we_use {
-                continue;
-            }
-
+        for pp in p.params.iter().filter(|pp| is_sent(pp, used)) {
             let loc = param_loc(pp);
             match l.params.iter().find(|lp| same_param(lp, pp)) {
                 None => self.push(Severity::Breaking, &loc, "parameter removed"),
@@ -330,7 +345,20 @@ impl Differ<'_> {
                 "request",
                 "request body is no longer documented",
             ),
-            (Some(pb), Some(lb)) => self.request_fields(pb, lb, used),
+            (Some(pb), Some(lb)) => {
+                let sends_body = used.is_some_and(|u| !u.request_fields.is_empty());
+                if lb.required && !pb.required && !sends_body {
+                    self.push(
+                        Severity::Breaking,
+                        "request",
+                        "request body is now required",
+                    );
+                }
+
+                if self.compare_types(&pb.schema, &lb.schema, Dir::Request, "request") {
+                    self.request_fields(pb, lb, used);
+                }
+            }
             _ => {}
         }
     }
@@ -442,16 +470,17 @@ impl Differ<'_> {
     }
 
     /// Reports an incompatible `type` change and returns whether the types are
-    /// compatible. Schemas without a `type` are compatible with anything.
+    /// compatible. A schema that allows any type is a widening of any other
+    /// (see [`types`]); one whose types are unknown is compatible with all.
     fn compare_types(&mut self, p: &Value, l: &Value, dir: Dir, loc: &str) -> bool {
-        let (tp, tl) = (types(p), types(l));
-        if tp.is_empty() || tl.is_empty() {
+        let (Some(tp), Some(tl)) = (types(p), types(l)) else {
             return true;
-        }
+        };
 
+        // An empty set allows any type.
         let compatible = match dir {
-            Dir::Response => tl.is_subset(&tp),
-            Dir::Request => tp.is_subset(&tl),
+            Dir::Response => tp.is_empty() || (!tl.is_empty() && tl.is_subset(&tp)),
+            Dir::Request => tl.is_empty() || (!tp.is_empty() && tp.is_subset(&tl)),
         };
         if !compatible {
             self.push(
@@ -485,24 +514,24 @@ impl Differ<'_> {
     }
 
     /// Reports enum values the live side gained (responses) or lost
-    /// (requests). Only applies when both sides declare an `enum`.
+    /// (requests). A response `enum` that is gone counts as gained values,
+    /// a request `enum` that is new as lost values.
     fn compare_enums(&mut self, p: &Value, l: &Value, dir: Dir, loc: &str) {
-        let (Some(pe), Some(le)) = (
-            p.get("enum").and_then(Value::as_array),
-            l.get("enum").and_then(Value::as_array),
-        ) else {
-            return;
-        };
-
-        match dir {
-            Dir::Response => {
+        let pe = p.get("enum").and_then(Value::as_array);
+        let le = l.get("enum").and_then(Value::as_array);
+        match (dir, pe, le) {
+            (Dir::Response, Some(pe), Some(le)) => {
                 let added: Vec<&Value> = le.iter().filter(|v| !pe.contains(v)).collect();
                 if !added.is_empty() {
                     let sev = self.additive(Severity::Warning);
                     self.push(sev, loc, format!("enum gained values {}", list(&added)));
                 }
             }
-            Dir::Request => {
+            (Dir::Response, Some(_), None) => {
+                let sev = self.additive(Severity::Warning);
+                self.push(sev, loc, "enum removed, any value may come back");
+            }
+            (Dir::Request, Some(pe), Some(le)) => {
                 let removed: Vec<&Value> = pe.iter().filter(|v| !le.contains(v)).collect();
                 if !removed.is_empty() {
                     self.push(
@@ -512,6 +541,15 @@ impl Differ<'_> {
                     );
                 }
             }
+            (Dir::Request, None, Some(le)) => {
+                let only: Vec<&Value> = le.iter().collect();
+                self.push(
+                    Severity::Breaking,
+                    loc,
+                    format!("enum added, only {} accepted", list(&only)),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -557,16 +595,17 @@ impl Differ<'_> {
     }
 
     /// Sent objects: the live side must not require properties the pinned
-    /// side does not know, and shared properties must still accept our values.
+    /// side does not require, and shared properties must still accept our
+    /// values. No usage is recorded below the top level, so an optional
+    /// pinned property counts as not sent.
     fn request_properties(&mut self, p: &ObjectShape, l: &ObjectShape, loc: &str, depth: usize) {
         for name in l.required.difference(&p.required) {
-            if !p.props.contains_key(name) {
-                self.push(
-                    Severity::Breaking,
-                    &format!("{loc}.{name}"),
-                    "new required property",
-                );
-            }
+            let msg = if p.props.contains_key(name) {
+                "property is now required"
+            } else {
+                "new required property"
+            };
+            self.push(Severity::Breaking, &format!("{loc}.{name}"), msg);
         }
 
         for (name, ps) in &p.props {
@@ -598,6 +637,13 @@ impl ObjectShape {
 /// Whether two parameters occupy the same slot (same name in the same location).
 fn same_param(a: &Param, b: &Param) -> bool {
     a.name == b.name && a.location == b.location
+}
+
+/// Whether the suite sends parameter `p`: always when it is required,
+/// otherwise when the usage records it. The usage records only path and query
+/// parameters, so an optional header or cookie parameter counts as not sent.
+fn is_sent(p: &Param, used: Option<&OpUsage>) -> bool {
+    p.required || used.is_some_and(|u| u.params.contains(&p.name))
 }
 
 /// The [`Finding::location`] of a parameter, e.g. `query param 'page'`.
@@ -681,27 +727,73 @@ fn required(schema: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// The JSON Schema `type`s of `schema`, as a set. `number` implies `integer`,
-/// since every integer is a number. Empty when no `type` is given.
-fn types(schema: &Value) -> BTreeSet<String> {
+/// The JSON Schema `type`s `schema` allows, as a set. `number` implies
+/// `integer`, since every integer is a number.
+///
+/// Without an own `type`, the types come from `allOf` (what all typed members
+/// allow) or `anyOf`/`oneOf` (what any member allows). An empty set means any
+/// type: the schema has only [`ANNOTATIONS`], or a member that allows any
+/// type. `None` means unknown: the schema limits values in a way that does
+/// not name a type, such as `enum` or `properties` alone.
+///
+/// The recursion follows the composition keywords of a resolved schema,
+/// which is a finite tree: recursive `$ref`s are cut when they are inlined.
+fn types(schema: &Value) -> Option<BTreeSet<String>> {
     let mut t: BTreeSet<String> = match schema.get("type") {
         Some(Value::String(s)) => [s.clone()].into(),
         Some(Value::Array(a)) => a
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect(),
-        _ => BTreeSet::new(),
+        _ => composed_types(schema)?,
     };
     if t.contains("number") {
         t.insert("integer".into());
     }
 
-    t
+    Some(t)
+}
+
+/// The [`types`] of a schema without an own `type`.
+fn composed_types(schema: &Value) -> Option<BTreeSet<String>> {
+    if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
+        let typed: Vec<BTreeSet<String>> = all
+            .iter()
+            .map(types)
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect();
+        let (first, rest) = typed.split_first()?;
+        let common: BTreeSet<String> = rest.iter().fold(first.clone(), |acc, t| &acc & t);
+        // No common type is a schema nothing matches; leave it unknown.
+        return (!common.is_empty()).then_some(common);
+    }
+
+    let mut members = composed(schema, &["anyOf", "oneOf"]).peekable();
+    if members.peek().is_some() {
+        let sets = members.map(types).collect::<Option<Vec<_>>>()?;
+        if sets.iter().any(BTreeSet::is_empty) {
+            return Some(BTreeSet::new());
+        }
+
+        return Some(sets.into_iter().flatten().collect());
+    }
+
+    let only_annotations = schema.as_object().is_some_and(|o| {
+        o.keys()
+            .all(|k| ANNOTATIONS.contains(&k.as_str()) || k.starts_with("x-"))
+    });
+    only_annotations.then(BTreeSet::new)
 }
 
 /// Renders a [`types`] set as `a|b`, hiding the `integer` that [`types`]
-/// derived from `number`.
+/// derived from `number`, or as `any` when the set is empty.
 fn display_types(s: &BTreeSet<String>) -> String {
+    if s.is_empty() {
+        return "any".into();
+    }
+
     s.iter()
         .filter(|t| !(t.as_str() == "integer" && s.contains("number")))
         .cloned()
@@ -713,7 +805,171 @@ fn display_types(s: &BTreeSet<String>) -> String {
 mod tests {
     use serde_json::json;
 
-    use crate::contract::{Contract, OpUsage, Spec};
+    use serde_json::Value;
+
+    use crate::contract::drift::{Finding, Severity};
+    use crate::contract::{Compat, Contract, OpUsage, Spec};
+
+    /// A one-operation spec: `POST /t` (`op`) with the given parameters,
+    /// request body and `200` response schema.
+    fn one_op(params: &Value, body: &Value, response: &Value) -> Value {
+        json!({
+            "openapi": "3.0.3", "info": { "version": "1" },
+            "paths": { "/t": { "post": {
+                "operationId": "op",
+                "parameters": params,
+                "requestBody": body,
+                "responses": { "200": { "content": { "application/json": { "schema": response } } } }
+            } } }
+        })
+    }
+
+    /// The findings of diffing `pinned` against `live` in `mode`, without usage.
+    fn drift(pinned: &Value, live: &Value, mode: Compat) -> Vec<Finding> {
+        let spec = |doc: &Value| Spec::from_value(doc, String::new()).unwrap();
+        let contract = Contract::from_spec("demo", spec(pinned)).mode(mode);
+        contract.diff(&spec(live), None, "live").findings
+    }
+
+    /// `(severity, location)` of each finding, for compact assertions.
+    fn short(findings: &[Finding]) -> Vec<(Severity, &str)> {
+        findings
+            .iter()
+            .map(|f| (f.severity, f.location.as_str()))
+            .collect()
+    }
+
+    /// A JSON request body with `schema`, `required` as given.
+    fn body(schema: &Value, required: bool) -> Value {
+        json!({ "required": required, "content": { "application/json": { "schema": schema } } })
+    }
+
+    /// An optional parameter the suite does not send that becomes required
+    /// breaks the suite, at the top level and inside the request body.
+    #[test]
+    fn optional_param_becoming_required_is_breaking() {
+        let page =
+            |required: bool| json!([{ "name": "page", "in": "query", "required": required }]);
+        let schema = |required: Value| {
+            json!({ "type": "object", "properties": { "a": { "type": "object",
+                "properties": { "x": { "type": "string" } }, "required": required } } })
+        };
+        let any = json!({});
+        let pinned = one_op(&page(false), &body(&schema(json!([])), true), &any);
+        let live = one_op(&page(true), &body(&schema(json!(["x"])), true), &any);
+
+        let findings = drift(&pinned, &live, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [
+                (Severity::Breaking, "query param 'page'"),
+                (Severity::Breaking, "request.a.x")
+            ],
+            "{findings:?}"
+        );
+    }
+
+    /// The request body as a whole: optional to required, and a new type.
+    #[test]
+    fn request_body_turning_required_or_changing_type_is_breaking() {
+        let object = json!({ "type": "object", "properties": { "a": {} } });
+        let array = json!({ "type": "array", "items": {} });
+        let any = json!({});
+        let pinned = one_op(&json!([]), &body(&object, false), &any);
+
+        let required = one_op(&json!([]), &body(&object, true), &any);
+        let findings = drift(&pinned, &required, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [(Severity::Breaking, "request")],
+            "{findings:?}"
+        );
+
+        let retyped = one_op(&json!([]), &body(&array, false), &any);
+        let findings = drift(&pinned, &retyped, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [(Severity::Breaking, "request")],
+            "{findings:?}"
+        );
+    }
+
+    /// A response `enum` that is gone widens what comes back, like new enum
+    /// values: a warning when tolerant, breaking when strict. An `enum` or a
+    /// `type` new on a request narrows what is accepted: always breaking.
+    #[test]
+    fn enum_removed_from_response_or_added_to_request_is_reported() {
+        let schema = |field: Value| json!({ "type": "object", "properties": { "s": field } });
+        let open = json!({ "type": "string" });
+        let closed = json!({ "type": "string", "enum": ["a", "b"] });
+        let untyped = json!({});
+        let none = json!([]);
+
+        let pinned = one_op(
+            &none,
+            &body(&schema(open.clone()), true),
+            &schema(closed.clone()),
+        );
+        let live = one_op(&none, &body(&schema(closed), true), &schema(open.clone()));
+        let tolerant = drift(&pinned, &live, Compat::Tolerant);
+        assert_eq!(
+            short(&tolerant),
+            [
+                (Severity::Breaking, "request.s"),
+                (Severity::Warning, "response 200.s")
+            ],
+            "{tolerant:?}"
+        );
+        let strict = drift(&pinned, &live, Compat::Strict);
+        assert!(
+            strict.iter().all(|f| f.severity == Severity::Breaking),
+            "{strict:?}"
+        );
+
+        let pinned = one_op(
+            &none,
+            &body(&schema(untyped.clone()), true),
+            &schema(open.clone()),
+        );
+        let live = one_op(&none, &body(&schema(open), true), &schema(untyped));
+        let findings = drift(&pinned, &live, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [
+                (Severity::Breaking, "request.s"),
+                (Severity::Breaking, "response 200.s")
+            ],
+            "{findings:?}"
+        );
+    }
+
+    /// A refactor into `allOf` or `oneOf` of the same type is no drift, and a
+    /// response that turns nullable through `allOf` is one clear finding.
+    #[test]
+    fn composed_schemas_keep_their_type() {
+        let user = json!({ "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] });
+        let none = json!([]);
+        let pinned = one_op(&none, &body(&user, true), &user);
+        let refactored = one_op(
+            &none,
+            &body(&json!({ "oneOf": [user, user] }), true),
+            &json!({ "allOf": [user] }),
+        );
+        let findings = drift(&pinned, &refactored, Compat::Tolerant);
+        assert!(findings.is_empty(), "{findings:?}");
+
+        let nullable = one_op(
+            &none,
+            &body(&user, true),
+            &json!({ "allOf": [user], "nullable": true }),
+        );
+        let findings = drift(&pinned, &nullable, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [(Severity::Breaking, "response 200")],
+            "{findings:?}"
+        );
+    }
 
     /// A body composed with `allOf` documents the fields of all its members:
     /// the same spec on both sides has no drift, with or without usage.
@@ -755,5 +1011,56 @@ mod tests {
         let findings = contract.diff(&live, Some(&usage), "live").findings;
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].location, "request.code");
+    }
+
+    /// A required parameter or body property the pinned spec does not know
+    /// at all is breaking: the suite cannot be sending it.
+    #[test]
+    fn unknown_required_param_or_property_is_breaking() {
+        let any = json!({});
+        let schema = |props: Value, required: Value| {
+            json!({ "type": "object", "properties": { "a": {
+                "type": "object", "properties": props, "required": required } } })
+        };
+        let pinned = one_op(&json!([]), &body(&schema(json!({}), json!([])), true), &any);
+        let live = one_op(
+            &json!([{ "name": "page", "in": "query", "required": true }]),
+            &body(
+                &schema(json!({ "x": { "type": "string" } }), json!(["x"])),
+                true,
+            ),
+            &any,
+        );
+
+        let findings = drift(&pinned, &live, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [
+                (Severity::Breaking, "query param 'page'"),
+                (Severity::Breaking, "request.a.x")
+            ],
+            "{findings:?}"
+        );
+        assert_eq!(findings[0].message, "new required parameter");
+        assert_eq!(findings[1].message, "new required property");
+    }
+
+    /// An `anyOf` with a member that only annotates accepts any type, and
+    /// so does a schema of annotations alone: no type a request sends is
+    /// refused any more.
+    #[test]
+    fn annotation_only_schemas_accept_any_type() {
+        let none = json!([]);
+        let any = json!({});
+        let string = json!({ "type": "string" });
+        let pinned = one_op(&none, &body(&string, true), &any);
+        for live_schema in [
+            json!({ "anyOf": [string, { "description": "anything" }] }),
+            json!({ "description": "anything", "x-note": "free" }),
+        ] {
+            let live = one_op(&none, &body(&live_schema, true), &any);
+            let findings = drift(&pinned, &live, Compat::Tolerant);
+            assert!(findings.is_empty(), "{live_schema}: {findings:?}");
+        }
     }
 }

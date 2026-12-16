@@ -518,6 +518,30 @@ fn only_configured_services_and_relative_paths() {
     assert!(stderr(&o).contains("must start with '/'"), "{}", stderr(&o));
 }
 
+/// A refused path is named in the error, so its inline credentials must be
+/// masked before the check runs.
+#[test]
+fn a_refused_path_never_shows_its_query_secret() {
+    let dir = project(&serve(), "");
+    let o = apitest(&dir, &["hub", "GET", "export?access_token=S3CRET-VALUE"]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = stderr(&o);
+    assert!(err.contains("must start with '/'"), "{err}");
+    assert!(!err.contains("S3CRET-VALUE"), "{err}");
+
+    for path in [
+        "https://elsewhere.test/x?access_token=S3CRET-VALUE",
+        "/cb#access_token=S3CRET-VALUE",
+        "https://elsewhere.test/cb#access_token=S3CRET-VALUE",
+    ] {
+        let o = apitest(&dir, &["hub", "GET", path]);
+        assert_eq!(o.status.code(), Some(2));
+        let err = stderr(&o);
+        assert!(err.contains("path '"), "{err}");
+        assert!(!err.contains("S3CRET-VALUE"), "{path}: {err}");
+    }
+}
+
 #[test]
 fn verbose_redacts_api_keys_and_actor_headers() {
     let dir = project(&serve(), "");

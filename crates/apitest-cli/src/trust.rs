@@ -11,7 +11,7 @@
 //! ```text
 //! apitest trust            # list the commands, ask once, record them
 //! apitest trust --list     # which commands are trusted
-//! apitest trust --revoke   # forget this project's commands
+//! apitest trust --revoke   # forget the commands of this config file
 //! APITEST_TRUST_COMMANDS=1 apitest run   # CI: trust every command
 //! ```
 
@@ -24,13 +24,14 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args as ClapArgs;
 
 use apitest::config::{ProjectConfig, VarCommand};
-use apitest::digest::{Algorithm, hash};
+use apitest::digest::{Algorithm, hash, hex};
 
 /// With `1`, every `vars:` command runs without the trust file (for CI).
 pub(crate) const TRUST_ENV: &str = "APITEST_TRUST_COMMANDS";
 
-/// The trust file's contents: canonical project directory → hashes of its
-/// trusted commands.
+/// The trust file's contents: canonical config file → hashes of its trusted
+/// commands. Files of apitest 0.2.5 and older key the pins by the canonical
+/// project directory instead; those entries still count (see [`pins_of`]).
 type Store = BTreeMap<String, BTreeSet<String>>;
 
 /// Arguments of `apitest trust`.
@@ -45,7 +46,7 @@ pub(crate) struct Args {
     /// Show the project's commands and whether each is trusted.
     #[arg(long, conflicts_with = "revoke")]
     list: bool,
-    /// Forget the trust of this project's commands.
+    /// Forget the trust of the commands of this config file.
     #[arg(long)]
     revoke: bool,
 }
@@ -84,10 +85,9 @@ impl Trusted {
     ///
     /// Fails when the file exists but can't be read or parsed.
     pub(crate) fn load(path: &Path, root: &Path) -> Result<Self> {
-        let mut store = read(path)?;
         Ok(Self {
             all: false,
-            hashes: store.remove(&key(root)).unwrap_or_default(),
+            hashes: pins_of(&read(path)?, root),
         })
     }
 
@@ -138,6 +138,16 @@ fn key(root: &Path) -> String {
     root.to_string_lossy().into_owned()
 }
 
+/// The pins of every config file in `root` that `store` records, and the
+/// pins an older trust file records for `root` itself.
+fn pins_of(store: &Store, root: &Path) -> BTreeSet<String> {
+    store
+        .iter()
+        .filter(|(k, _)| Path::new(k) == root || Path::new(k).parent() == Some(root))
+        .flat_map(|(_, pins)| pins.iter().cloned())
+        .collect()
+}
+
 /// The pin of `command` (its argv as written) declared in the config file
 /// `file` of the project in `root`, both canonical: the hash the trust file
 /// records. Nothing the command runs or reads is part of it.
@@ -153,14 +163,6 @@ pub(crate) fn pin(root: &Path, file: &Path, command: &[String]) -> String {
 pub(crate) fn config_file(project: &ProjectConfig, config: Option<&Path>) -> PathBuf {
     let name = config.and_then(Path::file_name);
     project_root(project).join(name.unwrap_or("apitest.nova".as_ref()))
-}
-
-/// `bytes` as lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    })
 }
 
 /// The trust file at `path`; empty when it does not exist or is empty.
@@ -198,7 +200,7 @@ fn write(path: &Path, store: &Store) -> Result<()> {
         std::fs::File::create(path).with_context(context)?;
     }
 
-    crate::atomic::replace(path, json.as_bytes()).with_context(context)
+    apitest::atomic::replace(path, json.as_bytes()).with_context(context)
 }
 
 /// `apitest trust`: lists, records or revokes the trust of the project's
@@ -242,16 +244,16 @@ fn run(
     out: &mut impl Write,
 ) -> Result<bool> {
     let root = project_root(project);
+    let file = config_file(project, args.config.as_deref());
     let mut store = read(path)?;
     if args.revoke {
-        return revoke(path, &mut store, &root, out);
+        return revoke(path, &mut store, &root, &file, out);
     }
 
     let trusted = Trusted {
         all: false,
-        hashes: store.get(&key(&root)).cloned().unwrap_or_default(),
+        hashes: pins_of(&store, &root),
     };
-    let file = config_file(project, args.config.as_deref());
     let commands = &project.var_commands;
     let pins: BTreeSet<String> = commands
         .values()
@@ -272,8 +274,8 @@ fn run(
         return Ok(false);
     }
 
-    // Only the current commands: a changed one's old pin goes.
-    store.insert(key(&root), pins);
+    // Only the current commands of this file: a changed one's old pin goes.
+    store.insert(key(&file), pins);
     write(path, &store)?;
     writeln!(
         out,
@@ -284,13 +286,22 @@ fn run(
     Ok(true)
 }
 
-/// `apitest trust --revoke`: forgets the project in `root`.
+/// `apitest trust --revoke`: forgets the commands of the config `file`, and
+/// the pins an older trust file records for its directory `root`, which can
+/// belong to any of its files.
 ///
 /// # Errors
 ///
 /// Fails when the trust file can't be written.
-fn revoke(path: &Path, store: &mut Store, root: &Path, out: &mut impl Write) -> Result<bool> {
-    let removed = store.remove(&key(root)).is_some();
+fn revoke(
+    path: &Path,
+    store: &mut Store,
+    root: &Path,
+    file: &Path,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let legacy = store.remove(&key(root)).is_some();
+    let removed = store.remove(&key(file)).is_some() || legacy;
     if removed {
         write(path, store)?;
     }
@@ -572,6 +583,40 @@ mod tests {
         assert_eq!(config_file(&p, Some(&given)), root.join("ci.nova"));
     }
 
+    /// Pins are per config file: trusting or revoking one file of a
+    /// directory keeps the trust of the others.
+    #[test]
+    fn config_files_of_one_directory_keep_their_own_trust() {
+        let (dir, p, path) = project(NOVA);
+        let ci_file = dir.path().join("ci.nova");
+        std::fs::write(&ci_file, NOVA.replace("api", "ci")).unwrap();
+        let ci = ProjectConfig::load(&ci_file).unwrap();
+        let ci_args = |revoke: bool| Args {
+            config: Some(ci_file.clone()),
+            yes: !revoke,
+            list: false,
+            revoke,
+        };
+        let root = project_root(&p);
+        let ci_allowed = |trusted: &Trusted| {
+            let file = root.join("ci.nova");
+            trusted.allows(&pin(&root, &file, &ci.var_commands["TOKEN"].command))
+        };
+
+        trust_with(&args(true, false, false), &p, &path, None)
+            .0
+            .unwrap();
+        trust_with(&ci_args(false), &ci, &path, None).0.unwrap();
+        let trusted = Trusted::load(&path, &root).unwrap();
+        assert!(allowed(&trusted, &root, &p.var_commands["TOKEN"]));
+        assert!(ci_allowed(&trusted));
+
+        trust_with(&ci_args(true), &ci, &path, None).0.unwrap();
+        let trusted = Trusted::load(&path, &root).unwrap();
+        assert!(allowed(&trusted, &root, &p.var_commands["TOKEN"]));
+        assert!(!ci_allowed(&trusted));
+    }
+
     /// A trust file from an older apitest still reads; its pins just don't
     /// match, so the command is untrusted until trusted again.
     #[test]
@@ -592,6 +637,28 @@ mod tests {
             .0
             .unwrap();
         assert!(allowed(&Trusted::load(&path, &root).unwrap(), &root, token));
+    }
+
+    /// Pins that apitest 0.2.5 recorded under the project directory still
+    /// count, and `--revoke` removes them.
+    #[test]
+    fn directory_keyed_pins_still_count() {
+        let (_dir, p, path) = project(NOVA);
+        let root = project_root(&p);
+        let token = &p.var_commands["TOKEN"];
+        let old_pin = pin(&root, &root.join("apitest.nova"), &token.command);
+        let old = serde_json::json!({ key(&root): [old_pin] });
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(allowed(&Trusted::load(&path, &root).unwrap(), &root, token));
+
+        let (_, out) = trust_with(&args(false, false, true), &p, &path, None);
+        assert_eq!(out, "revoked\n");
+        assert!(!allowed(
+            &Trusted::load(&path, &root).unwrap(),
+            &root,
+            token
+        ));
     }
 
     /// Nothing that could hide or fake text reaches the terminal raw.

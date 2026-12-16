@@ -130,7 +130,7 @@ fn write_lockfile(path: &Path, contracts: &[Arc<Contract>], keep_usage: bool) ->
         return Ok(());
     }
 
-    let _turn = lockfile_turn(path).context("locking the lockfile update")?;
+    let _turn = Lockfile::turn(path).context("locking the lockfile update")?;
     let mut lock = Lockfile::load(path)?.unwrap_or_default();
     let dir = path
         .parent()
@@ -145,22 +145,4 @@ fn write_lockfile(path: &Path, contracts: &[Arc<Contract>], keep_usage: bool) ->
     }
 
     lock.save(path)
-}
-
-/// An exclusive cross-process lock for updating the lockfile at `path`, held
-/// until the returned file is dropped.
-///
-/// The lock sits on a file in the temp directory named after the lockfile's
-/// absolute path: the lockfile itself is replaced by a rename on every write
-/// ([`Lockfile::save`]), which a lock on it would not survive.
-fn lockfile_turn(path: &Path) -> std::io::Result<std::fs::File> {
-    let key = crate::auth::digest(&std::path::absolute(path)?.display().to_string());
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(std::env::temp_dir().join(format!("apitest-lockfile-{key}.lock")))?;
-    file.lock()?;
-
-    Ok(file)
 }

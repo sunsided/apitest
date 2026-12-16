@@ -29,6 +29,7 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+pub mod atomic;
 pub mod auth;
 pub mod call;
 pub mod config;

@@ -29,8 +29,8 @@ use crate::contract::DriftReport;
 use crate::events::{Event, LoadSnapshot};
 use crate::report::Outcome;
 use crate::runner::{
-    CANCELLED, RunConfig, check_drift, make_shared, run_hooks, run_test, setup_fixtures,
-    suite_setup,
+    CANCELLED, RunConfig, RunFixtures, drift_or_note, make_shared, run_hooks, run_test,
+    setup_fixtures, suite_setup,
 };
 use crate::suite::{HookKind, Suite, TestCase};
 
@@ -78,12 +78,17 @@ pub struct Metrics {
     http_failed: AtomicU64,
     /// Latency histogram of whole test iterations, in microseconds.
     iter: Mutex<Histogram<u64>>,
-    /// Number of iterations run (including failed VU setups).
+    /// Number of iterations run.
     iter_count: AtomicU64,
     /// Number of iterations that failed or whose cleanup failed.
     iter_failed: AtomicU64,
     /// Up to [`MAX_SAMPLE_ERRORS`] distinct iteration error messages, in first-seen order.
     errors: Mutex<Vec<String>>,
+    /// Number of VUs whose VU fixtures failed to set up. Such a VU runs no
+    /// iteration, so it is not counted as one.
+    vu_setup_failed: AtomicU64,
+    /// The error of the first failed VU setup; `None` while none failed.
+    vu_setup_error: Mutex<Option<String>>,
 }
 
 impl Metrics {
@@ -99,7 +104,25 @@ impl Metrics {
             iter_count: AtomicU64::new(0),
             iter_failed: AtomicU64::new(0),
             errors: Mutex::default(),
+            vu_setup_failed: AtomicU64::new(0),
+            vu_setup_error: Mutex::default(),
         }
+    }
+
+    /// Records a VU whose VU fixtures failed to set up with `err`.
+    fn record_vu_setup_failure(&self, err: String) {
+        self.vu_setup_failed.fetch_add(1, Ordering::Relaxed);
+        self.vu_setup_error.lock().unwrap().get_or_insert(err);
+    }
+
+    /// One line on the failed VU setups with the first error; `None` if
+    /// every VU set up.
+    fn vu_setup_summary(&self) -> Option<String> {
+        let first = self.vu_setup_error.lock().unwrap().clone()?;
+        let n = self.vu_setup_failed.load(Ordering::Relaxed);
+        let plural = if n == 1 { "" } else { "s" };
+
+        Some(format!("{n} VU setup{plural} failed, first: {first}"))
     }
 
     /// Records one HTTP request that took `d`; `failed` marks transport errors and 5xx responses.
@@ -262,8 +285,10 @@ pub enum Executor {
 }
 
 impl Executor {
-    /// Highest number of VUs this executor runs at once.
-    fn max_vus(&self) -> usize {
+    /// Highest number of VUs this executor runs at once; `0` for a ramp
+    /// without stages.
+    #[must_use]
+    pub fn max_vus(&self) -> usize {
         match self {
             Executor::ConstantVus { vus, .. } | Executor::Iterations { vus, .. } => *vus,
             Executor::RampingVus { stages } => stages.iter().map(|s| s.target).max().unwrap_or(0),
@@ -486,18 +511,6 @@ impl LoadPlan {
         self.thresholds.push(Threshold::parse(expr)?);
         Ok(self)
     }
-
-    /// Largest VU count across scenarios (size JS worker pools with this).
-    ///
-    /// `1` for a plan without scenarios.
-    #[must_use]
-    pub fn max_vus(&self) -> usize {
-        self.scenarios
-            .iter()
-            .map(|s| s.executor.max_vus())
-            .max()
-            .unwrap_or(1)
-    }
 }
 
 /// Outcome of one threshold after a scenario finished.
@@ -539,12 +552,17 @@ pub struct LoadReport {
     pub drift: Vec<DriftReport>,
     /// Why the run stopped before or between scenarios, if it did.
     pub setup_error: Option<String>,
+    /// What the run did not check, e.g. the drift when the contract check
+    /// failed with [`RunConfig::check_drift`] off. A note never fails the
+    /// run. Not serialized when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Why no scenario ran: a variable the suite needs is missing
     /// ([`RunConfig::suite_unmet`]). Such a run did not pass. Not serialized
     /// when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
-    /// Failures of cleanups, VU tasks and `after_all` hooks.
+    /// Failures of cleanups, VU tasks, VU setups and `after_all` hooks.
     pub teardown_errors: Vec<String>,
     /// One report per scenario that ran, in plan order.
     pub scenarios: Vec<ScenarioReport>,
@@ -560,7 +578,8 @@ impl LoadReport {
     pub fn redact(&mut self, r: &crate::redact::Redactor) {
         r.redact_in_place(&mut self.suite);
         self.drift.iter_mut().for_each(|d| d.redact(r));
-        for e in self.setup_error.iter_mut().chain(&mut self.skipped) {
+        let texts = self.setup_error.iter_mut().chain(&mut self.skipped);
+        for e in texts.chain(&mut self.notes) {
             r.redact_in_place(e);
         }
 
@@ -612,6 +631,10 @@ impl LoadReport {
                 "  contract {}: pinned v{} vs {} v{} → {verdict}",
                 d.contract, d.pinned_version, d.target, d.live_version,
             );
+        }
+
+        for n in &self.notes {
+            let _ = writeln!(s, "  ! {n}");
         }
 
         if let Some(e) = &self.setup_error {
@@ -702,6 +725,7 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
     let mut report = LoadReport {
         suite: suite.name.clone(),
         drift: vec![],
+        notes: vec![],
         setup_error: None,
         skipped: cfg.suite_unmet(&suite),
         teardown_errors: vec![],
@@ -717,7 +741,7 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         return report;
     }
 
-    let shared = match preflight(&suite, cfg, &mut report.drift).await {
+    let shared = match preflight(&suite, cfg, &mut report).await {
         Ok(shared) => shared,
         Err(e) => {
             report.setup_error = Some(e);
@@ -725,23 +749,50 @@ async fn run_load_unmasked(plan: &LoadPlan, cfg: &RunConfig) -> LoadReport {
         }
     };
 
-    let scx = Ctx::root(shared).child(Scope::Suite, suite.name.clone());
+    let run = match RunFixtures::setup(std::slice::from_ref(&*suite), cfg).await {
+        Ok(run) => run,
+        Err(e) => {
+            report.setup_error = Some(format!("{e:#}"));
+            return report;
+        }
+    };
+
+    run_with_fixtures(plan, &suite, shared, &run, &mut report).await;
+    report.teardown_errors.extend(run.teardown().await);
+    report
+}
+
+/// Sets up the suite on a run frame that holds the values of `run`, runs
+/// the scenarios, then runs the `after_all` hooks and the suite's cleanups.
+async fn run_with_fixtures(
+    plan: &LoadPlan,
+    suite: &Arc<Suite>,
+    shared: Arc<Shared>,
+    run: &RunFixtures,
+    report: &mut LoadReport,
+) {
+    let root = Ctx::root(shared);
+    let scx = root.child(Scope::Suite, suite.name.clone());
     for (n, v) in &suite.headers {
         scx.default_header(n.clone(), v.clone());
     }
 
-    match suite_setup(&suite, &scx).await {
+    let setup = match run.apply(&root) {
+        Ok(()) => suite_setup(suite, &scx).await,
+        Err(e) => Err(e),
+    };
+    match setup {
         Err(e) => report.setup_error = Some(format!("{e:#}")),
-        Ok(()) => run_scenarios(plan, &suite, &scx, &mut report).await,
+        Ok(()) => run_scenarios(plan, suite, &scx, report).await,
     }
-    // Before the teardowns: a cancel during them cut nothing short.
-    report.cancelled = cfg.cancel.is_cancelled();
+    // Before the teardowns, and not `is_cancelled`: a cancel that came after
+    // the last iteration cut nothing short.
+    report.cancelled = scx.config().cancel.cut_short();
 
     report
         .teardown_errors
-        .extend(run_hooks(&suite, &scx, HookKind::AfterAll).await);
+        .extend(run_hooks(suite, &scx, HookKind::AfterAll).await);
     report.teardown_errors.extend(scx.unwind().await);
-    report
 }
 
 /// The error for the first scenario whose test is interactive: a load run
@@ -758,21 +809,31 @@ fn interactive_scenario(plan: &LoadPlan) -> Option<String> {
     })
 }
 
-/// Builds the shared run state and checks contract drift, storing the drift results.
+/// Builds the shared run state and checks contract drift, storing the drift
+/// results in `report`, or a note if the check failed while it is off.
 ///
-/// Returns the setup error message if the client cannot be built, the drift check
-/// fails, or (with [`RunConfig::check_drift`]) a contract drifted incompatibly.
+/// Returns the setup error message if the client cannot be built, or (with
+/// [`RunConfig::check_drift`]) the drift check fails or a contract drifted
+/// incompatibly.
 async fn preflight(
     suite: &Suite,
     cfg: &RunConfig,
-    drift: &mut Vec<DriftReport>,
+    report: &mut LoadReport,
 ) -> Result<Arc<Shared>, String> {
     let shared = make_shared(suite, cfg).map_err(|e| format!("{e:#}"))?;
-    *drift = check_drift(&suite.contracts, cfg)
+    match drift_or_note(suite, cfg)
         .await
-        .map_err(|e| format!("contract check: {e:#}"))?;
+        .map_err(|e| format!("{e:#}"))?
+    {
+        Ok(drift) => report.drift = drift,
+        Err(note) => {
+            report.notes.push(note);
+            return Ok(shared);
+        }
+    }
+
     if cfg.check_drift
-        && let Some(error) = crate::runner::drift_failure(drift)
+        && let Some(error) = crate::runner::drift_failure(&report.drift)
     {
         return Err(error);
     }
@@ -781,10 +842,11 @@ async fn preflight(
 }
 
 /// Runs the plan's scenarios in order; stops at the first scenario naming an
-/// unknown test, and once the run is cancelled.
+/// unknown test, and once the run is cancelled (which cuts the run short).
 async fn run_scenarios(plan: &LoadPlan, suite: &Arc<Suite>, scx: &Ctx, report: &mut LoadReport) {
     for scenario in &plan.scenarios {
         if scx.config().cancel.is_cancelled() {
+            scx.config().cancel.mark_cut_short();
             break;
         }
 
@@ -812,9 +874,10 @@ struct VuHandle {
 }
 
 impl VuHandle {
-    /// `true` until the VU was asked to stop.
+    /// `true` until the VU was asked to stop or ended by itself, e.g.
+    /// because its VU setup failed.
     fn is_active(&self) -> bool {
-        !self.stop.load(Ordering::Relaxed)
+        !self.stop.load(Ordering::Relaxed) && !self.task.is_finished()
     }
 
     /// Asks the VU to stop after its current iteration.
@@ -882,8 +945,12 @@ async fn run_scenario(
         ))
     });
 
-    let vus = start_vus(&sc.executor, &shared).await;
-    let mut teardown_errors = join_vus(vus).await;
+    let (vus, mut teardown_errors) = start_vus(&sc.executor, &shared).await;
+    teardown_errors.extend(join_vus(vus).await);
+    if let Some(failed) = metrics.vu_setup_summary() {
+        teardown_errors.push(format!("scenario '{}': {failed}", sc.name));
+    }
+
     teardown_errors.extend(scenario_cx.unwind().await);
 
     if let Some(ticker) = ticker {
@@ -894,7 +961,7 @@ async fn run_scenario(
 
     let wall = started.elapsed();
     let (http, iterations) = metrics.summary(wall);
-    let cancelled = scx.config().cancel.is_cancelled();
+    let cancelled = scx.config().cancel.cut_short();
     scx.config().emit(|| {
         let errors = metrics.sample_errors();
         let mut last = snapshot(&sc.name, wall, http.clone(), iterations.clone(), errors);
@@ -933,29 +1000,39 @@ async fn tick(cfg: RunConfig, metrics: Weak<Metrics>, scenario: String, started:
 /// Starts the VUs as the executor prescribes.
 ///
 /// For `RampingVus` this returns only after the last stage, with every VU asked to stop.
-async fn start_vus(executor: &Executor, shared: &VuShared) -> Vec<VuHandle> {
+/// Also returns the cleanup errors of the VUs that already ended and were joined.
+async fn start_vus(executor: &Executor, shared: &VuShared) -> (Vec<VuHandle>, Vec<String>) {
     match executor {
         Executor::ConstantVus { vus, duration } => {
             let deadline = Instant::now() + *duration;
-            (0..*vus).map(|i| shared.spawn(i, Some(deadline))).collect()
+            let vus = (0..*vus).map(|i| shared.spawn(i, Some(deadline)));
+            (vus.collect(), vec![])
         }
-        Executor::Iterations { vus, .. } => (0..*vus).map(|i| shared.spawn(i, None)).collect(),
+        Executor::Iterations { vus, .. } => {
+            ((0..*vus).map(|i| shared.spawn(i, None)).collect(), vec![])
+        }
         Executor::RampingVus { stages } => ramp(stages, shared).await,
     }
 }
 
 /// Drives the ramping executor through `stages`, then asks every VU to stop.
-/// A cancelled run ends the ramp at once.
-async fn ramp(stages: &[Stage], shared: &VuShared) -> Vec<VuHandle> {
+/// A cancelled run ends the ramp at once, which cuts the run short.
+///
+/// Returns the VUs still held and the cleanup errors of the VUs that ended
+/// during the ramp and were joined.
+async fn ramp(stages: &[Stage], shared: &VuShared) -> (Vec<VuHandle>, Vec<String>) {
     let mut vus = vec![];
+    let mut errors = vec![];
     let mut next_id = 0usize;
     let mut from = 0usize;
     for stage in stages {
-        if shared.scenario.config().cancel.is_cancelled() {
+        let cancel = &shared.scenario.config().cancel;
+        if cancel.is_cancelled() {
+            cancel.mark_cut_short();
             break;
         }
 
-        ramp_stage(stage, from, &mut vus, &mut next_id, shared).await;
+        ramp_stage(stage, from, (&mut vus, &mut errors), &mut next_id, shared).await;
         from = stage.target;
     }
 
@@ -963,24 +1040,33 @@ async fn ramp(stages: &[Stage], shared: &VuShared) -> Vec<VuHandle> {
         v.stop();
     }
 
-    vus
+    (vus, errors)
 }
 
 /// Moves the active VU count linearly from `from` to `stage.target`, re-checking every
 /// [`RAMP_TICK`] until the stage's duration elapsed or the run is cancelled.
+/// A VU that ended by itself (its VU setup failed) is joined, its cleanup
+/// errors go to `errors`, and a new VU replaces it.
 async fn ramp_stage(
     stage: &Stage,
     from: usize,
-    vus: &mut Vec<VuHandle>,
+    (vus, errors): (&mut Vec<VuHandle>, &mut Vec<String>),
     next_id: &mut usize,
     shared: &VuShared,
 ) {
     let stage_start = Instant::now();
     loop {
+        errors.extend(reap_finished(vus).await);
         let frac =
             (stage_start.elapsed().as_secs_f64() / stage.duration.as_secs_f64().max(1e-9)).min(1.0);
         adjust_vus(vus, ramp_target(from, stage.target, frac), next_id, shared);
-        if frac >= 1.0 || shared.scenario.config().cancel.is_cancelled() {
+        if frac >= 1.0 {
+            break;
+        }
+
+        let cancel = &shared.scenario.config().cancel;
+        if cancel.is_cancelled() {
+            cancel.mark_cut_short();
             break;
         }
 
@@ -1020,6 +1106,17 @@ fn adjust_vus(vus: &mut Vec<VuHandle>, target: usize, next_id: &mut usize, share
     }
 }
 
+/// Removes the VUs that ended by themselves from `vus` and returns their
+/// cleanup errors, so a ramp that replaces failed VUs keeps no finished tasks.
+async fn reap_finished(vus: &mut Vec<VuHandle>) -> Vec<String> {
+    let (done, running) = std::mem::take(vus)
+        .into_iter()
+        .partition(|v| v.task.is_finished());
+    *vus = running;
+
+    join_vus(done).await
+}
+
 /// Waits for all VUs and collects their cleanup errors (and panics, as `vu task: ...`).
 async fn join_vus(vus: Vec<VuHandle>) -> Vec<String> {
     let mut errors = vec![];
@@ -1048,10 +1145,11 @@ fn evaluate_thresholds(
 /// Body of one VU: sets up `vu` fixtures, then runs iterations until stopped.
 ///
 /// Stops when asked to, at `deadline`, when the shared iteration budget runs
-/// out, or when the run is cancelled. A failed VU setup is recorded as one
-/// failed iteration of zero duration. An iteration or VU setup that the
-/// cancel dropped is not recorded: it says nothing about the service. Returns
-/// the VU scope's cleanup errors.
+/// out, or when the run is cancelled; a cancel that keeps the VU from work
+/// it had left cuts the run short. A failed VU setup is no iteration: it is
+/// counted on its own ([`Metrics::record_vu_setup_failure`]). An iteration
+/// or VU setup that the cancel dropped is not recorded: it says nothing about
+/// the service. Returns the VU scope's cleanup errors.
 async fn vu_loop(
     shared: VuShared,
     id: usize,
@@ -1060,16 +1158,17 @@ async fn vu_loop(
 ) -> Vec<String> {
     let cancel = shared.scenario.config().cancel.clone();
     if cancel.is_cancelled() {
+        cancel.mark_cut_short();
         return vec![];
     }
 
     let vu = shared.scenario.child_vu(id);
     let mut errors = vec![];
     if let Err(e) = setup_fixtures(&shared.suite, &vu, Scope::Vu).await {
-        if !cancel.is_cancelled() {
-            shared
-                .metrics
-                .record_iter(Duration::ZERO, Some(format!("vu setup: {e:#}")));
+        if cancel.is_cancelled() {
+            cancel.mark_cut_short();
+        } else {
+            shared.metrics.record_vu_setup_failure(format!("{e:#}"));
         }
 
         errors.extend(vu.unwind().await);
@@ -1077,7 +1176,12 @@ async fn vu_loop(
     }
 
     let test: &TestCase = &shared.suite.tests[shared.test_idx];
-    while !cancel.is_cancelled() && may_start_iteration(&stop, deadline, shared.budget.as_deref()) {
+    while may_start_iteration(&stop, deadline, shared.budget.as_deref()) {
+        if cancel.is_cancelled() {
+            cancel.mark_cut_short();
+            break;
+        }
+
         let started = Instant::now();
         let (result, cleanup, _steps, _paused) = run_test(&shared.suite, &vu, test).await;
         if matches!(&result, Err(Outcome::Skipped { reason }) if reason == CANCELLED) {

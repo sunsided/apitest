@@ -1,14 +1,14 @@
 //! Partial JSON matching: [`json_includes`] and the [`assert_json!`](crate::assert_json) macro.
 
 use anyhow::{Result, bail};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::http::Response;
 
 /// Partial match: every field in `expected` must be present in `actual` with an
 /// equal (recursively partially matching) value. Arrays must have the same length
 /// and match element-wise. Extra fields in `actual` are ignored. Numbers compare
-/// by value, so `1` matches `1.0`.
+/// by value, so `1` matches `1.0`. Two integers compare exactly, also above 2^53.
 ///
 /// # Errors
 ///
@@ -23,9 +23,39 @@ fn walk(a: &Value, e: &Value, path: &mut String) -> Result<()> {
     match (a, e) {
         (Value::Object(ao), Value::Object(eo)) => walk_object(ao, eo, path),
         (Value::Array(aa), Value::Array(ea)) => walk_array(aa, ea, path),
-        (Value::Number(an), Value::Number(en)) if an.as_f64() == en.as_f64() => Ok(()),
+        (Value::Number(an), Value::Number(en)) if numbers_eq(an, en) => Ok(()),
         _ if a == e => Ok(()),
         _ => bail!("at {}: expected {e}, got {a}", show(path)),
+    }
+}
+
+/// Number equality for all JSON matching: `4200` and `4200.0` are the same.
+///
+/// Two integers compare exactly, also above 2^53. Only when one side is a
+/// float do both compare as `f64`.
+fn numbers_eq(x: &Number, y: &Number) -> bool {
+    match (x.as_i128(), y.as_i128()) {
+        (Some(x), Some(y)) => x == y,
+        _ => x.as_f64() == y.as_f64(),
+    }
+}
+
+/// Full JSON equality with the number rule of [`numbers_eq`], at any depth.
+///
+/// Unlike [`json_includes`], objects must have the same keys.
+#[cfg(any(feature = "rhai", feature = "cucumber"))]
+pub(crate) fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => numbers_eq(x, y),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| json_eq(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
+        _ => a == b,
     }
 }
 
@@ -131,5 +161,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("expected 1 elements, got 2"), "{e}");
+    }
+
+    /// Integers compare exactly, also above 2^53; only a float compares as `f64`.
+    #[test]
+    fn numbers_compare_exactly() {
+        json_includes(&json!({ "n": 1 }), &json!({ "n": 1.0 })).unwrap();
+        let e = json_includes(
+            &json!({ "id": 9_007_199_254_740_993_u64 }),
+            &json!({ "id": 9_007_199_254_740_992_u64 }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("at /id"), "{e}");
     }
 }

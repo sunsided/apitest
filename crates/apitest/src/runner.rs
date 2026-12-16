@@ -1159,7 +1159,10 @@ async fn drift_gate(
     cfg: &RunConfig,
     report: &mut SuiteReport,
 ) -> Result<(), (anyhow::Error, &'static str)> {
-    match check_drift(&suite.contracts, cfg).await {
+    let checked = drift_or_note(suite, cfg)
+        .await
+        .map_err(|e| (e, "contract check failed"))?;
+    match checked {
         Ok(drift) => {
             cfg.emit(|| Event::DriftChecked {
                 suite: suite.name.clone(),
@@ -1167,15 +1170,10 @@ async fn drift_gate(
             });
             report.drift = drift;
         }
-        // The check is off, so a spec that cannot be had must not stop the
-        // tests either: they may well run against a service that hides it.
-        Err(e) if !cfg.check_drift => {
-            report.notes.push(format!(
-                "drift not checked, the contract check failed: {e:#}"
-            ));
+        Err(note) => {
+            report.notes.push(note);
             return Ok(());
         }
-        Err(e) => return Err((e.context("contract check"), "contract check failed")),
     }
 
     report
@@ -1188,6 +1186,28 @@ async fn drift_gate(
     }
 
     Ok(())
+}
+
+/// Checks the contract drift of `suite`: `Ok(Ok(drift))` with the results,
+/// or `Ok(Err(note))` when the check failed with [`RunConfig::check_drift`]
+/// off. Functional and load runs share this rule.
+///
+/// # Errors
+///
+/// Fails when the check failed with [`RunConfig::check_drift`] on.
+pub(crate) async fn drift_or_note(
+    suite: &Suite,
+    cfg: &RunConfig,
+) -> Result<std::result::Result<Vec<DriftReport>, String>> {
+    match check_drift(&suite.contracts, cfg).await {
+        Ok(drift) => Ok(Ok(drift)),
+        // The check is off, so a spec that cannot be had must not stop the
+        // tests either: they may well run against a service that hides it.
+        Err(e) if !cfg.check_drift => Ok(Err(format!(
+            "drift not checked, the contract check failed: {e:#}"
+        ))),
+        Err(e) => Err(e.context("contract check")),
+    }
 }
 
 /// Runs suite fixtures, then the `before_all` hooks; returns the joined errors on failure.
@@ -1224,15 +1244,51 @@ async fn run_tests_in_vu(
 
 /// Waits for all running parallel tests and stores their reports by test index.
 ///
-/// Tasks that panicked are dropped from the results.
+/// A task that panicked or was aborted gets a failed report; `tasks` maps
+/// each task to its test index.
 async fn drain(
+    suite: &Suite,
     running: &mut JoinSet<(usize, TestReport)>,
+    tasks: &HashMap<tokio::task::Id, usize>,
     results: &mut BTreeMap<usize, TestReport>,
 ) {
-    while let Some(r) = running.join_next().await {
-        if let Ok((i, rep)) = r {
-            results.insert(i, rep);
+    while let Some(r) = running.join_next_with_id().await {
+        match r {
+            Ok((_, (i, rep))) => {
+                results.insert(i, rep);
+            }
+            Err(e) => {
+                if let Some(&i) = tasks.get(&e.id()) {
+                    results.insert(i, lost_report(suite, i, e));
+                }
+            }
         }
+    }
+}
+
+/// The failed report of the test at `index`, whose task ended with `e`
+/// before it returned a report.
+fn lost_report(suite: &Suite, index: usize, e: tokio::task::JoinError) -> TestReport {
+    let test = &suite.tests[index];
+    let error = if e.is_panic() {
+        let payload = e.into_panic();
+        let message = crate::context::panic_message(&*payload);
+        anyhow!(
+            "test task panicked: {}",
+            message.as_deref().unwrap_or("<non-string panic>")
+        )
+    } else {
+        anyhow!("test task ended without a report: {e}")
+    };
+
+    TestReport {
+        name: test.name.clone(),
+        id: suite.test_id(test),
+        steps: vec![],
+        outcome: Outcome::failed(&error),
+        duration_ms: 0.0,
+        paused_ms: 0.0,
+        teardown_errors: vec![],
     }
 }
 
@@ -1249,18 +1305,19 @@ async fn schedule(
     let mut locks: HashMap<String, Arc<AsyncMutex<()>>> = HashMap::new();
     let mut results: BTreeMap<usize, TestReport> = BTreeMap::new();
     let mut running: JoinSet<(usize, TestReport)> = JoinSet::new();
+    let mut tasks = HashMap::new();
 
     for &i in selected {
         let test = &suite.tests[i];
         match test.opts.concurrency {
             Concurrency::Serial => {
-                drain(&mut running, &mut results).await;
+                drain(suite, &mut running, &tasks, &mut results).await;
                 results.insert(i, run_one(suite.clone(), vu.clone(), i).await);
             }
             Concurrency::Parallel => {
                 let res_locks = resource_locks(&mut locks, &test.opts.resources);
                 let (sem, suite, vu) = (sem.clone(), suite.clone(), vu.clone());
-                running.spawn(async move {
+                let task = running.spawn(async move {
                     vu.config().emit(|| waiting(&suite, i));
                     // Resources first (sorted → no lock-order deadlocks), then a concurrency slot.
                     let mut guards = vec![];
@@ -1271,11 +1328,12 @@ async fn schedule(
                     let _permit = sem.acquire_owned().await.expect("semaphore closed");
                     (i, run_one(suite, vu, i).await)
                 });
+                tasks.insert(task.id(), i);
             }
         }
     }
 
-    drain(&mut running, &mut results).await;
+    drain(suite, &mut running, &tasks, &mut results).await;
     results.into_values().collect()
 }
 
@@ -1466,7 +1524,29 @@ pub(crate) async fn run_in_fixtures<T>(
 mod tests {
     use reqwest::Url;
 
-    use super::redirect_decision;
+    use super::*;
+
+    /// A parallel test task that panics outside [`guarded`] still leaves a
+    /// failed report, so the suite does not pass without it.
+    #[tokio::test]
+    async fn drain_reports_a_panicked_test_task_as_failed() {
+        let suite = Suite::new("s").test("t", |_cx| async { Ok(()) });
+        let mut running: JoinSet<(usize, TestReport)> = JoinSet::new();
+        let task = running.spawn(async { panic!("lost lock") });
+        let tasks = HashMap::from([(task.id(), 0)]);
+        let mut results = BTreeMap::new();
+
+        drain(&suite, &mut running, &tasks, &mut results).await;
+
+        assert_eq!(results.len(), 1, "the panicked test is missing");
+        let report = &results[&0];
+        assert_eq!(report.name, "t");
+        assert!(
+            matches!(&report.outcome, Outcome::Failed { message, .. } if message.contains("panicked: lost lock")),
+            "{:?}",
+            report.outcome
+        );
+    }
 
     /// Parses a test URL.
     fn url(s: &str) -> Url {

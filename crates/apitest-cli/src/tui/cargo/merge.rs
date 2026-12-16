@@ -683,13 +683,8 @@ fn with_build(fingerprint: &str, build: &[(String, String)]) -> String {
 /// For fingerprints only: it tells equal inputs apart from different
 /// ones, and protects nothing.
 pub(super) fn sha256_hex(text: &str) -> String {
-    use std::fmt::Write as _;
-
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
-    digest.as_ref().iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    })
+    apitest::digest::hex(digest.as_ref())
 }
 
 /// The ids of the tests `events` finished, in order, for the tests.

@@ -140,7 +140,15 @@ pub(crate) async fn begin<'a>(
     let project = session.project;
     let run = process_run_id();
     let left = session.dir.read()?;
-    match on_start(left.as_ref(), &run, project.stale) {
+    let start = on_start(left.as_ref(), &run, project.stale);
+    // Another run's setup with a live user (a nextest run) is not stale, whatever the policy.
+    if start != Start::Reuse && left.is_some() && session.dir.in_use_by_others()? {
+        bail!(
+            "another run still uses the setup in {}; start this run when it has ended",
+            session.dir.path().display()
+        );
+    }
+    match start {
         Start::Reuse => {
             eprintln!("setup: already in place, kept (`apitest teardown` removes it)");
             session.owns = false;
@@ -730,5 +738,33 @@ mod tests {
 
         assert_eq!(dir.log(), ["stale", "setup"]);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A setup another process still uses (a live nextest run) is not
+    /// stale: the run refuses to start instead of tearing it down.
+    #[tokio::test]
+    async fn a_setup_in_use_by_another_run_is_not_torn_down() {
+        let dir = Dir::new("in-use");
+        std::fs::create_dir_all(dir.0.join(".apitest")).unwrap();
+        std::fs::write(
+            dir.0.join(".apitest/state.json"),
+            r#"{"version":1,"run":"other","kept":false,"teardown":[{"run":"echo stale>>log.txt"}]}"#,
+        )
+        .unwrap();
+        let user = apitest::lifecycle::RunDir::new(dir.0.join(".apitest"))
+            .use_setup()
+            .unwrap();
+        let project = project(&dir);
+        let (cfg, _) = cfg(InteractivePolicy::Skip, vec![]);
+
+        let err = begin(Some(&project), &cfg, false).await.err().unwrap();
+
+        assert!(
+            err.to_string()
+                .starts_with("another run still uses the setup"),
+            "{err:#}"
+        );
+        assert_eq!(dir.log(), [] as [String; 0]);
+        drop(user);
     }
 }

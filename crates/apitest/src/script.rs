@@ -817,8 +817,10 @@ pub(crate) fn resolve_relative(base: &Path, p: &str) -> std::path::PathBuf {
 ///
 /// # Errors
 ///
-/// Fails on an unknown key, a `resources` value that is neither a string nor a
-/// list, a `timeout_ms` that is not a non-negative integer, or a test that is
+/// Fails on an unknown key, a `parallel`, `serial` or `interactive` that is
+/// not a boolean, a `resources` value that is neither a string nor a list of
+/// strings, `tags` that are not a list of strings, a `timeout_ms` that is not
+/// a non-negative integer, or a test that is both `parallel` and `serial`, or
 /// both `parallel` and `interactive`.
 #[cfg(any(feature = "rhai", feature = "js"))]
 pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> Result<()> {
@@ -827,23 +829,14 @@ pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> R
         return Ok(());
     };
 
+    let (mut parallel, mut serial) = (false, false);
     for (k, val) in o {
         match k.as_str() {
-            "parallel" => {
-                if val.as_bool().unwrap_or(false) {
-                    opts.concurrency = Concurrency::Parallel;
-                }
-            }
-            "serial" => {
-                if val.as_bool().unwrap_or(false) {
-                    opts.concurrency = Concurrency::Serial;
-                }
-            }
+            "parallel" => parallel = bool_opt(k, val)?,
+            "serial" => serial = bool_opt(k, val)?,
             "resources" | "resource" => match val {
                 Value::String(s) => opts.resources.push(s.clone()),
-                Value::Array(a) => opts
-                    .resources
-                    .extend(a.iter().filter_map(|v| v.as_str().map(str::to_string))),
+                Value::Array(a) => opts.resources.extend(strings_opt("resources", a)?),
                 _ => bail!("`resources` must be a string or a list of strings"),
             },
             "timeout_ms" | "timeoutMs" => {
@@ -852,17 +845,25 @@ pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> R
                     .ok_or_else(|| anyhow::anyhow!("`timeout_ms` must be a positive integer"))?;
                 opts.timeout = Some(std::time::Duration::from_millis(ms));
             }
-            "tags" => opts.tags.extend(
-                val.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_string)),
-            ),
-            "interactive" => opts.interactive = val.as_bool().unwrap_or(false),
+            "tags" => match val {
+                Value::Array(a) => opts.tags.extend(strings_opt("tags", a)?),
+                _ => bail!("`tags` must be a list of strings, not {val}"),
+            },
+            "interactive" => opts.interactive = bool_opt(k, val)?,
             other => bail!(
                 "unknown test option '{other}' (parallel, serial, resources, timeout_ms, tags, interactive, setup, teardown)"
             ),
         }
+    }
+
+    if parallel && serial {
+        bail!("a test is either `parallel` or `serial`, not both");
+    }
+
+    if parallel {
+        opts.concurrency = Concurrency::Parallel;
+    } else if serial {
+        opts.concurrency = Concurrency::Serial;
     }
 
     if opts.interactive && opts.concurrency == Concurrency::Parallel {
@@ -870,6 +871,33 @@ pub(crate) fn apply_test_opts(opts: &mut crate::suite::TestOpts, v: &Value) -> R
     }
 
     Ok(())
+}
+
+/// The test option `key` as a boolean.
+///
+/// # Errors
+///
+/// Fails when `val` is not a boolean.
+#[cfg(any(feature = "rhai", feature = "js"))]
+fn bool_opt(key: &str, val: &Value) -> Result<bool> {
+    val.as_bool()
+        .ok_or_else(|| anyhow::anyhow!("`{key}` must be true or false, not {val}"))
+}
+
+/// The list test option `key` as strings.
+///
+/// # Errors
+///
+/// Fails when an entry is not a string.
+#[cfg(any(feature = "rhai", feature = "js"))]
+fn strings_opt(key: &str, list: &[Value]) -> Result<Vec<String>> {
+    list.iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("`{key}` must be a list of strings, not {v}"))
+        })
+        .collect()
 }
 
 #[cfg(all(test, any(feature = "rhai", feature = "js")))]
@@ -891,5 +919,33 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("parallel"), "{err}");
+    }
+
+    /// Options of the wrong type are errors, not silently ignored.
+    #[test]
+    fn wrong_option_types_are_errors() {
+        for (bad, says) in [
+            (json!({ "tags": "smoke" }), "tags"),
+            (json!({ "tags": ["smoke", 1] }), "tags"),
+            (json!({ "parallel": "yes" }), "parallel"),
+            (json!({ "serial": 1 }), "serial"),
+            (json!({ "interactive": "no" }), "interactive"),
+            (json!({ "resources": ["db", 1] }), "resources"),
+            (json!({ "parallel": true, "serial": true }), "either"),
+        ] {
+            let err = apply_test_opts(&mut TestOpts::default(), &bad)
+                .expect_err(&bad.to_string())
+                .to_string();
+            assert!(err.contains(says), "{bad}: {err}");
+        }
+
+        let mut opts = TestOpts::default();
+        apply_test_opts(
+            &mut opts,
+            &json!({ "parallel": false, "serial": true, "tags": ["a"], "resources": ["db"] }),
+        )
+        .unwrap();
+        assert_eq!(opts.tags, ["a"]);
+        assert_eq!(opts.resources, ["db"]);
     }
 }

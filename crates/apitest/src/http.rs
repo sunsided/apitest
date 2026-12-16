@@ -117,7 +117,9 @@ fn last_response(response: &Response) -> String {
 pub struct Response {
     /// HTTP status code.
     pub status: u16,
-    /// Response headers with lowercase names; values that are not valid UTF-8 are empty.
+    /// Response headers with lowercase names. A field sent in several lines
+    /// has them joined with `, `, `Set-Cookie` with `\n`. A line that is not
+    /// valid UTF-8 is empty.
     pub headers: BTreeMap<String, String>,
     /// Parsed JSON body, or the body as a string if it was not JSON (`null` when empty).
     pub body: Value,
@@ -1118,19 +1120,35 @@ async fn fetch(client: &reqwest::Client, req: reqwest::Request) -> reqwest::Resu
         .await
         .map_err(reqwest::Error::without_url)?;
     let status = r.status().as_u16();
-    let headers = r
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_string(),
-                v.to_str().unwrap_or_default().to_string(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+    let headers = header_map(r.headers());
     let bytes = r.bytes().await.map_err(reqwest::Error::without_url)?;
 
     Ok((status, headers, bytes))
+}
+
+/// `headers` as [`Response::headers`] keeps them: a field sent in several lines
+/// becomes one value, the lines joined with `, ` (RFC 9110 section 5.3), which
+/// signature and digest checks need (RFC 9421 section 2.1).
+///
+/// `Set-Cookie` lines are joined with `\n` instead, because a cookie's
+/// `Expires` date contains a comma (RFC 6265 section 3).
+pub(crate) fn header_map(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .keys()
+        .map(|k| {
+            let separator = if k == reqwest::header::SET_COOKIE {
+                "\n"
+            } else {
+                ", "
+            };
+            let lines = headers.get_all(k).iter();
+            let value = lines
+                .map(|v| v.to_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(separator);
+            (k.as_str().to_string(), value)
+        })
+        .collect()
 }
 
 /// `url` without its userinfo, query and fragment, for error messages: a path may carry a
@@ -1216,7 +1234,7 @@ pub(crate) fn encode_value(s: &str) -> String {
 mod tests {
     use serde_json::{Map, Value};
 
-    use super::{decode_text, render_url, without_query};
+    use super::{decode_text, header_map, render_url, without_query};
 
     #[test]
     fn tls_offers_the_hybrid_post_quantum_key_exchange_first() {
@@ -1238,6 +1256,26 @@ mod tests {
         assert_eq!(path("...").unwrap(), "/invoices/.../lines");
         assert!(path("..").is_err());
         assert!(path(".").is_err());
+    }
+
+    #[test]
+    fn repeated_lines_are_joined_and_cookies_stay_apart() {
+        let mut sent = reqwest::header::HeaderMap::new();
+        for (k, v) in [
+            ("vary", "accept"),
+            ("vary", "origin"),
+            ("set-cookie", "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT"),
+            ("set-cookie", "b=2"),
+        ] {
+            sent.append(k, v.parse().unwrap());
+        }
+
+        let got = header_map(&sent);
+        assert_eq!(got["vary"], "accept, origin");
+        assert_eq!(
+            got["set-cookie"],
+            "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT\nb=2"
+        );
     }
 
     #[test]

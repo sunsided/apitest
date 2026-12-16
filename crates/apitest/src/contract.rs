@@ -17,7 +17,6 @@ mod lockfile;
 mod target;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -151,13 +150,7 @@ impl Spec {
             Some("json") => serde_json::from_slice(raw)?,
             _ => serde_json::from_slice(raw).or_else(|_| serde_saphyr::from_slice(raw))?,
         };
-        let sha256 = Sha256::digest(raw)
-            .iter()
-            .fold(String::new(), |mut hex, b| {
-                // Writing into a `String` cannot fail.
-                let _ = write!(hex, "{b:02x}");
-                hex
-            });
+        let sha256 = crate::digest::hex(&Sha256::digest(raw));
 
         Spec::from_value(&doc, sha256)
     }
@@ -382,7 +375,7 @@ fn resolve<'a>(v: &'a Value, root: &'a Value, open: &mut Vec<&'a str>) -> Value 
                 open.push(r);
                 let inlined = resolve(target, root, open);
                 open.pop();
-                return inlined;
+                return with_nullable_sibling(inlined, o);
             }
 
             let mut out: Map<String, Value> = o
@@ -398,16 +391,47 @@ fn resolve<'a>(v: &'a Value, root: &'a Value, open: &mut Vec<&'a str>) -> Value 
     }
 }
 
-/// Turns `nullable: true` with a single string `type` into `type: [t, "null"]`
-/// and drops the `nullable` key.
+/// Applies a `nullable: true` next to a `$ref` (in `reference`) to the
+/// `inlined` target. Other siblings of a `$ref` are dropped, as `OpenAPI` 3.0
+/// says.
+fn with_nullable_sibling(inlined: Value, reference: &Map<String, Value>) -> Value {
+    match inlined {
+        Value::Object(mut target) if reference.get("nullable") == Some(&Value::Bool(true)) => {
+            target.insert("nullable".into(), Value::Bool(true));
+            rewrite_nullable(&mut target);
+            Value::Object(target)
+        }
+        other => other,
+    }
+}
+
+/// Rewrites `nullable: true` into JSON Schema and drops the `nullable` key.
+///
+/// A `type` of one name `t` becomes `[t, "null"]`, and a list of types gets
+/// `"null"` added, so the drift check still sees the types. Any other
+/// schema, such as an `allOf`, becomes `{anyOf: [schema, {type: "null"}]}`.
 fn rewrite_nullable(schema: &mut Map<String, Value>) {
-    if schema.get("nullable") != Some(&Value::Bool(true)) {
+    if schema.remove("nullable") != Some(Value::Bool(true)) {
         return;
     }
 
-    schema.remove("nullable");
-    if let Some(Value::String(t)) = schema.get("type").cloned() {
-        schema.insert("type".into(), json!([t, "null"]));
+    match schema.get_mut("type") {
+        Some(Value::String(t)) => {
+            let t = std::mem::take(t);
+            schema.insert("type".into(), json!([t, "null"]));
+        }
+        Some(Value::Array(types)) => {
+            if !types.contains(&json!("null")) {
+                types.push(json!("null"));
+            }
+        }
+        _ => {
+            let inner = std::mem::take(schema);
+            schema.insert(
+                "anyOf".into(),
+                json!([Value::Object(inner), { "type": "null" }]),
+            );
+        }
     }
 }
 
@@ -827,6 +851,8 @@ fn usage_entry<'a>(usage: &'a mut BTreeMap<String, OpUsage>, id: &str) -> &'a mu
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     /// A contract around `doc`, for validation tests.
@@ -987,6 +1013,50 @@ mod tests {
             .unwrap();
 
         assert_eq!(c.unvalidated(), [("createEvent".to_string(), 200)]);
+    }
+
+    /// `nullable` next to `allOf` or a `$ref` lets `null` through, as next
+    /// to a plain `type`.
+    #[test]
+    fn nullable_allof_ref_accepts_null() {
+        let user = json!({ "$ref": "#/components/schemas/User" });
+        let doc = json!({
+            "info": { "version": "1" },
+            "paths": { "/u": { "get": { "operationId": "getU", "responses": {
+                "200": { "content": { "application/json": { "schema": { "type": "object", "properties": {
+                    "composed": { "allOf": [user], "nullable": true },
+                    "referenced": { "$ref": "#/components/schemas/User", "nullable": true },
+                    "either": { "type": ["string", "integer"], "nullable": true },
+                    "already": { "type": ["string", "null"], "nullable": true }
+                } } } } }
+            } } } },
+            "components": { "schemas": { "User": {
+                "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"]
+            } } }
+        });
+        let c = contract_of(&doc);
+
+        let nulls =
+            json!({ "composed": null, "referenced": null, "either": null, "already": null });
+        c.validate_response("getU", 200, &nulls).unwrap();
+        let users = json!({ "composed": { "id": 1 }, "referenced": { "id": 2 }, "either": 3 });
+        c.validate_response("getU", 200, &users).unwrap();
+        let bad = json!({ "composed": { "id": "x" } });
+        assert!(c.validate_response("getU", 200, &bad).is_err());
+    }
+
+    /// [`crate::digest::hex`] writes what the old `{:02x}` fold wrote, so
+    /// pinned hashes and cache keys stay the same.
+    #[test]
+    fn spec_hashes_are_lowercase_hex() {
+        let spec = Spec::from_bytes(br#"{"paths":{}}"#, Some("json")).unwrap();
+        let old = Sha256::digest(br#"{"paths":{}}"#)
+            .iter()
+            .fold(String::new(), |mut hex, b| {
+                write!(hex, "{b:02x}").expect("writing into a String does not fail");
+                hex
+            });
+        assert_eq!(spec.sha256, old);
     }
 
     #[test]

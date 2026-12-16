@@ -7,7 +7,6 @@
 //! process, so a later TUI can remove the directory once that process is
 //! gone, or after 24 hours if the file was never written.
 
-use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
 
@@ -167,10 +166,7 @@ fn token() -> Result<String> {
     let mut bytes = [0u8; 16];
     aws_lc_rs::rand::fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("no random bytes for the token"))?;
-    Ok(bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    }))
+    Ok(apitest::digest::hex(&bytes))
 }
 
 /// The Unix socket: its directory, its path's length and the sweep.

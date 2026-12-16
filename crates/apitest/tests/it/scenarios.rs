@@ -1996,3 +1996,201 @@ async fn scripts_sign_with_private_keys() {
         assert!(!leak.contains(ED25519_PKCS8), "{}: {leak}", s.name);
     }
 }
+
+/// A load run sets up the suite's run fixtures like a functional run: the
+/// test sees their values, and their teardown runs once at the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_sees_run_fixtures_and_tears_them_down() {
+    let torn_down = Arc::new(AtomicUsize::new(0));
+    let counter = torn_down.clone();
+    let suite = Suite::new("s")
+        .fixture_with_teardown(
+            "token",
+            Scope::Run,
+            |_cx| async { Ok("t-1") },
+            move |_cx| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .test("t", |cx| async move {
+            ensure!(cx.get_as::<String>("token")? == "t-1");
+            Ok(())
+        });
+    let executor = Executor::Iterations {
+        vus: 2,
+        iterations: 4,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+
+    let report = run_load(&plan, &RunConfig::default().quiet(true)).await;
+
+    assert!(report.passed(), "{}", report.render());
+    let sc = &report.scenarios[0];
+    assert_eq!(
+        (sc.iterations.count, sc.iterations.failed),
+        (4, 0),
+        "{:?}",
+        sc.sample_errors
+    );
+    assert_eq!(torn_down.load(Ordering::SeqCst), 1);
+}
+
+/// With the drift check off, a live spec that cannot be fetched does not
+/// stop a load run, like it does not stop a functional run.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_ignores_a_failed_drift_check_when_the_check_is_off() {
+    let contract = Contract::pinned("billing", rust_suite::specs_dir().join("billing-1.0.yaml"))
+        .unwrap()
+        // Nothing listens there.
+        .live_spec("http://127.0.0.1:1/openapi.json");
+    let suite = Suite::new("s")
+        .contract(contract)
+        .test("t", |_cx| async { Ok(()) });
+    let executor = Executor::Iterations {
+        vus: 1,
+        iterations: 1,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+    let mut cfg = RunConfig::default().quiet(true);
+
+    let report = run_load(&plan, &cfg).await;
+    assert!(report.setup_error.is_some(), "{}", report.render());
+
+    cfg.check_drift = false;
+    let report = run_load(&plan, &cfg).await;
+    assert!(report.passed(), "{}", report.render());
+    assert!(
+        report.notes[0].starts_with("drift not checked, the contract check failed"),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report.render().contains("  ! drift not checked"),
+        "{}",
+        report.render()
+    );
+}
+
+/// A run fixture that fails is the load run's setup error: no scenario runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_fixture_stops_a_load_run() {
+    let suite = Suite::new("s")
+        .fixture("token", Scope::Run, |_cx| async {
+            Err::<(), _>(anyhow::anyhow!("no token"))
+        })
+        .test("t", |_cx| async { panic!("no scenario runs") });
+    let executor = Executor::Iterations {
+        vus: 1,
+        iterations: 1,
+    };
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", executor));
+
+    let report = run_load(&plan, &RunConfig::default().quiet(true)).await;
+
+    let error = report.setup_error.as_deref().unwrap_or_default();
+    assert!(error.contains("no token"), "{}", report.render());
+    assert!(report.scenarios.is_empty(), "{}", report.render());
+}
+
+/// A VU setup that fails because the run was cancelled is no setup failure:
+/// the run is just cut short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_vu_setup_cuts_the_ramp_short() {
+    let cfg = RunConfig::default().quiet(true);
+    let cancel = cfg.cancel.clone();
+    let suite = Suite::new("s")
+        .fixture("login", Scope::Vu, move |_cx| {
+            cancel.cancel();
+            async { Err::<(), _>(anyhow::anyhow!("cancelled while logging in")) }
+        })
+        .test("t", |_cx| async { Ok(()) });
+    let stage = || Stage {
+        duration: Duration::from_millis(20),
+        target: 1,
+    };
+    let stages = vec![stage(), stage()];
+    let plan = LoadPlan::new(suite).scenario(Scenario::new("t", Executor::RampingVus { stages }));
+
+    let report = run_load(&plan, &cfg).await;
+
+    assert!(report.cancelled, "{}", report.render());
+    assert!(
+        report
+            .teardown_errors
+            .iter()
+            .all(|e| !e.contains("VU setup")),
+        "{:?}",
+        report.teardown_errors
+    );
+}
+
+/// A suite whose VU fixture fails the first time only; `setups` counts
+/// every attempt.
+fn flaky_vu_suite(setups: &Arc<AtomicUsize>) -> Suite {
+    let setups = setups.clone();
+    Suite::new("s")
+        .fixture("login", Scope::Vu, move |_cx| {
+            let n = setups.fetch_add(1, Ordering::SeqCst);
+            async move {
+                ensure!(n > 0, "login refused");
+                Ok(n)
+            }
+        })
+        .test("t", |_cx| async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok(())
+        })
+}
+
+/// A failed VU setup is no iteration: the iteration budget holds exactly,
+/// but the failure still fails the run and shows in the report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_vu_setup_does_not_count_as_an_iteration() {
+    let setups = Arc::new(AtomicUsize::new(0));
+    let executor = Executor::Iterations {
+        vus: 4,
+        iterations: 100,
+    };
+    let plan = LoadPlan::new(flaky_vu_suite(&setups)).scenario(Scenario::new("t", executor));
+
+    let report = run_load(&plan, &RunConfig::default().quiet(true)).await;
+
+    let sc = &report.scenarios[0];
+    assert_eq!(sc.iterations.count, 100, "{}", report.render());
+    assert_eq!(sc.iterations.failed, 0, "{}", report.render());
+    assert!(!report.passed(), "{}", report.render());
+    assert!(
+        report
+            .teardown_errors
+            .iter()
+            .any(|e| e.contains("1 VU setup failed") && e.contains("login refused")),
+        "{:?}",
+        report.teardown_errors
+    );
+}
+
+/// The ramping executor replaces a VU whose setup failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ramp_replaces_a_vu_whose_setup_failed() {
+    let setups = Arc::new(AtomicUsize::new(0));
+    let stages = vec![
+        Stage {
+            duration: Duration::from_millis(50),
+            target: 2,
+        },
+        Stage {
+            duration: Duration::from_millis(400),
+            target: 2,
+        },
+    ];
+    let plan = LoadPlan::new(flaky_vu_suite(&setups))
+        .scenario(Scenario::new("t", Executor::RampingVus { stages }));
+
+    let report = run_load(&plan, &RunConfig::default().quiet(true)).await;
+
+    assert!(setups.load(Ordering::SeqCst) >= 3, "{}", report.render());
+}
