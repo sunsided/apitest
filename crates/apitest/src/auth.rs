@@ -578,7 +578,7 @@ pub(crate) fn digest(s: &str) -> String {
 /// already got one.
 ///
 /// Every secret involved is registered with the run's
-/// [`Redactor`](crate::redact::Redactor) as soon as it is known: the variables
+/// [`Redactor`] as soon as it is known: the variables
 /// behind secret fields before interpolation can fail, the resolved secrets, and
 /// the header value. The header is registered after the credential cache, which
 /// outlives runs, so a run that gets a cached token still masks it.
