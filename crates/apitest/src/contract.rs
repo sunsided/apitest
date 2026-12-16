@@ -1026,7 +1026,8 @@ mod tests {
                 "200": { "content": { "application/json": { "schema": { "type": "object", "properties": {
                     "composed": { "allOf": [user], "nullable": true },
                     "referenced": { "$ref": "#/components/schemas/User", "nullable": true },
-                    "either": { "type": ["string", "integer"], "nullable": true }
+                    "either": { "type": ["string", "integer"], "nullable": true },
+                    "already": { "type": ["string", "null"], "nullable": true }
                 } } } } }
             } } } },
             "components": { "schemas": { "User": {
@@ -1035,7 +1036,8 @@ mod tests {
         });
         let c = contract_of(&doc);
 
-        let nulls = json!({ "composed": null, "referenced": null, "either": null });
+        let nulls =
+            json!({ "composed": null, "referenced": null, "either": null, "already": null });
         c.validate_response("getU", 200, &nulls).unwrap();
         let users = json!({ "composed": { "id": 1 }, "referenced": { "id": 2 }, "either": 3 });
         c.validate_response("getU", 200, &users).unwrap();

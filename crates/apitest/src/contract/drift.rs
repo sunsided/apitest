@@ -1012,4 +1012,55 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].location, "request.code");
     }
+
+    /// A required parameter or body property the pinned spec does not know
+    /// at all is breaking: the suite cannot be sending it.
+    #[test]
+    fn unknown_required_param_or_property_is_breaking() {
+        let any = json!({});
+        let schema = |props: Value, required: Value| {
+            json!({ "type": "object", "properties": { "a": {
+                "type": "object", "properties": props, "required": required } } })
+        };
+        let pinned = one_op(&json!([]), &body(&schema(json!({}), json!([])), true), &any);
+        let live = one_op(
+            &json!([{ "name": "page", "in": "query", "required": true }]),
+            &body(
+                &schema(json!({ "x": { "type": "string" } }), json!(["x"])),
+                true,
+            ),
+            &any,
+        );
+
+        let findings = drift(&pinned, &live, Compat::Tolerant);
+        assert_eq!(
+            short(&findings),
+            [
+                (Severity::Breaking, "query param 'page'"),
+                (Severity::Breaking, "request.a.x")
+            ],
+            "{findings:?}"
+        );
+        assert_eq!(findings[0].message, "new required parameter");
+        assert_eq!(findings[1].message, "new required property");
+    }
+
+    /// An `anyOf` with a member that only annotates accepts any type, and
+    /// so does a schema of annotations alone: no type a request sends is
+    /// refused any more.
+    #[test]
+    fn annotation_only_schemas_accept_any_type() {
+        let none = json!([]);
+        let any = json!({});
+        let string = json!({ "type": "string" });
+        let pinned = one_op(&none, &body(&string, true), &any);
+        for live_schema in [
+            json!({ "anyOf": [string, { "description": "anything" }] }),
+            json!({ "description": "anything", "x-note": "free" }),
+        ] {
+            let live = one_op(&none, &body(&live_schema, true), &any);
+            let findings = drift(&pinned, &live, Compat::Tolerant);
+            assert!(findings.is_empty(), "{live_schema}: {findings:?}");
+        }
+    }
 }
