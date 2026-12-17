@@ -41,7 +41,7 @@ tempfile = "3"
 # The TUI's dependencies, behind the `tui` feature.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"], optional = true }
 hdrhistogram = { version = "7.6", default-features = false, optional = true }
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 ratatui = { version = "0.30", optional = true }
 serde = { workspace = true, optional = true }
 unicode-width = { version = "0.2", optional = true }
