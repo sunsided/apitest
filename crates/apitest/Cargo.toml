@@ -49,8 +49,8 @@ rustls = { version = "0.23", default-features = false, features = ["prefer-post-
 bytes = "1"
 md-5 = "0.11"
 encoding_rs = "0.8"
-jsonschema = { version = "0.64", default-features = false }
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+jsonschema = { version = "0.65", default-features = false }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 novafile-serde = "0.8"
 novafile-schema = "0.8"
 sha2 = "0.11"
@@ -83,7 +83,7 @@ crossterm_winapi = "0.9"
 [dev-dependencies]
 axum = { version = "0.8", features = ["json", "form", "query"] }
 proptest = "1"
-serde-saphyr = "2.2"
+serde-saphyr = "3.0"
 
 [[example]]
 name = "demo_server"
