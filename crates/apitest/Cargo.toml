@@ -49,8 +49,8 @@ rustls = { version = "0.23", default-features = false, features = ["prefer-post-
 bytes = "1"
 md-5 = "0.11"
 encoding_rs = "0.8"
-jsonschema = { version = "0.64", default-features = false }
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+jsonschema = { version = "0.66", default-features = false }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 novafile-serde = "0.8"
 novafile-schema = "0.8"
 sha2 = "0.11"
@@ -71,7 +71,7 @@ data-encoding = "2"
 # The TLS stack's crypto provider, used directly for HTTP message signatures.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 # Structured field values (RFC 9651) for Signature-Input and Signature.
-sfv = "0.16"
+sfv = "0.17"
 
 # Echo off while an `ask_secret` answer is typed; both already come with the TUI.
 [target.'cfg(unix)'.dependencies]
@@ -83,7 +83,7 @@ crossterm_winapi = "0.9"
 [dev-dependencies]
 axum = { version = "0.8", features = ["json", "form", "query"] }
 proptest = "1"
-serde-saphyr = "2.2"
+serde-saphyr = "3.1"
 
 [[example]]
 name = "demo_server"
