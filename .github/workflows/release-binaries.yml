@@ -52,7 +52,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - if: matrix.cross
-        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
+        uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1.46.1
         with:
           target: ${{ matrix.target }}
       # Built from source: install-action's prebuilt cargo-auditable needs unzip, which the
